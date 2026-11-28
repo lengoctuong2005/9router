@@ -379,7 +379,27 @@ function buildCliPackage() {
       copyRecursive(src, dest);
     }
   }
-  const openSseServices = ["browserPool.js", "emptyFailover.js", "antigravity429Guard.js"];
+  const runtimeFiles = [
+    ["src/lib/dataDir.js", "src/lib/dataDir.js"],
+    ["src/shared/constants/coworkPlugins.js", "src/shared/constants/coworkPlugins.js"],
+    ["open-sse/executors/browserExecutableCheck.js", "open-sse/executors/browserExecutableCheck.js"],
+  ];
+  for (const [srcRel, destRel] of runtimeFiles) {
+    const src = path.join(appDir, srcRel);
+    const dest = path.join(cliAppDir, destRel);
+    if (fs.existsSync(src)) {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(src, dest);
+    }
+  }
+  const openSseServices = [
+    "browserPool.js",
+    "lazyRuntime.js",
+    "obscura.js",
+    "virtualDisplay.js",
+    "emptyFailover.js",
+    "antigravity429Guard.js",
+  ];
   for (const svc of openSseServices) {
     const src = path.join(appDir, "open-sse", "services", svc);
     const dest = path.join(cliAppDir, "open-sse", "services", svc);
