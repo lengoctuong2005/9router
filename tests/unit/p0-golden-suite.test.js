@@ -135,7 +135,7 @@ describe("P0 Golden Suite (Offline & Contract Fixtures)", () => {
     expect(resultIds).toEqual(["call_1", "call_2", "call_3"]);
   });
 
-  it("3. documents current fixMissingToolResponses contract when 1 result is missing from parallel batch vs all missing", () => {
+  it("3. fills 100% of missing tool responses for partial and all-missing parallel batches", () => {
     const partialMissing = {
       messages: [
         {
@@ -152,7 +152,7 @@ describe("P0 Golden Suite (Offline & Contract Fixtures)", () => {
     };
     fixMissingToolResponses(partialMissing);
     const injectedIdsPartial = partialMissing.messages.filter((m) => m.role === "tool").map((m) => m.tool_call_id);
-    expect(injectedIdsPartial).toEqual(["call_a"]);
+    expect(injectedIdsPartial).toEqual(["call_a", "call_b"]);
 
     const allMissing = {
       messages: [

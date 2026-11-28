@@ -98,48 +98,111 @@ export function getToolCallIds(msg) {
   return ids;
 }
 
-// Check if user message has tool_result for given ids (OpenAI format: role=tool, Claude format: tool_result in content)
-export function hasToolResults(msg, toolCallIds) {
-  if (!msg || !toolCallIds.length) return false;
+export function hasToolResults(msg, toolCallIds, nextMessagesSlice) {
+  if (!toolCallIds || !toolCallIds.length) return false;
 
-  // OpenAI format: role = "tool" with tool_call_id
-  if (msg.role === "tool" && msg.tool_call_id) {
-    return toolCallIds.includes(msg.tool_call_id);
-  }
+  const foundIds = new Set();
 
-  // Claude format: tool_result blocks in user message content
-  if (msg.role === "user" && Array.isArray(msg.content)) {
-    for (const block of msg.content) {
-      if (block.type === "tool_result" && toolCallIds.includes(block.tool_use_id)) {
-        return true;
+  if (msg) {
+    if (msg.role === "tool" && msg.tool_call_id) {
+      foundIds.add(msg.tool_call_id);
+    } else if (msg.role === "user" && Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (block?.type === "tool_result" && block.tool_use_id) {
+          foundIds.add(block.tool_use_id);
+        }
       }
     }
   }
 
-  return false;
+  if (Array.isArray(nextMessagesSlice) && nextMessagesSlice.length > 0) {
+    const first = nextMessagesSlice[0];
+    if (first?.role === "user" && Array.isArray(first.content)) {
+      for (const block of first.content) {
+        if (block?.type === "tool_result" && block.tool_use_id) {
+          foundIds.add(block.tool_use_id);
+        }
+      }
+    } else {
+      for (const m of nextMessagesSlice) {
+        if (!m || m.role !== "tool") break;
+        if (m.tool_call_id) foundIds.add(m.tool_call_id);
+      }
+    }
+  }
+
+  return toolCallIds.every(id => foundIds.has(id));
 }
 
-// Fix missing tool responses - insert empty tool_result if assistant has tool_use but next message has no tool_result
 export function fixMissingToolResponses(body) {
-  if (!body.messages || !Array.isArray(body.messages)) return body;
+  if (!body?.messages || !Array.isArray(body.messages)) return body;
 
   const newMessages = [];
 
   for (let i = 0; i < body.messages.length; i++) {
     const msg = body.messages[i];
-    const nextMsg = body.messages[i + 1];
-
     newMessages.push(msg);
 
-    // Check if this is assistant with tool_calls/tool_use
     const toolCallIds = getToolCallIds(msg);
     if (toolCallIds.length === 0) continue;
 
-    // Check if next message has tool_result
-    if (nextMsg && !hasToolResults(nextMsg, toolCallIds)) {
-      // Insert tool responses for each tool_call
-      for (const id of toolCallIds) {
-        // OpenAI format: role = "tool"
+    const nextMsg = body.messages[i + 1];
+    const hasClaudeToolUse = Array.isArray(msg.content) && msg.content.some(b => b?.type === "tool_use" && b.id);
+    const hasAdjacentClaudeToolResult = nextMsg?.role === "user" && Array.isArray(nextMsg.content) && nextMsg.content.some(b => b?.type === "tool_result");
+    const isClaude = hasClaudeToolUse || hasAdjacentClaudeToolResult;
+
+    const answeredIds = new Set();
+
+    if (hasAdjacentClaudeToolResult) {
+      for (const block of nextMsg.content) {
+        if (block?.type === "tool_result" && block.tool_use_id) {
+          answeredIds.add(block.tool_use_id);
+        }
+      }
+    } else if (!isClaude) {
+      let k = i + 1;
+      while (k < body.messages.length && body.messages[k]?.role === "tool") {
+        const toolMsg = body.messages[k];
+        newMessages.push(toolMsg);
+        if (toolMsg.tool_call_id) answeredIds.add(toolMsg.tool_call_id);
+        k++;
+      }
+      i = k - 1;
+    }
+
+    const missingIds = [];
+    for (const id of toolCallIds) {
+      if (!answeredIds.has(id)) {
+        answeredIds.add(id);
+        missingIds.push(id);
+      }
+    }
+
+    if (missingIds.length === 0) continue;
+
+    if (isClaude) {
+      const injectedBlocks = missingIds.map(id => ({
+        type: "tool_result",
+        tool_use_id: id,
+        content: ""
+      }));
+      if (hasAdjacentClaudeToolResult) {
+        let lastResultIdx = -1;
+        for (let b = 0; b < nextMsg.content.length; b++) {
+          if (nextMsg.content[b]?.type === "tool_result") lastResultIdx = b;
+        }
+        const clonedContent = [...nextMsg.content];
+        clonedContent.splice(lastResultIdx + 1, 0, ...injectedBlocks);
+        newMessages.push({ ...nextMsg, content: clonedContent });
+        i++;
+      } else {
+        newMessages.push({
+          role: "user",
+          content: injectedBlocks
+        });
+      }
+    } else {
+      for (const id of missingIds) {
         newMessages.push({
           role: "tool",
           tool_call_id: id,
