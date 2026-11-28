@@ -8,7 +8,11 @@
  * front only when none of the original models can handle the request — so this
  * never overrides a combo that already has a member covering the capability.
  */
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
+import { redactSecretsInValue, redactSecretText } from "../utils/secretRedactor.js";
 
 const CAPABILITY_KEYS = ["vision", "pdf", "audioInput", "videoInput"];
 const HARD_CAPS = new Set(CAPABILITY_KEYS);
@@ -115,7 +119,171 @@ function blockLength(content) {
 // Preserves: all system/instruction messages (head), and the trailing user run
 // carrying the media the switch happened for (tail). Older middle turns between
 // the head instructions and the current turn are dropped first.
-export function stripHistoryForContext(body, contextWindow) {
+const BRIDGE_PREFIX = "[CONTEXT_SUMMARY_BRIDGE]";
+const GOAL_RE = /\b(?:goal|objective|want to|need to|please|implement|fix|add|create|build|refactor|update|investigate|migrate|support)\b/i;
+const DECISION_RE = /\b(?:decided|decision|chose|chosen|will use|using|approach|switched to|agreed|selected|keep|preserve)\b/i;
+const ERROR_RE = /\b(?:error|exception|failed|failure|enoent|eacces|econnrefused|typeerror|referenceerror|syntaxerror|timeout|crash|fatal|panic)\b/i;
+const FILE_PATH_RE = /(?:^|[\s`"'(])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10})(?=$|[\s`"'),:;])|\b([A-Za-z0-9_.-]+\.(?:js|mjs|cjs|ts|tsx|jsx|json|md|py|sh|yml|yaml|sql|css|html))\b/g;
+
+function extractTurnText(msg) {
+  if (!msg) return "";
+  if (typeof msg === "string") return msg;
+  const parts = [];
+  const content = msg.content ?? msg.parts;
+  if (typeof content === "string") {
+    parts.push(content);
+  } else if (Array.isArray(content)) {
+    for (const block of content) {
+      if (!block) continue;
+      if (typeof block === "string") parts.push(block);
+      else if (typeof block.text === "string") parts.push(block.text);
+      else if (typeof block.content === "string") parts.push(block.content);
+      else if (block.functionCall?.name) parts.push(`${block.functionCall.name}(${JSON.stringify(block.functionCall.args || {})})`);
+      else if (block.functionResponse?.name) parts.push(`${block.functionResponse.name}: ${JSON.stringify(block.functionResponse.response || {})}`);
+      else if (block.name) parts.push(`${block.name}(${JSON.stringify(block.input || {})})`);
+    }
+  }
+  if (Array.isArray(msg.tool_calls)) {
+    for (const tc of msg.tool_calls) {
+      if (tc?.function?.name) parts.push(`${tc.function.name}(${tc.function.arguments || ""})`);
+    }
+  }
+  return parts.join("\n");
+}
+
+function pushUnique(arr, val, limit, maxLen) {
+  if (arr.length >= limit || !val) return;
+  const cleaned = redactSecretText(String(val)).replace(/\s+/g, " ").trim().slice(0, maxLen);
+  if (cleaned && !arr.includes(cleaned)) arr.push(cleaned);
+}
+
+function extractStructuredSummary(dropped, archiveRef) {
+  const goals = [];
+  const decisions = [];
+  const filesTouched = [];
+  const errorsObserved = [];
+
+  for (const msg of dropped) {
+    const role = msg?.role;
+    const text = extractTurnText(msg);
+    if (!text) continue;
+
+    for (const match of text.matchAll(FILE_PATH_RE)) {
+      pushUnique(filesTouched, match[1] || match[2], 12, 100);
+    }
+
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    for (const line of lines) {
+      if (ERROR_RE.test(line)) pushUnique(errorsObserved, line, 5, 140);
+      if ((role === "user" || !role) && GOAL_RE.test(line)) pushUnique(goals, line, 5, 120);
+      if ((role === "assistant" || role === "model") && DECISION_RE.test(line)) pushUnique(decisions, line, 5, 120);
+    }
+
+    if (role === "user" && goals.length === 0 && lines[0]) {
+      pushUnique(goals, lines[0], 5, 120);
+    }
+
+    const content = msg?.content ?? msg?.parts;
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (block?.is_error && typeof block.content === "string") {
+          pushUnique(errorsObserved, block.content, 5, 140);
+        }
+      }
+    }
+  }
+
+  return {
+    goals,
+    decisions,
+    filesTouched,
+    errorsObserved,
+    droppedTurns: dropped.length,
+    archiveRef,
+  };
+}
+
+function archiveDroppedTurns(dropped, opts) {
+  try {
+    const turns = redactSecretsInValue(dropped);
+    const digest = createHash("sha256").update(JSON.stringify(turns)).digest("hex");
+    const payload = {
+      version: 1,
+      digest,
+      createdAt: new Date().toISOString(),
+      droppedTurns: turns.length,
+      turns,
+    };
+
+    if (typeof opts?.archiveMiddleTurns === "function") {
+      const res = opts.archiveMiddleTurns(payload);
+      if (typeof res?.then === "function") {
+        res.catch(() => {});
+        return `sha256:${digest.slice(0, 24)}`;
+      }
+      if (typeof res === "string" && res) return res;
+      if (res && typeof res === "object") {
+        const ref = res.archiveRef || res.ref || res.path;
+        if (typeof ref === "string" && ref) return ref;
+      }
+      return `sha256:${digest.slice(0, 24)}`;
+    }
+
+    const shadowRoot = process.env.NINEROUTER_SHADOW_ROOT;
+    const dataDir = process.env.DATA_DIR;
+    const archiveDir = shadowRoot
+      ? path.join(shadowRoot, "summary-bridges")
+      : dataDir
+        ? path.join(dataDir, "shadow-backup", "summary-bridges")
+        : null;
+
+    if (!archiveDir) return null;
+
+    fs.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
+    const archivePath = path.join(archiveDir, `${digest.slice(0, 24)}.json`);
+    fs.writeFileSync(archivePath, JSON.stringify(payload, null, 2), { mode: 0o600 });
+    return archivePath;
+  } catch {
+    return null;
+  }
+}
+
+function fitBridgeToBudget(summary, maxChars) {
+  if (maxChars < BRIDGE_PREFIX.length) return null;
+  const format = (obj) => `${BRIDGE_PREFIX}${JSON.stringify(obj)}`;
+  let candidate = format(summary);
+  if (candidate.length <= maxChars) return candidate;
+
+  const trimmed = {
+    goals: [...summary.goals],
+    decisions: [...summary.decisions],
+    filesTouched: [...summary.filesTouched],
+    errorsObserved: [...summary.errorsObserved],
+    droppedTurns: summary.droppedTurns,
+    archiveRef: summary.archiveRef,
+  };
+
+  for (const field of ["errorsObserved", "decisions", "filesTouched", "goals"]) {
+    while (trimmed[field].length > 0) {
+      trimmed[field].pop();
+      candidate = format(trimmed);
+      if (candidate.length <= maxChars) return candidate;
+    }
+  }
+
+  if (trimmed.archiveRef !== null) {
+    trimmed.archiveRef = null;
+    candidate = format(trimmed);
+    if (candidate.length <= maxChars) return candidate;
+  }
+
+  const minimal = format({ droppedTurns: summary.droppedTurns });
+  if (minimal.length <= maxChars) return minimal;
+
+  return BRIDGE_PREFIX;
+}
+
+export function stripHistoryForContext(body, contextWindow, opts = {}) {
   const key = Array.isArray(body.messages) ? "messages"
     : Array.isArray(body.input) ? "input"
     : Array.isArray(body.contents) ? "contents"
@@ -153,12 +321,33 @@ export function stripHistoryForContext(body, contextWindow) {
   }
 
   if (head.length === older.length) return body;
-  return { ...body, [key]: [...systemMsgs, ...head, ...tail] };
+
+  const reserveForBridge = Math.min(240, Math.floor(budgetChars * 0.25));
+  while (head.length > 0 && total + reserveForBridge > budgetChars && budgetChars >= reserveForBridge * 2) {
+    const extra = head.pop();
+    total -= blockLength(contentOf(extra));
+  }
+
+  const droppedTurns = older.slice(head.length);
+  const archiveRef = archiveDroppedTurns(droppedTurns, opts);
+  const summary = extractStructuredSummary(droppedTurns, archiveRef);
+  const available = Math.max(0, Math.floor(budgetChars - total));
+  const bridgeText = fitBridgeToBudget(summary, available);
+
+  if (!bridgeText) {
+    return { ...body, [key]: [...systemMsgs, ...head, ...tail] };
+  }
+
+  const bridgeMsg = key === "contents"
+    ? { role: "user", parts: [{ text: bridgeText }] }
+    : { role: "user", content: bridgeText };
+
+  return { ...body, [key]: [...systemMsgs, ...head, bridgeMsg, ...tail] };
 }
 
 // Wrap a handleSingleModel callback so calls to a capacity-adapter model strip
 // history to fit its context window first. No-op passthrough when the pool is empty.
-export function withCapacityAdapterStripping(handleSingleModel, adapterModels) {
+export function withCapacityAdapterStripping(handleSingleModel, adapterModels, opts = {}) {
   const adapterSet = new Set(adapterModels);
   if (adapterSet.size === 0) return handleSingleModel;
   return (body, modelStr, ...rest) => {
@@ -167,7 +356,7 @@ export function withCapacityAdapterStripping(handleSingleModel, adapterModels) {
       const provider = slash > 0 ? modelStr.slice(0, slash) : "";
       const model = slash > 0 ? modelStr.slice(slash + 1) : modelStr;
       const { contextWindow } = getCapabilitiesForModel(provider, model);
-      body = stripHistoryForContext(body, contextWindow);
+      body = stripHistoryForContext(body, contextWindow, opts);
     }
     return handleSingleModel(body, modelStr, ...rest);
   };
