@@ -1,4 +1,5 @@
 // Public API barrel — all DB functions
+import fs from "node:fs";
 import { getAdapter } from "./driver.js";
 import { stringifyJson, parseJson } from "./helpers/jsonCol.js";
 import { keyAccessFromColumns, keyAccessToColumns, validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
@@ -192,4 +193,104 @@ export async function importDb(payload) {
 // Eager init helper (optional)
 export async function initDb() {
   await getAdapter();
+}
+
+function isSqliteDriverUnavailable(err) {
+  const code = err?.code || "";
+  const msg = String(err?.message || "");
+  return (
+    code === "ERR_UNKNOWN_BUILTIN_MODULE" ||
+    code === "ERR_MODULE_NOT_FOUND" ||
+    code === "MODULE_NOT_FOUND" ||
+    msg.includes("No such built-in module") ||
+    msg.includes("Cannot find module") ||
+    msg.includes("Cannot find package")
+  );
+}
+
+function formatQuickCheck(vals) {
+  const ok = vals.length === 1 && vals[0] === "ok";
+  return { ok, result: vals.join("; ") || "unknown" };
+}
+
+export async function checkSqliteIntegrity(dbOrPath) {
+  if (typeof dbOrPath === "string") {
+    if (!fs.existsSync(dbOrPath)) {
+      return { ok: false, result: "Database file not found" };
+    }
+    try {
+      const { DatabaseSync } = await import("node:sqlite");
+      const db = new DatabaseSync(dbOrPath, { readOnly: true });
+      try {
+        const rows = db.prepare("PRAGMA quick_check").all();
+        const vals = rows.map((r) => r?.quick_check ?? Object.values(r || {})[0]).filter(Boolean);
+        return formatQuickCheck(vals);
+      } finally {
+        try { db.close(); } catch {}
+      }
+    } catch (err) {
+      if (!isSqliteDriverUnavailable(err)) {
+        return { ok: false, result: err?.message || String(err) };
+      }
+    }
+
+    const nodeMajor = Number(String(process.versions.node || "0").split(".")[0]);
+    if (nodeMajor < 24) {
+      try {
+        const mod = await import("better-sqlite3");
+        const BetterSqlite3 = mod.default || mod;
+        const db = new BetterSqlite3(dbOrPath, { readonly: true, fileMustExist: true });
+        try {
+          const rows = db.prepare("PRAGMA quick_check").all();
+          const vals = rows.map((r) => r?.quick_check ?? Object.values(r || {})[0]).filter(Boolean);
+          return formatQuickCheck(vals);
+        } finally {
+          try { db.close(); } catch {}
+        }
+      } catch (err) {
+        if (!isSqliteDriverUnavailable(err)) {
+          return { ok: false, result: err?.message || String(err) };
+        }
+      }
+    }
+
+    try {
+      const mod = await import("sql.js");
+      const initSqlJs = mod.default || mod;
+      const SQL = await initSqlJs();
+      const db = new SQL.Database(fs.readFileSync(dbOrPath));
+      try {
+        const res = db.exec("PRAGMA quick_check");
+        const vals = (res[0]?.values || []).flat().filter(Boolean);
+        return formatQuickCheck(vals);
+      } finally {
+        try { db.close(); } catch {}
+      }
+    } catch (err) {
+      return { ok: false, result: err?.message || String(err) };
+    }
+  }
+
+  if (dbOrPath && typeof dbOrPath === "object") {
+    try {
+      let rows = [];
+      if (typeof dbOrPath.all === "function") {
+        rows = dbOrPath.all("PRAGMA quick_check");
+      } else if (typeof dbOrPath.get === "function") {
+        const row = dbOrPath.get("PRAGMA quick_check");
+        rows = row ? [row] : [];
+      } else if (typeof dbOrPath.prepare === "function") {
+        rows = dbOrPath.prepare("PRAGMA quick_check").all();
+      } else {
+        return { ok: false, result: "Unsupported database handle" };
+      }
+      const vals = rows.map((r) => r?.quick_check ?? Object.values(r || {})[0]).filter(Boolean);
+      const ok = vals.length === 1 && vals[0] === "ok";
+      return { ok, result: vals.join("; ") || "unknown" };
+    } catch (err) {
+      return { ok: false, result: err?.message || String(err) };
+    }
+  }
+
+  return { ok: false, result: "Invalid database argument" };
 }
