@@ -368,6 +368,9 @@ function buildCliPackage() {
     ["src/lib/pxpipe", "src/lib/pxpipe"],
     ["src/lib/headroom", "src/lib/headroom"],
     ["src/lib/mcp", "src/lib/mcp"],
+    ["open-sse/config", "open-sse/config"],
+    ["open-sse/translator", "open-sse/translator"],
+    ["open-sse/utils", "open-sse/utils"],
   ];
   for (const [srcRel, destRel] of runtimeDirs) {
     const src = path.join(appDir, srcRel);
@@ -376,11 +379,14 @@ function buildCliPackage() {
       copyRecursive(src, dest);
     }
   }
-  const browserPoolSrc = path.join(appDir, "open-sse", "services", "browserPool.js");
-  const browserPoolDest = path.join(cliAppDir, "open-sse", "services", "browserPool.js");
-  if (fs.existsSync(browserPoolSrc)) {
-    fs.mkdirSync(path.dirname(browserPoolDest), { recursive: true });
-    fs.copyFileSync(browserPoolSrc, browserPoolDest);
+  const openSseServices = ["browserPool.js", "emptyFailover.js", "antigravity429Guard.js"];
+  for (const svc of openSseServices) {
+    const src = path.join(appDir, "open-sse", "services", svc);
+    const dest = path.join(cliAppDir, "open-sse", "services", svc);
+    if (fs.existsSync(src)) {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(src, dest);
+    }
   }
   console.log("✅ Copied IPC & worker runtime files\n");
 
