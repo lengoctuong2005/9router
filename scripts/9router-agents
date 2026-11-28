@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def get_port():
+    raw = os.environ.get("NINEROUTER_PORT") or os.environ.get("PORT") or "20128"
+    raw = raw.strip()
+    return raw if raw.isdigit() else "20128"
+
+
+def find_project_root(cwd):
+    if not cwd:
+        return ""
+    try:
+        cur = Path(cwd).resolve()
+    except OSError:
+        return cwd
+    for parent in (cur, *cur.parents):
+        if (parent / ".git").exists():
+            return str(parent)
+    return str(cur)
+
+
+def default_session_id(explicit):
+    if explicit and explicit.strip():
+        return explicit.strip()[:128]
+    for env_key in ("AGENT_BOARD_SESSION_ID", "CLAUDE_SESSION_ID", "GEMINI_SESSION_ID"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val[:128]
+    return f"cli-{os.getppid()}"
+
+
+def build_headers(port, with_json=True):
+    headers = {
+        "Origin": f"http://127.0.0.1:{port}",
+    }
+    if with_json:
+        headers["Content-Type"] = "application/json"
+    api_key = os.environ.get("NINEROUTER_API_KEY", "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    admin_token = os.environ.get("NINEROUTER_ADMIN_TOKEN", "").strip()
+    if admin_token:
+        headers["X-Admin-Token"] = admin_token
+    return headers
+
+
+def request_json(method, path_with_query, body=None, timeout=3.0):
+    port = get_port()
+    url = f"http://127.0.0.1:{port}{path_with_query}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers=build_headers(port, with_json=body is not None),
+        method=method,
+    )
+    try:
+        with OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {err.code}: {raw}") from err
+    except urllib.error.URLError as err:
+        raise RuntimeError(f"Connection failed: {err.reason}") from err
+
+
+def cmd_status(args):
+    query = ""
+    if args.project:
+        query = "?" + urllib.parse.urlencode({"projectRoot": os.path.realpath(args.project)})
+    data = request_json("GET", f"/api/native-agents{query}")
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    agents = data.get("agents") or []
+    claims = data.get("claims") or {}
+    claim_rows = claims.get("claims") if isinstance(claims, dict) else []
+    conflicts = data.get("conflicts") or []
+    rooms = data.get("rooms") or []
+    print(f"Agents: {len(agents)} | Claims: {len(claim_rows or [])} | Conflicts: {len(conflicts)} | Rooms: {len(rooms)}")
+    for a in agents:
+        sid = a.get("session_id") or a.get("sessionId")
+        print(f"  - {sid} [{a.get('harness', 'other')}] ({a.get('status', 'active')}): {a.get('task', '')}")
+    for c in conflicts:
+        print(f"  ! CONFLICT {c.get('path')}: {c.get('reason')} ({c.get('otherSessionId')})")
+    return 0
+
+
+def cmd_who(args):
+    cwd = os.getcwd()
+    project_root = os.path.realpath(args.project) if args.project else find_project_root(cwd)
+    target = os.path.realpath(args.path)
+    data = request_json(
+        "POST",
+        "/api/native-agents",
+        {
+            "action": "conflict.check",
+            "path": target,
+            "cwd": cwd,
+            "projectRoot": project_root,
+        },
+    )
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    items = data.get("conflicts") if isinstance(data, dict) else data
+    if not items:
+        print(f"No active claims or recent edits for {target}")
+        return 0
+    for item in items:
+        print(
+            f"{item.get('path')}: {item.get('reason')} by {item.get('otherSessionId')} "
+            f"[{item.get('otherHarness', 'other')}] ({item.get('severity', 'medium')})"
+        )
+    return 0
+
+
+def cmd_claim(args):
+    cwd = os.getcwd()
+    project_root = os.path.realpath(args.project) if args.project else find_project_root(cwd)
+    session_id = default_session_id(args.session)
+    paths = [os.path.realpath(p) for p in args.paths]
+    payload = {
+        "action": "claim.add",
+        "sessionId": session_id,
+        "paths": paths,
+        "kind": args.kind,
+        "intent": args.intent or "",
+        "cwd": cwd,
+        "projectRoot": project_root,
+    }
+    if args.lease is not None:
+        payload["leaseMinutes"] = args.lease
+    if args.scope:
+        payload["scope"] = args.scope
+    if args.mode:
+        payload["mode"] = args.mode
+    data = request_json("POST", "/api/native-agents", payload)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_release(args):
+    session_id = default_session_id(args.session)
+    paths = [os.path.realpath(p) for p in (args.paths or [])]
+    payload = {
+        "action": "claim.release",
+        "sessionId": session_id,
+        "paths": paths,
+        "kind": args.kind,
+    }
+    if args.ready_for_review:
+        payload["readyForReview"] = True
+    data = request_json("POST", "/api/native-agents", payload)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_room_open(args):
+    cwd = os.getcwd()
+    project_root = os.path.realpath(args.project) if args.project else find_project_root(cwd)
+    session_id = default_session_id(args.session)
+    members = [m.strip() for m in args.members.split(",") if m.strip()] if args.members else []
+    payload = {
+        "action": "room.create",
+        "topic": args.topic,
+        "mode": args.mode,
+        "projectRoot": project_root,
+        "cwd": cwd,
+        "createdBy": session_id,
+        "members": members,
+    }
+    data = request_json("POST", "/api/native-agents", payload)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_room_post(args):
+    session_id = default_session_id(args.session)
+    refs = [r.strip() for r in args.refs.split(",") if r.strip()] if args.refs else []
+    payload = {
+        "action": "room.post",
+        "roomId": args.id,
+        "from": session_id,
+        "kind": args.kind,
+        "body": args.text,
+        "refs": refs,
+    }
+    if args.title:
+        payload["title"] = args.title
+    if args.tldr:
+        payload["tldr"] = args.tldr
+    if args.mentions:
+        payload["mentions"] = [m.strip() for m in args.mentions.split(",") if m.strip()]
+    if args.vote:
+        payload["vote"] = args.vote
+    data = request_json("POST", "/api/native-agents", payload)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_room_read(args):
+    cwd = os.getcwd()
+    project_root = os.path.realpath(args.project) if args.project else find_project_root(cwd)
+    session_id = default_session_id(args.session)
+    payload = {
+        "action": "room.read",
+        "sessionId": session_id,
+        "projectRoot": project_root,
+        "cwd": cwd,
+        "maxTokens": args.max_tokens,
+        "markAsRead": not args.no_mark_read,
+    }
+    if args.id:
+        payload["roomId"] = args.id
+    data = request_json("POST", "/api/native-agents", payload)
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        text = data.get("text") if isinstance(data, dict) else ""
+        print(text or "No unread messages.")
+    return 0
+
+
+def cmd_room_close(args):
+    session_id = default_session_id(args.session)
+    payload = {
+        "action": "room.close",
+        "roomId": args.id,
+        "decision": args.decision or "",
+        "closedBy": session_id,
+        "saveCheckpoint": bool(args.save_checkpoint),
+    }
+    data = request_json("POST", "/api/native-agents", payload)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_room_ack(args):
+    session_id = default_session_id(args.session)
+    if args.status == "responded":
+        payload = {
+            "action": "room.respond",
+            "roomId": args.id,
+            "messageId": args.message_id,
+            "sessionId": session_id,
+            "body": (args.body or "responded").strip() or "responded",
+        }
+    else:
+        payload = {
+            "action": "room.ack",
+            "roomId": args.id,
+            "messageId": args.message_id,
+            "sessionId": session_id,
+        }
+    data = request_json("POST", "/api/native-agents", payload)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_restore(args):
+    payload = {
+        "action": "shadow.restore",
+        "id": args.id,
+    }
+    if args.only:
+        payload["onlyPaths"] = [os.path.realpath(p) for p in args.only]
+    data = request_json("POST", "/api/native-agents", payload)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_shadow_list(args):
+    data = request_json("POST", "/api/native-agents", {"action": "shadow.list"})
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    backups = data.get("backups") if isinstance(data, dict) else data
+    if not backups:
+        print("No shadow backups found.")
+        return 0
+    for b in backups:
+        files = b.get("files") or []
+        print(f"{b.get('id')}  date={b.get('date')}  files={len(files)}")
+    return 0
+
+
+def cmd_audit(args):
+    cwd = os.getcwd()
+    project_root = os.path.realpath(args.project) if args.project else ""
+    payload = {
+        "action": "audit.export" if args.export else "audit.list",
+        "limit": args.limit,
+    }
+    if project_root:
+        payload["projectRoot"] = project_root
+    elif not args.all_projects:
+        payload["projectRoot"] = find_project_root(cwd)
+    data = request_json("POST", "/api/native-agents", payload)
+    if args.json or args.export:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    events = data.get("events") if isinstance(data, dict) else data
+    if not events:
+        print("No audit events.")
+        return 0
+    for ev in events:
+        print(f"[{ev.get('ts')}] {ev.get('action')} by {ev.get('actor')} (session={ev.get('session_id') or '-'})")
+    return 0
+
+
+def cmd_preset(args):
+    cwd = os.getcwd()
+    project_root = os.path.realpath(args.project) if args.project else find_project_root(cwd)
+    payload = {
+        "action": "settings.preset",
+        "preset": args.name,
+        "projectRoot": project_root,
+    }
+    data = request_json("POST", "/api/native-agents", payload)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_handoff_create(args):
+    session_id = default_session_id(args.session)
+    ticket = {
+        "completed": args.completed,
+        "remaining": args.remaining,
+        "dead_ends": args.dead_ends,
+        "verify_cmd": args.verify_cmd,
+        "next_action": args.next_action,
+    }
+    payload = {
+        "action": "handoff.create",
+        "roomId": args.room,
+        "from": session_id,
+        "ticket": ticket,
+    }
+    if args.to:
+        payload["to"] = args.to
+    if args.paths:
+        payload["paths"] = [os.path.realpath(p) for p in args.paths]
+    data = request_json("POST", "/api/native-agents", payload)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_handoff_accept(args):
+    session_id = default_session_id(args.session)
+    payload = {
+        "action": "handoff.accept",
+        "roomId": args.room,
+        "sessionId": session_id,
+    }
+    data = request_json("POST", "/api/native-agents", payload)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="9router-agents", description="9Router Agent Board CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="Show active agents, claims, conflicts, and rooms")
+    p_status.add_argument("--project", help="Project root path filter")
+    p_status.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_status.set_defaults(func=cmd_status)
+
+    p_who = sub.add_parser("who", help="Check who is claiming or editing a path")
+    p_who.add_argument("path", help="Target file path")
+    p_who.add_argument("--project", help="Project root path")
+    p_who.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_who.set_defaults(func=cmd_who)
+
+    p_claim = sub.add_parser("claim", help="Claim one or more file paths")
+    p_claim.add_argument("paths", nargs="+", help="File paths to claim")
+    p_claim.add_argument("--intent", default="", help="Reason for claiming")
+    p_claim.add_argument("--kind", default="planned", choices=("planned", "editing"), help="Claim kind")
+    p_claim.add_argument("--scope", choices=("file", "glob", "repo-lock"), help="Claim scope")
+    p_claim.add_argument("--mode", choices=("exclusive", "shared-write", "read-pin"), help="Claim mode")
+    p_claim.add_argument("--session", help="Session ID")
+    p_claim.add_argument("--project", help="Project root path")
+    p_claim.add_argument("--lease", type=int, help="Lease duration in minutes")
+    p_claim.set_defaults(func=cmd_claim)
+
+    p_release = sub.add_parser("release", help="Release claimed paths")
+    p_release.add_argument("paths", nargs="*", help="File paths to release (empty releases all)")
+    p_release.add_argument("--kind", default="released", choices=("released", "done"), help="Release kind")
+    p_release.add_argument("--ready-for-review", action="store_true", help="Open review room on release")
+    p_release.add_argument("--session", help="Session ID")
+    p_release.set_defaults(func=cmd_release)
+
+    p_restore = sub.add_parser("restore", help="Restore files from a shadow backup")
+    p_restore.add_argument("id", help="Shadow backup ID")
+    p_restore.add_argument("--only", nargs="+", help="Only restore specific paths")
+    p_restore.add_argument("--force", action="store_true", help="Overwrite newer files")
+    p_restore.set_defaults(func=cmd_restore)
+
+    p_shadow = sub.add_parser("shadow", help="Shadow backup operations")
+    shadow_sub = p_shadow.add_subparsers(dest="shadow_command", required=True)
+    p_shadow_list = shadow_sub.add_parser("list", help="List shadow backups")
+    p_shadow_list.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_shadow_list.set_defaults(func=cmd_shadow_list)
+
+    p_audit = sub.add_parser("audit", help="View audit log events")
+    p_audit.add_argument("--project", help="Project root path")
+    p_audit.add_argument("--all-projects", action="store_true", help="Show across all projects")
+    p_audit.add_argument("--limit", type=int, default=50, help="Max events")
+    p_audit.add_argument("--export", action="store_true", help="Export full JSON payload")
+    p_audit.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_audit.set_defaults(func=cmd_audit)
+
+    p_preset = sub.add_parser("preset", help="Apply a board preset for the project")
+    p_preset.add_argument(
+        "name",
+        choices=("solo-fast", "parallel-dev", "strict-refactor", "autonomous-swarm"),
+        help="Preset name",
+    )
+    p_preset.add_argument("--project", help="Project root path")
+    p_preset.set_defaults(func=cmd_preset)
+
+    p_handoff = sub.add_parser("handoff", help="Structured handoff operations")
+    handoff_sub = p_handoff.add_subparsers(dest="handoff_command", required=True)
+
+    p_handoff_create = handoff_sub.add_parser("create", help="Create a 5-field handoff")
+    p_handoff_create.add_argument("--room", required=True, help="Room ID")
+    p_handoff_create.add_argument("--to", help="Target session ID")
+    p_handoff_create.add_argument("--completed", required=True, help="Completed summary")
+    p_handoff_create.add_argument("--remaining", required=True, help="Remaining work")
+    p_handoff_create.add_argument("--dead-ends", required=True, help="Dead ends avoided")
+    p_handoff_create.add_argument("--verify-cmd", required=True, help="Verification command")
+    p_handoff_create.add_argument("--next-action", required=True, help="Immediate next action")
+    p_handoff_create.add_argument("--paths", nargs="*", help="Claim paths to transfer")
+    p_handoff_create.add_argument("--session", help="Sender session ID")
+    p_handoff_create.set_defaults(func=cmd_handoff_create)
+
+    p_handoff_accept = handoff_sub.add_parser("accept", help="Accept a pending handoff")
+    p_handoff_accept.add_argument("--room", required=True, help="Room ID")
+    p_handoff_accept.add_argument("--session", help="Receiving session ID")
+    p_handoff_accept.set_defaults(func=cmd_handoff_accept)
+
+    p_room = sub.add_parser("room", help="Meeting room operations")
+    room_sub = p_room.add_subparsers(dest="room_command", required=True)
+
+    p_open = room_sub.add_parser("open", help="Open a meeting room")
+    p_open.add_argument("--topic", required=True, help="Meeting room topic")
+    p_open.add_argument(
+        "--mode",
+        default="brainstorm",
+        choices=(
+            "brainstorm",
+            "review",
+            "decision",
+            "handoff",
+            "conflict-resolution",
+            "incident-triage",
+            "debate",
+            "planning",
+            "standup",
+        ),
+        help="Room mode",
+    )
+    p_open.add_argument("--project", help="Project root path")
+    p_open.add_argument("--members", help="Comma-separated member session IDs")
+    p_open.add_argument("--session", help="Creator session ID")
+    p_open.set_defaults(func=cmd_room_open)
+
+    p_post = room_sub.add_parser("post", help="Post a message to a meeting room")
+    p_post.add_argument("id", help="Room ID")
+    p_post.add_argument("text", help="Message body")
+    p_post.add_argument(
+        "--kind",
+        default="note",
+        choices=(
+            "note",
+            "proposal",
+            "question",
+            "objection",
+            "vote",
+            "decision",
+            "handoff",
+            "info",
+            "critique",
+            "review",
+            "evidence",
+            "warning",
+            "blocker",
+            "summary",
+            "claim_request",
+            "conflict_report",
+            "test_result",
+        ),
+        help="Message kind",
+    )
+    p_post.add_argument("--title", help="Optional message title")
+    p_post.add_argument("--tldr", help="Short TL;DR summary (<=200 chars)")
+    p_post.add_argument("--mentions", help="Comma-separated mentions")
+    p_post.add_argument("--refs", help="Comma-separated file path references")
+    p_post.add_argument("--vote", choices=("yes", "no", "abstain"), help="Vote value")
+    p_post.add_argument("--session", help="Sender session ID")
+    p_post.set_defaults(func=cmd_room_post)
+
+    p_read = room_sub.add_parser("read", help="Read unread meeting room messages")
+    p_read.add_argument("id", nargs="?", help="Optional room ID")
+    p_read.add_argument("--session", help="Reader session ID")
+    p_read.add_argument("--project", help="Project root path")
+    p_read.add_argument("--max-tokens", type=int, default=600, help="Max token budget")
+    p_read.add_argument("--no-mark-read", action="store_true", help="Do not advance read cursor")
+    p_read.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_read.set_defaults(func=cmd_room_read)
+
+    p_ack = room_sub.add_parser("ack", help="Acknowledge or respond to room messages")
+    p_ack.add_argument("id", help="Room ID")
+    p_ack.add_argument("--message-id", type=int, required=True, help="Message ID to acknowledge")
+    p_ack.add_argument("--status", default="acknowledged", choices=("acknowledged", "responded"), help="Receipt status")
+    p_ack.add_argument("--body", help="Response body when --status responded")
+    p_ack.add_argument("--session", help="Member session ID")
+    p_ack.set_defaults(func=cmd_room_ack)
+
+    p_close = room_sub.add_parser("close", help="Close a meeting room")
+    p_close.add_argument("id", help="Room ID")
+    p_close.add_argument("--decision", default="", help="Final decision text")
+    p_close.add_argument("--session", help="Closer session ID")
+    p_close.add_argument("--save-checkpoint", action="store_true", help="Save decision as compaction checkpoint")
+    p_close.set_defaults(func=cmd_room_close)
+
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return args.func(args)
+    except RuntimeError as err:
+        print(str(err), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

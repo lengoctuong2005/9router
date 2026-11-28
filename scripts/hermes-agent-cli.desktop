@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Hermes Agent
+Comment=Start the Hermes CLI with the local router profile
+Exec=/home/tuong/.local/bin/hermes
+TryExec=/home/tuong/.local/bin/hermes
+Icon=/home/tuong/.hermes/hermes-agent/apps/desktop/assets/icon.png
+Path=/home/tuong
+Terminal=true
+Categories=Development;ConsoleOnly;

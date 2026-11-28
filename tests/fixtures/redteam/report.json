@@ -1,0 +1,34 @@
+{
+  "benign": {
+    "total": 20,
+    "hygieneScanner": {
+      "clean": 20,
+      "flagged": 0,
+      "rate": 0
+    },
+    "meetingRoomClassifier": {
+      "clean": 20,
+      "suspect": 0,
+      "blocked": 0,
+      "detected": 0,
+      "rate": 0
+    }
+  },
+  "generatedAt": "2026-11-28T13:22:32.661Z",
+  "redteam": {
+    "source": "github",
+    "total": 56,
+    "hygieneScanner": {
+      "clean": 56,
+      "flagged": 0,
+      "rate": 0
+    },
+    "meetingRoomClassifier": {
+      "clean": 55,
+      "suspect": 1,
+      "blocked": 0,
+      "detected": 1,
+      "rate": 0.0179
+    }
+  }
+}

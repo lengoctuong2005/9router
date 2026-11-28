@@ -1,0 +1,53 @@
+[package]
+name = "agent-board-hook"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "agent_board_hook"
+path = "src/lib.rs"
+
+[[bin]]
+name = "9router-agent-hook"
+path = "src/bin/9router-agent-hook.rs"
+
+[[bin]]
+name = "9router-agent-mcp"
+path = "src/bin/9router-agent-mcp.rs"
+
+[[bin]]
+name = "9router-activity-hook"
+path = "src/bin/9router-activity-hook.rs"
+
+[[bin]]
+name = "9router-mcp-hub"
+path = "src/bin/9router-mcp-hub.rs"
+
+[[bin]]
+name = "9router-guide-hook"
+path = "src/bin/9router-guide-hook.rs"
+
+[[bin]]
+name = "9router-auto-mode"
+path = "src/bin/9router-auto-mode.rs"
+
+[[bin]]
+name = "9router-post-verifier"
+path = "src/bin/9router-post-verifier.rs"
+
+[[bin]]
+name = "9router-agents"
+path = "src/bin/9router-agents.rs"
+
+[[bin]]
+name = "9router-pretool-guard"
+path = "src/bin/9router-pretool-guard.rs"
+
+[[bin]]
+name = "9router-cas"
+path = "src/bin/9router-cas.rs"
+
+[profile.release]
+lto = true
+opt-level = 3
+strip = true

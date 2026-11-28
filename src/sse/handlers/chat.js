@@ -1,0 +1,592 @@
+import "open-sse/index.js";
+import crypto from "crypto";
+
+import {
+  getProviderCredentials,
+  markAccountUnavailable,
+  clearAccountError,
+  extractApiKey,
+  isValidApiKey,
+} from "../services/auth.js";
+import {
+  handleAntigravityQuotaError,
+  clearAntigravityStrikes,
+  getAntigravityQuotaCache,
+  getAntigravityModelQuota,
+} from "../services/antigravityQuota.js";
+import {
+  isDetailFreeAntigravity429,
+  fingerprintAntigravityRequestBody,
+  fingerprintAntigravityFamilyBody,
+  getActiveAntigravityRefusal,
+  rememberAntigravityContentRefusal,
+  buildAntigravityRefusalReplayResponse,
+} from "open-sse/services/antigravity429Guard.js";
+import { getSettings } from "@/lib/localDb";
+import { getTodayCostSummaryCached } from "@/lib/db/repos/usageRepo.js";
+import { getModelInfo, getComboModels } from "../services/model.js";
+import { handleChatCore } from "open-sse/handlers/chatCore.js";
+import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
+import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
+import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
+import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
+import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
+import { handleComboChat, handleFusionChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
+import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
+import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
+import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
+import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
+import { resolveSessionIdentity, createChronosTraceContext } from "open-sse/utils/sessionManager.js";
+import * as log from "../utils/logger.js";
+import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
+import { getProjectIdForConnection } from "open-sse/services/projectId.js";
+import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
+import { normalizeClaudeCodePayload } from "open-sse/services/claudeAntigravityWrapper.js";
+import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
+import { resolveSmartChoice } from "../services/systemoneRouter.js";
+import { applyChronosComboWeights } from "@/lib/agents/agentBoard.js";
+import {
+  acquireAccountSlot,
+  attachSlotToResponse,
+  checkCircuitState,
+  recordCircuitFailure,
+  recordCircuitSuccess,
+  releaseCircuitProbe,
+  resolveAccountConcurrencyLimit,
+} from "../services/accountConcurrency.js";
+
+function computeSessionStickyKey(request, body, apiKey) {
+  const h = request?.headers;
+  const explicit = h?.get?.("x-session-id")
+    || h?.get?.("x-claude-session-id")
+    || h?.get?.("x-claude-code-session-id")
+    || h?.get?.("x-conversation-id");
+  if (explicit && explicit.trim()) return explicit.trim().slice(0, 128);
+  const msgs = Array.isArray(body?.messages) ? body.messages.slice(0, 2) : (Array.isArray(body?.input) ? body.input.slice(0, 2) : []);
+  if (msgs.length === 0) return null;
+  const scope = apiKey || h?.get?.("user-agent") || "local";
+  return crypto.createHash("sha256").update(`${scope}:${JSON.stringify(msgs)}`).digest("hex").slice(0, 16);
+}
+
+/**
+ * Handle chat completion request
+ * Supports: OpenAI, Claude, Gemini, OpenAI Responses API formats
+ * Format detection and translation handled by translator
+ */
+export async function handleChat(request, clientRawRequest = null) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    log.warn("CHAT", "Invalid JSON body");
+    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
+  }
+
+  // Build clientRawRequest for logging (if not provided)
+  if (!clientRawRequest) {
+    const url = new URL(request.url);
+    clientRawRequest = {
+      endpoint: url.pathname,
+      body,
+      headers: Object.fromEntries(request.headers.entries())
+    };
+  }
+  normalizeClaudeCodePayload(body, clientRawRequest?.headers);
+  // Claude Code marks a 1M-context request as `<model>[1m]`; the marker matches
+  // no combo, alias or provider/model pair, so it must not reach resolution.
+  // The capability travels in the anthropic-beta header, forwarded as-is.
+  const { model: modelStr, contextMarker } = stripModelContextMarker(body.model);
+  if (contextMarker) body.model = modelStr;
+
+  const session = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
+  const sessionId = session?.sessionId || null;
+  const chronosTrace = createChronosTraceContext({ headers: clientRawRequest?.headers, body, sessionId });
+  if (chronosTrace && clientRawRequest && !clientRawRequest.chronos) {
+    clientRawRequest.chronos = chronosTrace;
+  }
+
+  // Request summary is emitted as the unified "▶" line in chatCore (has fmt/thinking/account)
+
+  // Log API key (masked)
+  const authHeader = request.headers.get("Authorization");
+  const apiKey = extractApiKey(request);
+  if (authHeader && apiKey) {
+    const masked = log.maskKey(apiKey);
+    log.debug("AUTH", `API Key: ${masked}`);
+  } else {
+    log.debug("AUTH", "No API key provided (local mode)");
+  }
+
+  // Enforce API key if enabled in settings
+  const settings = await getSettings();
+  if (settings.requireApiKey) {
+    if (!apiKey) {
+      log.warn("AUTH", "Missing API key (requireApiKey=true)");
+      return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
+    }
+    const valid = await isValidApiKey(apiKey);
+    if (!valid) {
+      log.warn("AUTH", "Invalid API key (requireApiKey=true)");
+      return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
+    }
+  }
+
+  if (!modelStr) {
+    log.warn("CHAT", "Missing model");
+    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
+  }
+
+  // Per-key access control: a restricted key may call only its listed combos and
+  // models. Checked once on the requested target, before bypass, combo expansion
+  // and any credential lookup; an allowed combo grants the members it routes to.
+  const keyAccess = await getKeyAccessContext(request);
+  const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr);
+  if (keyAccessDenied) return keyAccessDenied;
+
+  // Bypass naming/warmup requests before combo rotation to avoid wasting rotation slots
+  const userAgent = request?.headers?.get("user-agent") || "";
+  const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
+  if (bypassResponse) return bypassResponse.response || bypassResponse;
+
+  let effectiveModelStr = modelStr;
+  if (Number.isFinite(settings.dailyBudgetUsd) && settings.dailyBudgetUsd > 0) {
+    try {
+      const todayCost = await getTodayCostSummaryCached();
+      if (todayCost && todayCost.totalCostUsd >= settings.dailyBudgetUsd) {
+        const fallbackCombo = typeof settings.dailyBudgetFallbackCombo === "string"
+          ? settings.dailyBudgetFallbackCombo.trim()
+          : "";
+        if (fallbackCombo && effectiveModelStr === fallbackCombo) {
+          log.debug("BUDGET", `Daily budget $${settings.dailyBudgetUsd} exceeded, allowing direct fallback target "${fallbackCombo}"`);
+        } else if (fallbackCombo) {
+          const isValidFallback = fallbackCombo.includes("/") || Boolean(await getComboModels(fallbackCombo));
+          if (!isValidFallback) {
+            log.warn("BUDGET", `Daily budget $${settings.dailyBudgetUsd} exceeded ($${todayCost.totalCostUsd.toFixed(4)}), invalid fallback "${fallbackCombo}", rejecting "${effectiveModelStr}"`);
+            return errorResponse(HTTP_STATUS.RATE_LIMITED, `Daily budget limit exceeded ($${todayCost.totalCostUsd.toFixed(4)} / $${settings.dailyBudgetUsd})`);
+          }
+          const fallbackDenied = await enforceKeyAccess(keyAccess, fallbackCombo);
+          if (fallbackDenied) return fallbackDenied;
+          log.warn("BUDGET", `Daily budget $${settings.dailyBudgetUsd} exceeded ($${todayCost.totalCostUsd.toFixed(4)}), rerouting "${effectiveModelStr}" to "${fallbackCombo}"`);
+          effectiveModelStr = fallbackCombo;
+          body = { ...body, model: fallbackCombo };
+        } else {
+          log.warn("BUDGET", `Daily budget $${settings.dailyBudgetUsd} exceeded ($${todayCost.totalCostUsd.toFixed(4)}), rejecting "${effectiveModelStr}"`);
+          return errorResponse(HTTP_STATUS.RATE_LIMITED, `Daily budget limit exceeded ($${todayCost.totalCostUsd.toFixed(4)} / $${settings.dailyBudgetUsd})`);
+        }
+      }
+    } catch (e) {
+      log.warn("BUDGET", `Daily budget check failed: ${e.message}`);
+    }
+  }
+
+  const requiredCapabilities = detectRequiredCapabilities(body);
+
+  const hasUserMsg = Array.isArray(body?.messages)
+    ? body.messages.some((m) => m?.role === "user")
+    : Array.isArray(body?.input) && body.input.some((m) => m?.role === "user");
+  const legacyVaultTurn = hasUserMsg && Array.isArray(body?.messages);
+  if (chronosTrace || legacyVaultTurn) {
+    const uaLower = userAgent.toLowerCase();
+    const isHookCapturedClient = uaLower.includes("claude-cli") || uaLower.includes("claude-code") || uaLower.includes("gemini-cli");
+    const clientSource = isHookCapturedClient
+      ? (uaLower.includes("claude") ? "claude" : (uaLower.includes("gemini") ? "gemini" : "cli"))
+      : (uaLower.includes("hermes")
+        ? "hermes"
+        : (request?.headers?.get("x-title") || userAgent || "api").slice(0, 64));
+    const rawSession = session?.source === "header" || session?.source === "body"
+      ? String(sessionId || "").replace(/^(?:claude|antigravity):/, "")
+      : "";
+    const lookupSessionId = rawSession || (!isHookCapturedClient ? computeSessionStickyKey(request, body, apiKey) : "");
+    const allowContentCapture = legacyVaultTurn || (chronosTrace && process.env.CHRONOS_CAPTURE_PROMPTS === "1");
+
+    import("@/lib/prompts/promptVault.js")
+      .then((m) => {
+        let turnMeta = null;
+        if (hasUserMsg && !isHookCapturedClient && allowContentCapture && lookupSessionId) {
+          turnMeta = m.capturePromptFromChat?.({ client: clientSource, sessionId: lookupSessionId, model: effectiveModelStr, body });
+        } else if (chronosTrace && hasUserMsg && lookupSessionId) {
+          turnMeta = m.findExistingPromptTurn?.({ sessionId: lookupSessionId, body });
+        }
+        if (!chronosTrace) return;
+        m.recordChronosCorrelation?.({
+          traceId: chronosTrace.traceId,
+          sessionId: turnMeta?.sessionId || lookupSessionId || sessionId || null,
+          turnSeq: Number.isInteger(turnMeta?.seq) ? turnMeta.seq : null,
+          turnEntryId: Number.isInteger(turnMeta?.id) ? turnMeta.id : null,
+          turnKnown: Boolean(turnMeta?.sessionId && Number.isInteger(turnMeta?.seq)),
+          client: clientSource,
+          model: effectiveModelStr,
+        });
+      })
+      .catch(() => {});
+  }
+
+  // Check if model is a combo (has multiple models with fallback)
+  const comboModels = await getComboModels(effectiveModelStr);
+  if (comboModels) {
+    const weightedComboModels = await applyChronosComboWeights(comboModels);
+    const comboStrategies = settings.comboStrategies || {};
+    const comboSpecificStrategy = comboStrategies[effectiveModelStr]?.fallbackStrategy;
+    const comboStrategy = comboSpecificStrategy || settings.comboStrategy || "fallback";
+    const augmentedModels = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter(weightedComboModels, requiredCapabilities, settings), weightedComboModels);
+    const adapterAdded = augmentedModels.filter((m) => !weightedComboModels.includes(m));
+
+    if (comboStrategy === "fusion") {
+      log.info("CHAT", `Combo "${effectiveModelStr}" with ${weightedComboModels.length} models (strategy: fusion)`);
+      return handleFusionChat({
+        body,
+        models: weightedComboModels,
+        handleSingleModel: (b, m, isPanel) => {
+          let cleanRawReq = clientRawRequest;
+          if (isPanel && clientRawRequest) {
+            const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
+            cleanRawReq = { ...clientRawRequest, body: cleanBody };
+          }
+          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
+        },
+        log,
+        comboName: effectiveModelStr,
+        judgeModel: comboStrategies[effectiveModelStr]?.judgeModel,
+        tuning: comboStrategies[effectiveModelStr]?.fusionTuning,
+      });
+    }
+
+    const comboStickyLimit = settings.comboStickyRoundRobinLimit;
+    const comboCfg = comboStrategies[effectiveModelStr] || {};
+    log.info("CHAT", `Combo "${effectiveModelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
+    return handleComboChat({
+      body,
+      models: augmentedModels,
+      handleSingleModel: withCapacityAdapterStripping(
+        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        adapterAdded
+      ),
+      log,
+      comboName: effectiveModelStr,
+      comboStrategy,
+      comboStickyLimit,
+      sessionId,
+      smartPolicy: comboCfg.smartPolicy || "smart",
+      sessionSticky: comboCfg.sessionSticky !== false,
+      confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
+      resolveSmartChoice: comboStrategy === "smart"
+        ? (b, m) => resolveSmartChoice({
+            body: b,
+            models: m,
+            routerModel: comboCfg.routerModel,
+            log,
+          })
+        : null,
+    });
+  }
+
+  // Single model request — may still switch to a capacity-adapter model if the
+  // target lacks a capability the request needs (e.g. no vision, request has an image).
+  const soloAugmented = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter([effectiveModelStr], requiredCapabilities, settings), [effectiveModelStr]);
+  if (soloAugmented.length > 1) {
+    const adapterAdded = soloAugmented.filter((m) => m !== effectiveModelStr);
+    log.info("CHAT", `Capacity adapter for [${[...requiredCapabilities].join(",")}] on "${effectiveModelStr}" → trying ${soloAugmented.join(", ")}`);
+    return handleComboChat({
+      body,
+      models: soloAugmented,
+      handleSingleModel: withCapacityAdapterStripping(
+        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        adapterAdded
+      ),
+      log,
+      comboName: effectiveModelStr,
+      comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings)
+    });
+  }
+
+  return handleSingleModelChat(body, effectiveModelStr, clientRawRequest, request, apiKey, effectiveModelStr === modelStr && contextMarker ? `${effectiveModelStr.slice(effectiveModelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
+}
+
+/**
+ * Handle single model chat request
+ */
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
+  const modelInfo = await getModelInfo(modelStr);
+
+  // If provider is null, this might be a combo name - check and handle
+  if (!modelInfo.provider) {
+    const comboModels = await getComboModels(modelStr);
+    if (comboModels) {
+      const weightedComboModels = await applyChronosComboWeights(comboModels);
+      const chatSettings = await getSettings();
+      const comboStrategies = chatSettings.comboStrategies || {};
+      const comboSpecificStrategy = comboStrategies[modelStr]?.fallbackStrategy;
+      const comboStrategy = comboSpecificStrategy || chatSettings.comboStrategy || "fallback";
+      const requiredCapabilities = detectRequiredCapabilities(body);
+      const keyAccess = await getKeyAccessContext(request);
+      const augmentedModels = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter(weightedComboModels, requiredCapabilities, chatSettings), weightedComboModels);
+      const adapterAdded = augmentedModels.filter((m) => !weightedComboModels.includes(m));
+
+      if (comboStrategy === "fusion") {
+        log.info("CHAT", `Combo "${modelStr}" with ${weightedComboModels.length} models (strategy: fusion)`);
+        return handleFusionChat({
+          body,
+          models: weightedComboModels,
+          handleSingleModel: (b, m, isPanel) => {
+            let cleanRawReq = clientRawRequest;
+            if (isPanel && clientRawRequest) {
+              const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
+              cleanRawReq = { ...clientRawRequest, body: cleanBody };
+            }
+            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
+          },
+          log,
+          comboName: modelStr,
+          judgeModel: comboStrategies[modelStr]?.judgeModel,
+          tuning: comboStrategies[modelStr]?.fusionTuning,
+        });
+      }
+
+      const comboStickyLimit = chatSettings.comboStickyRoundRobinLimit;
+      const comboCfg = comboStrategies[modelStr] || {};
+      const nestedSession = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
+      const nestedSessionId = nestedSession?.sessionId || null;
+      log.info("CHAT", `Combo "${modelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
+      return handleComboChat({
+        body,
+        models: augmentedModels,
+        handleSingleModel: withCapacityAdapterStripping(
+          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+          adapterAdded
+        ),
+        log,
+        comboName: modelStr,
+        comboStrategy,
+        comboStickyLimit,
+        sessionId: nestedSessionId,
+        smartPolicy: comboCfg.smartPolicy || "smart",
+        sessionSticky: comboCfg.sessionSticky !== false,
+        confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
+        resolveSmartChoice: comboStrategy === "smart"
+          ? (b, m) => resolveSmartChoice({
+              body: b,
+              models: m,
+              routerModel: comboCfg.routerModel,
+              log,
+            })
+          : null,
+      });
+    }
+    log.warn("CHAT", "Invalid model format", { model: modelStr });
+    return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
+  }
+
+  const { provider, model } = modelInfo;
+  const isAntigravityFamily = provider === "antigravity" || provider === "agy";
+  const antigravityRefusalKey = isAntigravityFamily
+    ? fingerprintAntigravityRequestBody(provider, model, body)
+    : null;
+  const antigravityFamilyRefusalKey = isAntigravityFamily
+    ? fingerprintAntigravityFamilyBody(provider, body)
+    : null;
+  if (antigravityRefusalKey) {
+    const activeRefusal = getActiveAntigravityRefusal(antigravityRefusalKey)
+      || getActiveAntigravityRefusal(antigravityFamilyRefusalKey);
+    if (activeRefusal) {
+      log.warn("CHAT", `[${provider}/${model}] Blocked cached content-refused request (${Math.ceil(activeRefusal.remainingMs / 1000)}s left, repeat ${activeRefusal.strikes})`);
+      return buildAntigravityRefusalReplayResponse(activeRefusal);
+    }
+  }
+
+  // Routing shown in the unified "▶" line (client model → provider/model)
+
+  // Extract userAgent from request
+  const userAgent = request?.headers?.get("user-agent") || "";
+
+  // Try with available accounts (fallback on errors)
+  const excludeConnectionIds = new Set();
+  let lastError = null;
+  let lastStatus = null;
+  let lastHeaders = null;
+  let healthyDetailFree429Count = 0;
+
+  const sessionStickyKey = computeSessionStickyKey(request, body, apiKey);
+
+  while (true) {
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model, sessionStickyKey });
+
+    // All accounts unavailable
+    if (!credentials || credentials.allRateLimited) {
+      if (credentials?.allRateLimited) {
+        const errorMsg = lastError || credentials.lastError || "Unavailable";
+        const status = HTTP_STATUS.SERVICE_UNAVAILABLE;
+        log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
+        return unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
+      }
+      if (excludeConnectionIds.size === 0) {
+        log.warn("AUTH", `No active credentials for provider: ${provider}`);
+        return errorResponse(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`);
+      }
+      log.warn("CHAT", "No more accounts available", { provider });
+      return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
+    }
+
+    const chatSettings = await getSettings();
+    const circuitKey = credentials.connectionId && credentials.connectionId !== "noauth"
+      ? `${provider}:${credentials.connectionId}`
+      : null;
+    const circuit = checkCircuitState(circuitKey);
+    if (circuit.open) {
+      const retrySec = Math.max(1, Math.ceil(circuit.retryAfterMs / 1000));
+      log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} CIRCUIT OPEN (${retrySec}s) → NEXT ACCOUNT`);
+      excludeConnectionIds.add(credentials.connectionId);
+      lastError = "Upstream circuit temporarily open";
+      lastStatus = HTTP_STATUS.SERVICE_UNAVAILABLE;
+      lastHeaders = { "Retry-After": String(retrySec) };
+      continue;
+    }
+
+    const accountSlot = acquireAccountSlot(
+      credentials.connectionId,
+      resolveAccountConcurrencyLimit(chatSettings)
+    );
+    if (!accountSlot.acquired) {
+      if (circuit.halfOpen) releaseCircuitProbe(circuitKey);
+      log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} CONCURRENCY LIMIT (${accountSlot.active}/${accountSlot.limit}) → NEXT ACCOUNT`);
+      excludeConnectionIds.add(credentials.connectionId);
+      lastError = "Account concurrency limit reached";
+      lastStatus = HTTP_STATUS.RATE_LIMITED;
+      lastHeaders = { "Retry-After": "1" };
+      continue;
+    }
+
+    let slotHandedOff = false;
+    let circuitSettled = false;
+    let refreshedCredentials;
+    let result;
+    try {
+      refreshedCredentials = await checkAndRefreshToken(provider, credentials);
+
+      if ((provider === "antigravity" || provider === "agy" || provider === "gemini-cli") && !refreshedCredentials.projectId) {
+        const pid = await getProjectIdForConnection(credentials.connectionId, refreshedCredentials.accessToken, provider);
+        if (pid) {
+          refreshedCredentials.projectId = pid;
+          updateProviderCredentials(credentials.connectionId, { projectId: pid }).catch(() => { });
+        }
+      }
+
+      const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
+      result = await handleChatCore({
+        body: { ...body, model: `${provider}/${model}` },
+        modelInfo: { provider, model },
+        credentials: refreshedCredentials,
+        log,
+        clientRawRequest,
+        connectionId: credentials.connectionId,
+        userAgent,
+        apiKey,
+        ccFilterNaming: !!chatSettings.ccFilterNaming,
+        rtkEnabled: !!chatSettings.rtkEnabled,
+        headroomEnabled: !!chatSettings.headroomEnabled,
+        headroomUrl: chatSettings.headroomUrl || DEFAULT_HEADROOM_URL,
+        headroomCompressUserMessages: !!chatSettings.headroomCompressUserMessages,
+        headroomTimeoutMs: chatSettings.headroomTimeoutMs,
+        cavemanEnabled: !!chatSettings.cavemanEnabled,
+        cavemanLevel: chatSettings.cavemanLevel || "full",
+        ponytailEnabled: !!chatSettings.ponytailEnabled,
+        ponytailLevel: chatSettings.ponytailLevel || "full",
+        customPromptEnabled: !!chatSettings.customPromptEnabled,
+        customPrompt: chatSettings.customPrompt || "",
+        reaAllowEnabled: !!chatSettings.reaAllowEnabled,
+        antigravityFilterBypassEnabled: chatSettings.antigravityFilterBypassEnabled !== false,
+        pxpipeEnabled: !!chatSettings.pxpipeEnabled,
+        pxpipeMinChars: chatSettings.pxpipeMinChars,
+        pxpipeTimeoutMs: chatSettings.pxpipeTimeoutMs,
+        pxpipeTransform: chatSettings.pxpipeEnabled ? await getPxpipeTransform() : null,
+        onPxpipeEvent: appendPxpipeEvent,
+        providerThinking,
+        providerOverrides: (chatSettings.providerOverrides || {})[provider] || null,
+        sourceFormatOverride: request?.url ? detectFormatByEndpoint(new URL(request.url).pathname, body) : null,
+        onCredentialsRefreshed: async (newCreds) => {
+          await updateProviderCredentials(credentials.connectionId, {
+            ...newCreds,
+            existingProviderSpecificData: credentials.providerSpecificData,
+            testStatus: "active"
+          });
+        },
+        onRequestSuccess: async () => {
+          recordCircuitSuccess(circuitKey);
+          circuitSettled = true;
+          await clearAccountError(credentials.connectionId, credentials, model);
+          clearAntigravityStrikes(credentials.connectionId, model);
+        }
+      });
+
+      if (result.success) {
+        recordCircuitSuccess(circuitKey);
+        circuitSettled = true;
+        const wrappedResponse = attachSlotToResponse(result.response, accountSlot.release);
+        slotHandedOff = true;
+        return wrappedResponse;
+      }
+      if (result.status >= 500) {
+        recordCircuitFailure(circuitKey);
+        circuitSettled = true;
+      }
+    } catch (err) {
+      recordCircuitFailure(circuitKey);
+      circuitSettled = true;
+      throw err;
+    } finally {
+      if (!slotHandedOff) accountSlot.release();
+      if (circuit.halfOpen && !circuitSettled) {
+        if (result && !result.success && result.status > 0 && result.status < 500) {
+          recordCircuitSuccess(circuitKey);
+        } else {
+          releaseCircuitProbe(circuitKey);
+        }
+      }
+    }
+
+    // Antigravity 409/429: refresh live quota to get exact resetAt before locking
+    let quotaResetMs = null;
+    let resetsAtMs = result.resetsAtMs;
+    if (isAntigravityFamily && (result.status === 409 || result.status === 429)) {
+      quotaResetMs = await handleAntigravityQuotaError(
+        credentials.connectionId, result.status, model,
+        refreshedCredentials.accessToken, credentials.providerSpecificData, provider
+      );
+      if (quotaResetMs) resetsAtMs = quotaResetMs;
+    }
+
+    if (isAntigravityFamily && !quotaResetMs && isDetailFreeAntigravity429(result.status, result.error, result.resetsAtMs)) {
+      const connQuotas = getAntigravityQuotaCache().get(credentials.connectionId);
+      const liveQuota = getAntigravityModelQuota(connQuotas, model) || connQuotas?.[model];
+      if (liveQuota && typeof liveQuota.remainingPercentage === "number" && liveQuota.remainingPercentage > 0) {
+        healthyDetailFree429Count++;
+        if (healthyDetailFree429Count >= 2) {
+          rememberAntigravityContentRefusal(antigravityRefusalKey);
+          rememberAntigravityContentRefusal(antigravityFamilyRefusalKey);
+          log.warn("CHAT", `[${provider}/${model}] Detail-free 429 across ${healthyDetailFree429Count} healthy accounts (${Math.round(liveQuota.remainingPercentage)}% quota) — aborting spray`);
+          return result.response;
+        }
+        log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} detail-free 429 (${Math.round(liveQuota.remainingPercentage)}% quota) → TRY 1 MORE`);
+        excludeConnectionIds.add(credentials.connectionId);
+        lastError = result.error;
+        lastStatus = result.status;
+        lastHeaders = upstreamResponseHeaders(result.response?.headers);
+        continue;
+      }
+    }
+
+    const shouldFallback = isAntigravityFamily && quotaResetMs
+      ? true
+      : (await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs)).shouldFallback;
+
+    if (shouldFallback) {
+      log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`);
+      excludeConnectionIds.add(credentials.connectionId);
+      lastError = result.error;
+      lastStatus = result.status;
+      lastHeaders = upstreamResponseHeaders(result.response?.headers);
+      continue;
+    }
+
+    return result.response;
+  }
+}
