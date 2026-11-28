@@ -283,4 +283,102 @@ function isRunning(name) {
   return !!(entry?.proc && !entry.proc.killed && entry.proc.exitCode === null);
 }
 
-module.exports = { getOrSpawn, registerSession, unregisterSession, sendToChild, isRunning, findPlugin, killAllBridges, buildSafeMcpEnv, getBridgeStatus, getRemoteBridgeStatus };
+function decodeMcpCursor(cursor) {
+  if (cursor === undefined || cursor === null || cursor === "") return 0;
+  if (typeof cursor === "number" && Number.isFinite(cursor) && cursor >= 0) {
+    return Math.floor(cursor);
+  }
+  const str = String(cursor).trim();
+  if (/^\d+$/.test(str)) {
+    return Number.parseInt(str, 10);
+  }
+  try {
+    const decoded = Buffer.from(str, "base64url").toString("utf8");
+    const parsed = Number.parseInt(decoded, 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function paginateMcpList(items, { cursor, pageSize = 25 } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const size = Number.isFinite(Number(pageSize)) && Number(pageSize) > 0
+    ? Math.floor(Number(pageSize))
+    : 25;
+  const offset = decodeMcpCursor(cursor);
+  const sliced = list.slice(offset, offset + size);
+  const nextOffset = offset + sliced.length;
+  const nextCursor = nextOffset < list.length
+    ? Buffer.from(String(nextOffset), "utf8").toString("base64url")
+    : null;
+  return {
+    items: sliced,
+    nextCursor,
+    total: list.length,
+    pageSize: size,
+  };
+}
+
+function truncateText(text, maxChars) {
+  if (typeof text !== "string") return "";
+  const trimmed = text.trim();
+  if (!Number.isFinite(maxChars) || maxChars <= 0) return "";
+  if (trimmed.length <= maxChars) return trimmed;
+  if (maxChars <= 3) return trimmed.slice(0, maxChars);
+  return `${trimmed.slice(0, maxChars - 3)}...`;
+}
+
+function compactMcpInputSchema(schema, depth = 0) {
+  if (!schema || typeof schema !== "object") return undefined;
+  const compact = {};
+  if (schema.type !== undefined) compact.type = schema.type;
+  if (Array.isArray(schema.required)) compact.required = [...schema.required];
+  if (Array.isArray(schema.enum)) compact.enum = [...schema.enum];
+  if (depth < 2 && schema.items && typeof schema.items === "object" && !Array.isArray(schema.items)) {
+    const compactedItems = compactMcpInputSchema(schema.items, depth + 1);
+    if (compactedItems) compact.items = compactedItems;
+  }
+  if (depth < 2 && schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)) {
+    const props = {};
+    for (const [key, prop] of Object.entries(schema.properties)) {
+      if (prop && typeof prop === "object") {
+        props[key] = compactMcpInputSchema(prop, depth + 1) || {};
+      } else {
+        props[key] = {};
+      }
+    }
+    compact.properties = props;
+  }
+  return compact;
+}
+
+function minifyMcpToolList(tools, { maxDescChars = 160 } = {}) {
+  if (!Array.isArray(tools)) return [];
+  return tools.map((tool) => {
+    const out = {
+      name: typeof tool?.name === "string" ? tool.name : "",
+      description: truncateText(tool?.description, maxDescChars),
+    };
+    const inputSchema = compactMcpInputSchema(tool?.inputSchema);
+    if (inputSchema !== undefined) {
+      out.inputSchema = inputSchema;
+    }
+    return out;
+  });
+}
+
+module.exports = {
+  getOrSpawn,
+  registerSession,
+  unregisterSession,
+  sendToChild,
+  isRunning,
+  findPlugin,
+  killAllBridges,
+  buildSafeMcpEnv,
+  getBridgeStatus,
+  getRemoteBridgeStatus,
+  paginateMcpList,
+  minifyMcpToolList,
+};

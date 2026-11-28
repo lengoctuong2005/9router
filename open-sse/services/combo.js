@@ -29,6 +29,8 @@ import {
   clearStickyComboSession,
   orderModelsByChoice,
 } from "./systemoneRouter.js";
+import { handleFusionAgenticChat } from "./fusionAgentic.js";
+import { getCachedOrExecute, buildRequestDedupKey } from "./localDedupCache.js";
 
 const COMBO_CB_FAILURE_THRESHOLD = 3;
 const COMBO_CB_WINDOW_MS = 60_000;
@@ -515,7 +517,30 @@ export async function handleComboChat({
   sessionSticky = true,
   confidenceThreshold = 0.8,
   resolveSmartChoice = null,
+  judgeModel = null,
+  repoRoot = null,
+  worktreeBaseDir = null,
+  gitExec = null,
+  tuning = null,
+  enableDedupCache = false,
+  cacheScope = null,
 }) {
+  if (comboStrategy === "fusion-agentic") {
+    return handleFusionAgenticChat({
+      body,
+      models,
+      handleSingleModel,
+      log,
+      comboName,
+      judgeModel,
+      repoRoot,
+      worktreeBaseDir,
+      ...(gitExec ? { gitExec } : {}),
+      tuning,
+    });
+  }
+
+  const runCombo = async () => {
   let rotatedModels = models;
   let activeStickyModel = null;
 
@@ -975,6 +1000,21 @@ export async function handleComboChat({
     JSON.stringify({ error: { message: msg } }),
     { status, headers: { "Content-Type": "application/json" } }
   );
+  };
+
+  if (enableDedupCache === true) {
+    const scope = cacheScope || headers?.get?.("authorization") || headers?.authorization || sessionId || "local";
+    const key = buildRequestDedupKey({ model: comboName || body?.model, body, scope });
+    return getCachedOrExecute({
+      key,
+      body,
+      headers,
+      scope,
+      execute: runCombo,
+    });
+  }
+
+  return runCombo();
 }
 
 /**
@@ -1226,3 +1266,4 @@ export {
   clearStickyComboSession,
   orderModelsByChoice,
 } from "./systemoneRouter.js";
+export { handleFusionAgenticChat } from "./fusionAgentic.js";
