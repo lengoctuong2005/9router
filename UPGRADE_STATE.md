@@ -18,8 +18,8 @@
 | P3-2 | Zero-Loss Mid-Stream Stitching (`emptyFailover.js`) + Hedged P99 Racing | DONE | `18a3f02` | `p3-stream-stitching.test.js` + `combo-empty-failover.test.js` PASS |
 | P3-3 | Cross-Modal Virtual Co-Processors trong `capacityAdapter.js` | DONE | `0158412` | `p3-cross-modal-coprocessor.test.js` PASS (OpenAI/Responses/Claude/Gemini/Agy) |
 | P3-4 | Live Runtime 300-Token Ring-Buffer + Mid-Flight Steering Injection (`<operator_steering>`) | DONE | `7158396` | `p3-steering-ringbuffer.test.js` + `system-inject.test.js` PASS (KV cache warm) |
-| P4-1 | Session Taint Tracking + Active Canary Honeypots + Out-of-Band 2FA + Defensive Prompt-Injection/Hierarchy Guard (từ `TheBigPromptLibrary`, `Ultimate_Prompts_Directory`, `awesome-ai-red-team`, `TrustAIRLab/JailbreakLLMs`, `jailbreakdb.com`) | IN_PROGRESS | - | - |
-| P4-2 | `combo.js` `fusion-agentic` trên git worktree + Hybrid MCP Paging/Minifier + Local Dedup Cache | IN_PROGRESS | - | - |
-| P4-3 | Adaptive Concurrency (AIMD/EWMA) + Predictive 5h Quota Bin-Packing + Drift Probe | IN_PROGRESS | - | - |
-| P4-4 | Chronos Regression Lab (gồm benchmark fixtures từ `jailbreakbench`, `TrustAIRLab/JailbreakLLMs`, `awesome-ai-red-team`, `hodios`, `awesome-agents-md`, `JailbreakHub`) + `9router chaos` + Skill Distillation Draft | IN_PROGRESS | - | - |
-| P4-X | Tích hợp bộ prompt & tham chiếu công cụ từ `0xcodila.com` (`gemini-4-neon`, `rea-home`, `homecloud`, `grokbot-wallpaper`, `uncensored-ai`), 7 prompt Operator/Team/Quant/Local-AI (gồm phần trích xuất từ ảnh) và catalog nguồn (`demolab`, `awesome-agents-md`, `TheBigPromptLibrary`, `hodios`, `Ultimate_Prompts_Directory`, `system_prompts_research`, `awesome-prompt-library`, `systemprompts.org`, `agitracker.io`, `runchr.com`, `codepromptsai.com`, `promptbuild.io`) | IN_PROGRESS | - | - |
+| P4-1 | Session Taint Tracking, Active Canary Honeypots, 2FA Out-of-Band & Hierarchy Guard | DONE | `88946ef` | `p4-taint-canary-2fa.test.js` + `shell-guard.test.js` PASS |
+| P4-2 | `combo.js` `fusion-agentic` trên git worktree, Hybrid MCP Paging/Minifier & Local Dedup Cache | DONE | `044ab22` | `p4-fusion-agentic-mcp.test.js` + `combo-strategies.test.js` + `mcp-bridge.test.js` PASS |
+| P4-3 | Adaptive Concurrency (AIMD/EWMA), Predictive 5h Quota Bin-Packing & Drift Probe | DONE | `fa1a2c2` | `p4-aimd-binpack-drift.test.js` PASS |
+| P4-4 | Chronos Regression Lab, `9router chaos` CLI & Skill Distillation Draft | DONE | `3f594ba` | `p4-regression-chaos-distill.test.js` + `9router chaos --json` 5/5 PASS |
+| P4-X | Catalog `0xcodila.com`, 7 Operator Prompts, 23 External Sources & 5 Combo Presets | DONE | `6c404a4` | `p4-external-prompts-catalog.test.js` PASS; `ef565e1` CLI standalone `--3proc` bundle fix |
