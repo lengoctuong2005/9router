@@ -38,8 +38,8 @@ maybe("nvidia thinking e2e", () => {
     apiKey = keys.find((k) => k.isActive)?.key || process.env.NV_E2E_KEY || "";
   });
 
-  it.each(MODELS)("%s with reasoning_effort -> no 'thinking' 400", async (model) => {
-    if (!apiKey) return expect(true).toBe(true);
+  it.each(MODELS)("%s with reasoning_effort -> no 'thinking' 400", async (model, ctx) => {
+    if (!apiKey) return ctx.skip("NV_E2E_KEY/API key not configured");
     const res = await fetch(`${BASE}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },

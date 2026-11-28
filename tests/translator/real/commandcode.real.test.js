@@ -55,11 +55,11 @@ describe("Live verification: CommandCode real upstream call", () => {
     expect(accumulated).toContain("chat.completion.chunk");
   }, 30000);
 
-  it("handles multi-turn with tool result omitting tool name live upstream", async () => {
+  it("handles multi-turn with tool result omitting tool name live upstream", async (ctx) => {
     const authPath = join(homedir(), ".commandcode", "auth.json");
-    if (!existsSync(authPath)) return;
+    if (!existsSync(authPath)) return ctx.skip("commandcode auth.json not found");
     const auth = JSON.parse(readFileSync(authPath, "utf8"));
-    if (!auth.apiKey) return;
+    if (!auth.apiKey) return ctx.skip("commandcode apiKey not configured");
 
     const model = "deepseek/deepseek-v4-flash";
     const body = {

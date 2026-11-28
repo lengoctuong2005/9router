@@ -92,12 +92,12 @@ describe.skipIf(!RUN_REAL)(`REAL opencode-go thinking pass-back (${PROVIDER}/${M
     expect(creds && !creds.allRateLimited).toBe(true);
   });
 
-  it("openai-responses: follow-up with NO reasoning item in assistant history", async () => {
+  it("openai-responses: follow-up with NO reasoning item in assistant history", async (ctx) => {
     const creds = await credentials();
-    if (!creds) return expect(true).toBe(true);
+    if (!creds) return ctx.skip("missing opencode-go credentials");
 
     const t1 = await responsesTurn1(creds);
-    if (!t1.ok) { console.warn(`[skip] turn1 failed ${t1.status}: ${t1.raw}`); return expect(true).toBe(true); }
+    if (!t1.ok) return ctx.skip(`turn1 failed ${t1.status}: ${t1.raw}`);
     const outputMsg = t1.json?.output?.find?.((o) => o.type === "message");
     const text = outputMsg?.content?.map?.((c) => c.text).filter(Boolean).join("") || "";
     const reasoningItem = t1.json?.output?.find?.((o) => o.type === "reasoning");
@@ -118,12 +118,12 @@ describe.skipIf(!RUN_REAL)(`REAL opencode-go thinking pass-back (${PROVIDER}/${M
     expect(out.skip).not.toBe(true);
   }, TIMEOUT_MS);
 
-  it("openai-responses: follow-up WITH reasoning item (Codex-style replay)", async () => {
+  it("openai-responses: follow-up WITH reasoning item (Codex-style replay)", async (ctx) => {
     const creds = await credentials();
-    if (!creds) return expect(true).toBe(true);
+    if (!creds) return ctx.skip("missing opencode-go credentials");
 
     const t1 = await responsesTurn1(creds);
-    if (!t1.ok) { console.warn(`[skip] turn1 failed ${t1.status}: ${t1.raw}`); return expect(true).toBe(true); }
+    if (!t1.ok) return ctx.skip(`turn1 failed ${t1.status}: ${t1.raw}`);
     const outputMsg = t1.json?.output?.find?.((o) => o.type === "message");
     const text = outputMsg?.content?.map?.((c) => c.text).filter(Boolean).join("") || "";
     const reasoningItem = t1.json?.output?.find?.((o) => o.type === "reasoning");
@@ -144,9 +144,9 @@ describe.skipIf(!RUN_REAL)(`REAL opencode-go thinking pass-back (${PROVIDER}/${M
     expect(out.skip).not.toBe(true);
   }, TIMEOUT_MS);
 
-  it("openai-responses: streaming 2-turn conversation with thinking enabled", async () => {
+  it("openai-responses: streaming 2-turn conversation with thinking enabled", async (ctx) => {
     const creds = await credentials();
-    if (!creds) return expect(true).toBe(true);
+    if (!creds) return ctx.skip("missing opencode-go credentials");
 
     const turn1Body = {
       stream: true,
@@ -155,7 +155,7 @@ describe.skipIf(!RUN_REAL)(`REAL opencode-go thinking pass-back (${PROVIDER}/${M
       input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "Think step by step about 12 * 9, then reply with ONLY the number." }] }],
     };
     const t1 = await send(turn1Body, "openai-responses", creds);
-    if (!t1.ok) { console.warn(`[skip] turn1 failed ${t1.status}: ${t1.raw}`); return expect(true).toBe(true); }
+    if (!t1.ok) return ctx.skip(`turn1 failed ${t1.status}: ${t1.raw}`);
     console.log(`[responses stream turn1] bytes=${t1.raw.length} marker=${/response\.|"type":"response/.test(t1.raw)}`);
 
     // Client replays the assistant turn WITHOUT any reasoning content (9router does
@@ -174,9 +174,9 @@ describe.skipIf(!RUN_REAL)(`REAL opencode-go thinking pass-back (${PROVIDER}/${M
     expect(t2.ok).toBe(true);
   }, TIMEOUT_MS);
 
-  it("openai (control): follow-up with reasoning_content in assistant history", async () => {
+  it("openai (control): follow-up with reasoning_content in assistant history", async (ctx) => {
     const creds = await credentials();
-    if (!creds) return expect(true).toBe(true);
+    if (!creds) return ctx.skip("missing opencode-go credentials");
 
     const body = {
       stream: false,
@@ -193,9 +193,9 @@ describe.skipIf(!RUN_REAL)(`REAL opencode-go thinking pass-back (${PROVIDER}/${M
     expect(out.ok).toBe(true);
   }, TIMEOUT_MS);
 
-  it("claude (control): follow-up with plain text assistant turn (known-broken on master)", async () => {
+  it("claude (control): follow-up with plain text assistant turn (known-broken on master)", async (ctx) => {
     const creds = await credentials();
-    if (!creds) return expect(true).toBe(true);
+    if (!creds) return ctx.skip("missing opencode-go credentials");
 
     const body = {
       stream: false,

@@ -112,11 +112,10 @@ describe.skipIf(!RUN_REAL)(`REAL opencode-go DeepSeek endpoint matrix`, () => {
   });
 
   for (const [model, fmt] of CELLS) {
-    it(`${fmt}-format client → ${model} returns ${fmt}-shape SSE`, async () => {
+    it(`${fmt}-format client → ${model} returns ${fmt}-shape SSE`, async (ctx) => {
       const out = await runChat(model, BODIES[fmt](), fmt);
       if (out === "skip") {
-        console.warn(`[skip] ${PROVIDER}/${model} ${fmt}: credential/quota/capability`);
-        return expect(true).toBe(true);
+        return ctx.skip(`${PROVIDER}/${model} ${fmt}: credential/quota/capability`);
       }
       expect(out.raw.length, `${model} ${fmt}: empty SSE`).toBeGreaterThan(0);
       expect(SSE_MARKER[fmt].test(out.raw), `${model} ${fmt}: wrong SSE shape (routed endpoint rejected?)`).toBe(true);

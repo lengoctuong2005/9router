@@ -190,12 +190,12 @@ async function via9router(body) {
 }
 
 describe.skipIf(!RUN_REAL)(`9ROUTER: responses-format → ${PROVIDER} translation`, () => {
-  it("single-turn responses request succeeds via /chat/completions", async () => {
+  it("single-turn responses request succeeds via /chat/completions", async (ctx) => {
     const out = await via9router({
       stream: true, max_output_tokens: 128, instructions: "You are concise.",
       input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "Reply with the single word: hi" }] }],
     });
-    if (out.skip) return expect(true).toBe(true);
+    if (out.skip) return ctx.skip("skipped upstream cred/quota/capability");
     // 9router routes the request to /chat/completions but re-encodes the stream
     // back to the client's source format (Responses SSE shape).
     const isResponsesShape = /event: response\.|"type"\s*:\s*"response|"type":"response/.test(out.raw || "");
@@ -205,7 +205,7 @@ describe.skipIf(!RUN_REAL)(`9ROUTER: responses-format → ${PROVIDER} translatio
     expect(isResponsesShape || isChatShape).toBe(true);
   }, TIMEOUT_MS);
 
-  it("multi-turn WITH reasoning item in history succeeds (translator attaches reasoning_content)", async () => {
+  it("multi-turn WITH reasoning item in history succeeds (translator attaches reasoning_content)", async (ctx) => {
     const out = await via9router({
       stream: true, max_output_tokens: 128,
       input: [
@@ -215,12 +215,12 @@ describe.skipIf(!RUN_REAL)(`9ROUTER: responses-format → ${PROVIDER} translatio
         TURN2_USER,
       ],
     });
-    if (out.skip) return expect(true).toBe(true);
+    if (out.skip) return ctx.skip("skipped upstream cred/quota/capability");
     console.log(`[9r multi with-reasoning] status=${out.status} bytes=${out.raw?.length}`);
     expect(out.ok).toBe(true);
   }, TIMEOUT_MS);
 
-  it("multi-turn WITHOUT reasoning item in history (diagnostic: chat endpoint pass-back)", async () => {
+  it("multi-turn WITHOUT reasoning item in history (diagnostic: chat endpoint pass-back)", async (ctx) => {
     const out = await via9router({
       stream: true, max_output_tokens: 128,
       input: [
@@ -229,7 +229,7 @@ describe.skipIf(!RUN_REAL)(`9ROUTER: responses-format → ${PROVIDER} translatio
         TURN2_USER,
       ],
     });
-    if (out.skip) return expect(true).toBe(true);
+    if (out.skip) return ctx.skip("skipped upstream cred/quota/capability");
     console.log(`[9r multi no-reasoning] status=${out.status} raw=${out.raw?.slice?.(0, 200)}`);
     // Diagnostic: the official chat endpoint requires reasoning_content pass-back;
     // a 400 here proves the translation path needs the reasoning item to survive.

@@ -11,6 +11,7 @@ import { describe, it, expect } from "vitest";
 import { getProviderCredentials } from "../../../src/sse/services/auth.js";
 import { checkAndRefreshToken } from "../../../src/sse/services/tokenRefresh.js";
 import { handleChatCore } from "../../../open-sse/handlers/chatCore.js";
+import { classifyRealToolOutcome } from "../../helpers/realTestOutcome.js";
 
 const RUN_REAL = process.env.RUN_REAL === "1";
 const PROVIDER = "opencode-go";
@@ -85,10 +86,10 @@ describe.skipIf(!RUN_REAL)(`REAL tool sessions + semantics (${PROVIDER})`, () =>
     expect(creds && !creds.allRateLimited).toBe(true);
   });
 
-  it("2-turn tool loop via /messages with thinking enabled (the original 400 shape)", async () => {
+  it("2-turn tool loop via /messages with thinking enabled (the original 400 shape)", async (ctx) => {
     const model = "deepseek-v4-flash";
     const creds = await prepare(model);
-    if (!creds) return expect(true).toBe(true);
+    if (!creds) return ctx.skip("missing opencode-go credentials");
 
     // Turn 1: real model turn that should call the tool.
     const t1 = await runChat({
@@ -96,10 +97,14 @@ describe.skipIf(!RUN_REAL)(`REAL tool sessions + semantics (${PROVIDER})`, () =>
       tools: [WEATHER_TOOL],
       messages: [{ role: "user", content: "Weather in Paris? Call the get_weather tool and then stop." }],
     }, creds, model);
-    if (!t1.ok) { console.warn(`[skip] turn1 failed ${t1.status}: ${t1.raw}`); return expect(true).toBe(true); }
+    const t1State = classifyRealToolOutcome(t1);
+    if (t1State === "SKIP") return ctx.skip(`turn1 skipped ${t1.status}: ${t1.raw}`);
+    expect(t1State).toBe("PASS");
     const toolUses = extractToolUses(t1.raw);
     console.log(`[loop turn1] status=200 tool_uses=${toolUses.length} ${toolUses.map((t) => t.name).join(",")}`);
-    if (toolUses.length === 0) { console.warn("[skip] model did not call a tool on turn1"); return expect(true).toBe(true); }
+    if (classifyRealToolOutcome({ ...t1, toolUses }) === "SKIP") {
+      return ctx.skip("model did not call a tool on turn1");
+    }
 
     // Turn 2: replay the assistant tool_use (no thinking block — client-side real
     // history may or may not carry it; gateway reasoning_content covers pass-back)
@@ -118,24 +123,29 @@ describe.skipIf(!RUN_REAL)(`REAL tool sessions + semantics (${PROVIDER})`, () =>
       ],
     }, creds, model);
     console.log(`[loop turn2] status=${t2.status} bytes=${t2.raw?.length}`);
+    if (classifyRealToolOutcome(t2) === "SKIP") return ctx.skip(`turn2 skipped ${t2.status}`);
     expect(t2.skip).not.toBe(true);
     expect(t2.ok).toBe(true);
   }, TIMEOUT_MS);
 
-  it("parallel tool_use turn replayed with all results (thinking enabled)", async () => {
+  it("parallel tool_use turn replayed with all results (thinking enabled)", async (ctx) => {
     const model = "deepseek-v4-flash";
     const creds = await prepare(model);
-    if (!creds) return expect(true).toBe(true);
+    if (!creds) return ctx.skip("missing opencode-go credentials");
 
     const t1 = await runChat({
       ...THINKING_BODY,
       tools: [WEATHER_TOOL, TIME_TOOL],
       messages: [{ role: "user", content: "Call get_weather for Paris and get_time for Tokyo, both in parallel, then stop." }],
     }, creds, model);
-    if (!t1.ok) { console.warn(`[skip] turn1 failed ${t1.status}: ${t1.raw}`); return expect(true).toBe(true); }
+    const t1State = classifyRealToolOutcome(t1);
+    if (t1State === "SKIP") return ctx.skip(`turn1 skipped ${t1.status}: ${t1.raw}`);
+    expect(t1State).toBe("PASS");
     const toolUses = extractToolUses(t1.raw);
     console.log(`[parallel turn1] tool_uses=${toolUses.length} ${toolUses.map((t) => t.name).join(",")}`);
-    if (toolUses.length === 0) { console.warn("[skip] model did not call tools on turn1"); return expect(true).toBe(true); }
+    if (classifyRealToolOutcome({ ...t1, toolUses }) === "SKIP") {
+      return ctx.skip("model did not call tools on turn1");
+    }
 
     const t2 = await runChat({
       ...THINKING_BODY,
@@ -150,20 +160,21 @@ describe.skipIf(!RUN_REAL)(`REAL tool sessions + semantics (${PROVIDER})`, () =>
       ],
     }, creds, model);
     console.log(`[parallel turn2] status=${t2.status} bytes=${t2.raw?.length}`);
+    if (classifyRealToolOutcome(t2) === "SKIP") return ctx.skip(`turn2 skipped ${t2.status}`);
     expect(t2.skip).not.toBe(true);
     expect(t2.ok).toBe(true);
   }, TIMEOUT_MS);
 
   for (const model of ["deepseek-v4-flash(max)", "deepseek-v4-pro(max)"]) {
-    it(`(max) suffix on ${model} produces thinking output on /messages`, async () => {
+    it(`(max) suffix on ${model} produces thinking output on /messages`, async (ctx) => {
       const creds = await prepare(model);
-      if (!creds) return expect(true).toBe(true);
+      if (!creds) return ctx.skip("missing opencode-go credentials");
       const out = await runChat({
         stream: true,
         max_tokens: 1024,
         messages: [{ role: "user", content: "Think step by step about 17 + 26, then reply with ONLY the number." }],
       }, creds, model);
-      if (out.skip) return expect(true).toBe(true);
+      if (classifyRealToolOutcome(out) === "SKIP") return ctx.skip(`skipped ${out.status}`);
       const hasThinkingDelta = /thinking_delta/.test(out.raw || "");
       const hasText = /content_block_delta.*text/.test(out.raw || "") || /"text":"/.test(out.raw || "");
       console.log(`[${model}] status=${out.status} thinking_delta=${hasThinkingDelta} text=${hasText} bytes=${out.raw?.length}`);
@@ -172,16 +183,16 @@ describe.skipIf(!RUN_REAL)(`REAL tool sessions + semantics (${PROVIDER})`, () =>
     }, TIMEOUT_MS);
   }
 
-  it("non-streaming claude-format request (JSON path) succeeds", async () => {
+  it("non-streaming claude-format request (JSON path) succeeds", async (ctx) => {
     const model = "deepseek-v4-flash";
     const creds = await prepare(model);
-    if (!creds) return expect(true).toBe(true);
+    if (!creds) return ctx.skip("missing opencode-go credentials");
     const out = await runChat({
       stream: false,
       max_tokens: 128,
       messages: [{ role: "user", content: "Reply with the single word: hi" }],
     }, creds, model);
-    if (out.skip) return expect(true).toBe(true);
+    if (classifyRealToolOutcome(out) === "SKIP") return ctx.skip(`skipped ${out.status}`);
     const isJson = out.raw?.trim()?.startsWith("{");
     const hasText = /"text"/.test(out.raw || "");
     console.log(`[nonstream claude] status=${out.status} json=${isJson} hasText=${hasText} raw=${out.raw?.slice?.(0, 120)}`);
@@ -189,10 +200,10 @@ describe.skipIf(!RUN_REAL)(`REAL tool sessions + semantics (${PROVIDER})`, () =>
     expect(isJson).toBe(true);
   }, TIMEOUT_MS);
 
-  it("non-streaming openai-responses-format request succeeds", async () => {
+  it("non-streaming openai-responses-format request succeeds", async (ctx) => {
     const model = "deepseek-v4-flash";
     const creds = await prepare(model);
-    if (!creds) return expect(true).toBe(true);
+    if (!creds) return ctx.skip("missing opencode-go credentials");
     const result = await handleChatCore({
       body: {
         model: `${PROVIDER}/${model}`, stream: false, max_output_tokens: 128,
@@ -206,7 +217,9 @@ describe.skipIf(!RUN_REAL)(`REAL tool sessions + semantics (${PROVIDER})`, () =>
     });
     if (!result.success) {
       const status = Number(result.status);
-      if (CRED_ISSUE.includes(status) || status >= 500 || status === 406) return expect(true).toBe(true);
+      if (classifyRealToolOutcome({ ok: false, status, error: result.error }) === "SKIP") {
+        return ctx.skip(`skipped ${status}`);
+      }
       throw new Error(`[nonstream responses] ${status}: ${result.error}`);
     }
     const raw = await drainSSE(result.response);
@@ -217,16 +230,16 @@ describe.skipIf(!RUN_REAL)(`REAL tool sessions + semantics (${PROVIDER})`, () =>
     expect(hasResponsesShape).toBe(true);
   }, TIMEOUT_MS);
 
-  it("chat-only glm-5.2(max) falls back to /chat/completions for a claude-format client", async () => {
+  it("chat-only glm-5.2(max) falls back to /chat/completions for a claude-format client", async (ctx) => {
     const model = "glm-5.2(max)";
     const creds = await prepare("glm-5.2");
-    if (!creds) return expect(true).toBe(true);
+    if (!creds) return ctx.skip("missing opencode-go credentials");
     const out = await runChat({
       stream: true,
       max_tokens: 128,
       messages: [{ role: "user", content: "Reply with the single word: hi" }],
     }, creds, model);
-    if (out.skip) { console.warn("[skip] glm-5.2 rejected/absent upstream"); return expect(true).toBe(true); }
+    if (classifyRealToolOutcome(out) === "SKIP") return ctx.skip("glm-5.2 rejected/absent upstream");
     // Guard blocks /messages; the request is translated to chat and lands on
     // /chat/completions, re-encoded to the client's claude format.
     const hasClaudeShape = /event:\s*\w|"type"\s*:\s*"(message_start|content_block_delta|message_stop)"/.test(out.raw || "");

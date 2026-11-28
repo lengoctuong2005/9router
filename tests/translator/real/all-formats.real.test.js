@@ -276,13 +276,13 @@ describe.skipIf(!RUN_REAL)("REAL all-formats matrix", () => {
   for (const providerId of providers) {
     for (const fmt of FORMATS) {
       for (const scn of SCENARIOS) {
-        it.concurrent(`${providerId} | ${fmt} | ${scn}`, async () => {
+        it.concurrent(`${providerId} | ${fmt} | ${scn}`, async (ctx) => {
           const prep = await prepare(providerId);
-          if (!prep) { console.warn(`[skip] ${providerId}: no cred/model`); return expect(true).toBe(true); }
+          if (!prep) return ctx.skip(`${providerId}: no cred/model`);
 
           const body = BUILDERS[fmt][scn]();
           const out = await runChat(providerId, prep, body, fmt);
-          if (out === "skip") { console.warn(`[skip] ${providerId} ${fmt}/${scn}: cred/quota/capability`); return expect(true).toBe(true); }
+          if (out === "skip") return ctx.skip(`${providerId} ${fmt}/${scn}: cred/quota/capability`);
 
           expect(out.raw.length, `${providerId} ${fmt}/${scn}: empty SSE`).toBeGreaterThan(0);
           expect(SSE_MARKER[fmt].test(out.raw), `${providerId} ${fmt}/${scn}: invalid SSE shape`).toBe(true);

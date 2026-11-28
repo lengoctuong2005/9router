@@ -90,9 +90,9 @@ describe.skipIf(!RUN_REAL)(`REAL thinking placeholder acceptance (${PROVIDER}/${
     expect(creds && !creds.allRateLimited).toBe(true);
   });
 
-  it("B-cell-1: unsigned thinking placeholder accepted on /messages", async () => {
+  it("B-cell-1: unsigned thinking placeholder accepted on /messages", async (ctx) => {
     const creds = await prepare();
-    if (!creds) return expect(true).toBe(true);
+    if (!creds) return ctx.skip("missing opencode-go credentials");
     const out = await runChat(toolTurnBody([
       { type: "thinking", thinking: "." },
       { type: "tool_use", id: "toolu_1", name: "get_weather", input: { city: "Paris" } },
@@ -102,9 +102,9 @@ describe.skipIf(!RUN_REAL)(`REAL thinking placeholder acceptance (${PROVIDER}/${
     expect(out.ok).toBe(true);
   }, TIMEOUT_MS);
 
-  it("B-cell-2: SIGNED thinking placeholder (prepareClaudeRequest shape) on /messages", async () => {
+  it("B-cell-2: SIGNED thinking placeholder (prepareClaudeRequest shape) on /messages", async (ctx) => {
     const creds = await prepare();
-    if (!creds) return expect(true).toBe(true);
+    if (!creds) return ctx.skip("missing opencode-go credentials");
     const out = await runChat(toolTurnBody([
       { type: "thinking", thinking: ".", signature: DEFAULT_THINKING_CLAUDE_SIGNATURE },
       { type: "tool_use", id: "toolu_1", name: "get_weather", input: { city: "Paris" } },
@@ -115,9 +115,9 @@ describe.skipIf(!RUN_REAL)(`REAL thinking placeholder acceptance (${PROVIDER}/${
     expect(out.ok).toBe(true);
   }, TIMEOUT_MS);
 
-  it("B-cell-3: REAL turn1 thinking, turn2 replay WITHOUT the thinking block (pass-back failure)", async () => {
+  it("B-cell-3: REAL turn1 thinking, turn2 replay WITHOUT the thinking block (pass-back failure)", async (ctx) => {
     const creds = await prepare();
-    if (!creds) return expect(true).toBe(true);
+    if (!creds) return ctx.skip("missing opencode-go credentials");
 
     // Turn 1: real thinking output on /messages (no tools) — establishes a
     // thinking-bearing turn in history.
@@ -127,7 +127,7 @@ describe.skipIf(!RUN_REAL)(`REAL thinking placeholder acceptance (${PROVIDER}/${
       thinking: { type: "enabled", budget_tokens: 1024 },
       messages: [{ role: "user", content: "Think step by step about 17 + 26, then reply with ONLY the number." }],
     }, creds);
-    if (!t1.ok) { console.warn(`[skip] turn1 failed ${t1.status}: ${t1.raw}`); return expect(true).toBe(true); }
+    if (!t1.ok) return ctx.skip(`turn1 failed ${t1.status}: ${t1.raw}`);
 
     // Turn 2: replay the assistant turn WITHOUT the thinking block — the shape a
     // client whose history lost the thinking (or a gateway that dropped it) sends.
@@ -152,9 +152,9 @@ describe.skipIf(!RUN_REAL)(`REAL thinking placeholder acceptance (${PROVIDER}/${
     expect(out.ok).toBe(true);
   }, TIMEOUT_MS);
 
-  it("C-cell-4: real thinking block from upstream replayed verbatim on /messages", async () => {
+  it("C-cell-4: real thinking block from upstream replayed verbatim on /messages", async (ctx) => {
     const creds = await prepare();
-    if (!creds) return expect(true).toBe(true);
+    if (!creds) return ctx.skip("missing opencode-go credentials");
 
     // Turn 1: thinking enabled, no tools — capture DeepSeek's own thinking block.
     const t1 = await runChat({
@@ -163,7 +163,7 @@ describe.skipIf(!RUN_REAL)(`REAL thinking placeholder acceptance (${PROVIDER}/${
       thinking: { type: "enabled", budget_tokens: 1024 },
       messages: [{ role: "user", content: "Think step by step about 17 + 26, then reply with ONLY the number." }],
     }, creds);
-    if (!t1.ok) { console.warn(`[skip] turn1 failed ${t1.status}: ${t1.raw}`); return expect(true).toBe(true); }
+    if (!t1.ok) return ctx.skip(`turn1 failed ${t1.status}: ${t1.raw}`);
     const thinkingText = (t1.raw.match(/thinking_delta[^\n]*\n[^\n]*"thinking":\s*"([^"]+)/s) || [])[1] || "";
     console.log(`[turn1] thinking_delta_len=${thinkingText.length} marker=${/content_block_delta/.test(t1.raw)}`);
     const noThinkingBlocks = !/type":"thinking"/.test(t1.raw);

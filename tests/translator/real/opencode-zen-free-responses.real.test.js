@@ -102,9 +102,9 @@ const WEATHER_TOOL = {
 describe.skipIf(!RUN_REAL)(`REAL zen free responses 直通 (${MODEL})`, () => {
   it(
     "streams a full Responses SSE lifecycle through the executor fingerprint",
-    async () => {
+    async (ctx) => {
       const creds = await prepare();
-      if (!creds) return;
+      if (!creds) return ctx.skip("opencode credentials not available");
 
       const res = await runResponses(
         {
@@ -127,9 +127,9 @@ describe.skipIf(!RUN_REAL)(`REAL zen free responses 直通 (${MODEL})`, () => {
 
   it(
     "accepts custom tools alongside the fingerprint quartet",
-    async () => {
+    async (ctx) => {
       const creds = await prepare();
-      if (!creds) return;
+      if (!creds) return ctx.skip("opencode credentials not available");
 
       const res = await runResponses(
         {
@@ -150,9 +150,9 @@ describe.skipIf(!RUN_REAL)(`REAL zen free responses 直通 (${MODEL})`, () => {
 
   it(
     "replays turn-1 output items (incl. reasoning) as input for turn 2",
-    async () => {
+    async (ctx) => {
       const creds = await prepare();
-      if (!creds) return;
+      if (!creds) return ctx.skip("opencode credentials not available");
 
       const turn1 = await runResponses(
         {

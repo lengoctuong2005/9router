@@ -52,17 +52,15 @@ describe.skipIf(!RUN_REAL).concurrent("REAL thinking normalization", () => {
   for (const providerId of (RUN_REAL ? targetProviders() : [])) {
     it.concurrent(
       `${providerId}: accepts reasoning_effort=${EFFORT} and reasons`,
-      async () => {
+      async (ctx) => {
         const model = firstReasoningModel(providerId);
         if (!model) {
-          console.warn(`[skip] ${providerId}: no reasoning-capable model`);
-          return expect(true).toBe(true);
+          return ctx.skip(`${providerId}: no reasoning-capable model`);
         }
 
         const credentials = await getProviderCredentials(providerId, new Set(), model);
         if (!credentials || credentials.allRateLimited) {
-          console.warn(`[skip] ${providerId}: no usable credential`);
-          return expect(true).toBe(true);
+          return ctx.skip(`${providerId}: no usable credential`);
         }
 
         const refreshed = await checkAndRefreshToken(providerId, credentials);
@@ -83,8 +81,7 @@ describe.skipIf(!RUN_REAL).concurrent("REAL thinking normalization", () => {
           // 400 = our thinking payload was rejected → real bug. Other codes = credential/quota.
           const credIssue = [401, 402, 403, 429].includes(Number(result.status));
           if (credIssue) {
-            console.warn(`[skip] ${providerId}: ${result.status} (credential/quota)`);
-            return expect(true).toBe(true);
+            return ctx.skip(`${providerId}: ${result.status} (credential/quota)`);
           }
           console.error(`[REJECT] ${providerId}/${model} ${result.status}:`, JSON.stringify(result.error)?.slice(0, 600));
           throw new Error(`${providerId}/${model} thinking REJECTED: ${result.status}`);
