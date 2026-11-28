@@ -2,11 +2,11 @@
 
 | ID | Hạng mục | Trạng thái | Commit Hash | Bằng chứng Test |
 |---|---|---|---|---|
-| P0-1 | Nhánh `feat/9router-vnext`, backup `$DATA_DIR` an toàn và harness test cô lập | DONE | pending-hash | `p0-isolated-backup.test.js` 2/2 PASS; 4 DB backup `quickCheck=ok` mode `0600` |
-| P0-2 | Edge Secret Redactor thống nhất (`requestLogger.js`, `requestDetailsRepo.js`, `promptVault.js`, `knowledgeBroker.js`, `agentBoard.js`) | IN_PROGRESS | - | - |
-| P0-3 | Sửa `opencode-go-tool-session.real.test.js` tách bạch `PASS / FAIL / SKIP` | TODO | - | - |
-| P0-4 | Golden Suite Offline/Mock (15-20 kịch bản) & baseline metrics | TODO | - | - |
-| P1-1 | Parallel Tool Integrity Barrier trong `open-sse/translator/concerns/toolCall.js` | TODO | - | - |
+| P0-1 | Nhánh `feat/9router-vnext`, backup `$DATA_DIR` an toàn và harness test cô lập | DONE | `3b08435` | `p0-isolated-backup.test.js` 2/2 PASS; 4 DB backup `quickCheck=ok` mode `0600` |
+| P0-2 | Edge Secret Redactor thống nhất (`requestLogger.js`, `requestDetailsRepo.js`, `promptVault.js`, `knowledgeBroker.js`, `agentBoard.js`) | DONE | `da45aed` | `p0-secret-redactor.test.js` + `request-details-redaction.test.js` + `chronos-api.test.js` 16/16 PASS |
+| P0-3 | Sửa `opencode-go-tool-session.real.test.js` tách bạch `PASS / FAIL / SKIP` | DONE | `3bfdef0` | `p0-test-state-classification.test.js` 5/5 PASS; 0 `expect(true).toBe(true)` trong `tests/translator/real/` |
+| P0-4 | Golden Suite Offline/Mock (15-20 kịch bản) & baseline metrics | DONE | `95526e9` | `p0-golden-suite.test.js` 18/18 PASS; ESLint & `safety_guard.py` 0 lỗi |
+| P1-1 | Parallel Tool Integrity Barrier trong `open-sse/translator/concerns/toolCall.js` | IN_PROGRESS | - | - |
 | P1-2 | 7-Stage Token Saver: Compress-Once CAS, PXPIPE Content-Type Gate, Cache-ROI Telemetry | TODO | - | - |
 | P1-3 | Structured Summary Bridge thay `stripHistoryForContext` trong `capacityAdapter.js` | TODO | - | - |
 | P1-4 | Atomic Budget 4 Lớp & Runaway Kill-Switch (`chat.js`, `usageRepo.js`) | TODO | - | - |
