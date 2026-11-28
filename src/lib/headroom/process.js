@@ -52,7 +52,46 @@ function extrasProxyArgs({ codeAware, kompress } = {}) {
   return args;
 }
 
+function isWorkerDelegationEnabled() {
+  return process.env.NINEROUTER_ISOLATE_WORKERS === "1" && process.env.NINEROUTER_ROLE !== "workers";
+}
+
+async function callWorkerHeadroom(method, params = {}) {
+  const { callWorkerHost } = await import("../workers/workerHost.js");
+  return callWorkerHost(method, params);
+}
+
+export async function getRemoteManagedPid() {
+  if (isWorkerDelegationEnabled()) {
+    try {
+      const res = await callWorkerHeadroom("headroom.status", {});
+      return res?.pid ?? null;
+    } catch (err) {
+      if (process.env.NINEROUTER_REQUIRE_WORKERS === "1") throw err;
+    }
+  }
+  return getManagedPid();
+}
+
+export async function stopRemoteHeadroomProxy() {
+  if (isWorkerDelegationEnabled()) {
+    try {
+      return await callWorkerHeadroom("headroom.stop", {});
+    } catch (err) {
+      if (process.env.NINEROUTER_REQUIRE_WORKERS === "1") throw err;
+    }
+  }
+  return stopHeadroomProxy();
+}
+
 export async function startHeadroomProxy({ port = DEFAULT_PORT, codeAware = false, kompress = true } = {}) {
+  if (isWorkerDelegationEnabled()) {
+    try {
+      return await callWorkerHeadroom("headroom.start", { port, codeAware, kompress });
+    } catch (err) {
+      if (process.env.NINEROUTER_REQUIRE_WORKERS === "1") throw err;
+    }
+  }
   const safePort = Number(port) > 0 && Number(port) < 65536 ? Number(port) : DEFAULT_PORT;
   const binary = findHeadroomBinary();
   if (!binary) {
@@ -133,6 +172,13 @@ export function stopHeadroomProxy() {
 // Stop the managed proxy (if any), wait for the pid to die, then start again
 // with the given flags. Used when toggling active extras that require a restart.
 export async function restartHeadroomProxy(opts = {}) {
+  if (isWorkerDelegationEnabled()) {
+    try {
+      return await callWorkerHeadroom("headroom.restart", opts);
+    } catch (err) {
+      if (process.env.NINEROUTER_REQUIRE_WORKERS === "1") throw err;
+    }
+  }
   const pid = getManagedPid();
   if (pid) {
     try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }

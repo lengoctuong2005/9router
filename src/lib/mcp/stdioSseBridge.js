@@ -3,7 +3,7 @@
 
 const { spawn } = require("child_process");
 const crypto = require("crypto");
-const { LOCAL_STDIO_PLUGINS } = require("@/shared/constants/coworkPlugins");
+const { LOCAL_STDIO_PLUGINS } = require("../../shared/constants/coworkPlugins");
 
 const G_KEY = "__9routerMcpBridges";
 const MAX_TEXT_CHARS = 50000;
@@ -221,13 +221,55 @@ function unregisterSession(name, sid) {
   }
 }
 
+function isWorkerDelegationEnabled() {
+  return process.env.NINEROUTER_ISOLATE_WORKERS === "1" && process.env.NINEROUTER_ROLE !== "workers";
+}
+
+function getBridgeStatus() {
+  const store = getStore();
+  const bridges = [];
+  for (const [name, entry] of store.entries()) {
+    bridges.push({
+      name,
+      running: !!(entry?.proc && !entry.proc.killed && entry.proc.exitCode === null),
+      sessions: entry?.sessions?.size || 0,
+    });
+  }
+  return { count: bridges.length, bridges };
+}
+
+async function getRemoteBridgeStatus() {
+  if (isWorkerDelegationEnabled()) {
+    try {
+      const { callWorkerHost } = await import("../workers/workerHost.js");
+      return await callWorkerHost("mcp.status", {});
+    } catch (err) {
+      if (process.env.NINEROUTER_REQUIRE_WORKERS === "1") throw err;
+    }
+  }
+  return getBridgeStatus();
+}
+
 // Kill all spawned MCP children — called on app shutdown to prevent orphans.
-function killAllBridges() {
+function killAllBridges(reason) {
+  if (isWorkerDelegationEnabled()) {
+    return import("../workers/workerHost.js")
+      .then(({ callWorkerHost }) => callWorkerHost("mcp.killAll", { reason }))
+      .catch((err) => {
+        if (process.env.NINEROUTER_REQUIRE_WORKERS === "1") throw err;
+        const store = getStore();
+        for (const [name, entry] of store) {
+          try { entry.proc.kill(); } catch { /* ignore */ }
+          store.delete(name);
+        }
+      });
+  }
   const store = getStore();
   for (const [name, entry] of store) {
     try { entry.proc.kill(); } catch { /* ignore */ }
     store.delete(name);
   }
+  return Promise.resolve();
 }
 
 function sendToChild(name, jsonRpc) {
@@ -241,4 +283,4 @@ function isRunning(name) {
   return !!(entry?.proc && !entry.proc.killed && entry.proc.exitCode === null);
 }
 
-module.exports = { getOrSpawn, registerSession, unregisterSession, sendToChild, isRunning, findPlugin, killAllBridges, buildSafeMcpEnv };
+module.exports = { getOrSpawn, registerSession, unregisterSession, sendToChild, isRunning, findPlugin, killAllBridges, buildSafeMcpEnv, getBridgeStatus, getRemoteBridgeStatus };

@@ -13,6 +13,76 @@ const origCreate = http.createServer.bind(http);
 const PEER_TOKEN = crypto.randomBytes(24).toString("hex");
 process.env.NINEROUTER_PEER_TOKEN = PEER_TOKEN;
 
+const DATA_PLANE_PREFIXES = ["/v1", "/api/v1", "/api/health", "/api/init"];
+
+function matchesPathPrefix(pathname, prefix) {
+  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+}
+
+function shouldProxyToControl(urlPath) {
+  const pathname = String(urlPath || "").split("?")[0];
+  if (!pathname.startsWith("/")) return false;
+  for (const prefix of DATA_PLANE_PREFIXES) {
+    if (matchesPathPrefix(pathname, prefix)) return false;
+  }
+  return true;
+}
+
+function timingSafeEqualToken(actual, expected) {
+  if (typeof actual !== "string" || typeof expected !== "string" || !actual || !expected) {
+    return false;
+  }
+  const actualBuf = Buffer.from(actual, "utf8");
+  const expectedBuf = Buffer.from(expected, "utf8");
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+function resolveControlTarget() {
+  if (process.env.NINEROUTER_CONTROL_SOCKET) {
+    return { socketPath: process.env.NINEROUTER_CONTROL_SOCKET };
+  }
+  if (process.env.NINEROUTER_CONTROL_URL) {
+    const parsed = new URL(process.env.NINEROUTER_CONTROL_URL);
+    return { host: parsed.hostname, port: Number(parsed.port) || 80 };
+  }
+  return null;
+}
+
+function proxyRequestToControl(req, res, target) {
+  const headers = { ...req.headers };
+  delete headers["x-9r-peer-token"];
+  if (process.env.NINEROUTER_CONTROL_PROXY_TOKEN) {
+    headers["x-9r-control-proxy-token"] = process.env.NINEROUTER_CONTROL_PROXY_TOKEN;
+  }
+  const proxyReq = http.request(
+    {
+      ...target,
+      method: req.method,
+      path: req.url,
+      headers,
+    },
+    (proxyRes) => {
+      if (res.headersSent) return;
+      res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+      proxyRes.pipe(res);
+    }
+  );
+  proxyReq.on("error", () => {
+    if (!res.headersSent) {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "control_plane_restarting" }));
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  });
+  req.on("aborted", () => proxyReq.destroy());
+  res.on("close", () => {
+    if (!res.writableEnded) proxyReq.destroy();
+  });
+  req.pipe(proxyReq);
+}
+
 let backgroundRefreshStarted = false;
 
 function startBackgroundTokenRefreshFromCustomServer() {
@@ -56,6 +126,29 @@ http.createServer = (...args) => {
   const wrapped = (req, res) => {
     const socketIp = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : "";
     const socketProto = req.socket && req.socket.encrypted ? "https" : "http";
+    const isLoopbackProxy = socketIp === "127.0.0.1" || socketIp === "::1" || socketIp === "::ffff:127.0.0.1";
+    const incomingControlToken = req.headers["x-9r-control-proxy-token"];
+    delete req.headers["x-9r-control-proxy-token"];
+
+    const expectedControlToken = process.env.NINEROUTER_CONTROL_PROXY_TOKEN;
+    if (process.env.NINEROUTER_ROLE === "control" && expectedControlToken) {
+      const isInternalControlPeer = !socketIp || isLoopbackProxy;
+      if (isInternalControlPeer && timingSafeEqualToken(incomingControlToken, expectedControlToken)) {
+        delete req.headers["x-forwarded-for"];
+        delete req.headers["x-real-ip"];
+        if (typeof req.headers["x-9r-real-ip"] !== "string") req.headers["x-9r-real-ip"] = "";
+        if (typeof req.headers["x-9r-proto"] !== "string") req.headers["x-9r-proto"] = socketProto;
+        req.headers["x-9r-peer-token"] = PEER_TOKEN;
+        return handler(req, res);
+      }
+      const pathname = String(req.url || "").split("?")[0];
+      if (!(isLoopbackProxy && (pathname === "/api/health" || pathname === "/api/init"))) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Direct control-plane access forbidden" }));
+        return;
+      }
+    }
+
     const xff = req.headers["x-forwarded-for"];
     const xRealIp = req.headers["x-real-ip"];
     const rawXfp = req.headers["x-forwarded-proto"];
@@ -70,9 +163,6 @@ http.createServer = (...args) => {
       req.headers["true-client-ip"] ||
       req.headers.via
     );
-    const isLoopbackProxy = socketIp === "127.0.0.1" || socketIp === "::1" || socketIp === "::ffff:127.0.0.1";
-    // Trust forwarding headers only when the TCP peer is a local reverse proxy.
-    // Direct/public sockets remain keyed by the unspoofable peer address.
     const trustedRealIp = process.env.TRUST_X_REAL_IP === "true" ? xRealIp : "";
     const proxyIp = trustedRealIp || (xff ? String(xff).split(",")[0].trim() : "");
     const ip = isLoopbackProxy && proxyIp ? proxyIp : socketIp;
@@ -104,13 +194,21 @@ http.createServer = (...args) => {
     req.headers["x-9r-peer-token"] = PEER_TOKEN;
     req.headers["x-9r-proto"] = proto;
     if (viaProxy) req.headers["x-9r-via-proxy"] = "1";
+    if (process.env.NINEROUTER_ROLE === "data" && shouldProxyToControl(req.url)) {
+      const target = resolveControlTarget();
+      if (target) {
+        return proxyRequestToControl(req, res, target);
+      }
+    }
     return handler(req, res);
   };
   const server = origCreate(...rest, wrapped);
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 66000;
   server.once("listening", () => {
-    startBackgroundTokenRefreshFromCustomServer();
+    if (process.env.NINEROUTER_ROLE !== "control") {
+      startBackgroundTokenRefreshFromCustomServer();
+    }
     const addr = server.address();
     const listenPort = addr && typeof addr === "object" ? addr.port : null;
     if (listenPort) {
@@ -171,6 +269,8 @@ http.createServer = (...args) => {
   };
   return server;
 };
+
+module.exports = { shouldProxyToControl };
 
 if (require.main === module) {
   const standalone = path.join(__dirname, "server.js");

@@ -104,6 +104,17 @@ if (args[0] === "connect" || args[0] === "show") {
   return;
 }
 
+if (args[0] === "doctor") {
+  const { run } = require("./src/cli/commands/doctor");
+  run(args.slice(1))
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      console.error(`❌ ${err?.message || err}`);
+      process.exit(1);
+    });
+  return;
+}
+
 // Self-heal SQLite runtime deps (sql.js + better-sqlite3) into ~/.9router/runtime
 // so the server can resolve them via NODE_PATH. Best-effort — sql.js is required,
 // better-sqlite3 is optional. Logs to stderr only on failure.
@@ -150,6 +161,7 @@ let noBrowser = false;
 let skipUpdate = false;
 let showLog = false;
 let trayMode = false;
+let threeProc = process.env.NINEROUTER_TOPOLOGY === "3proc";
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--port" || args[i] === "-p") {
@@ -164,6 +176,9 @@ for (let i = 0; i < args.length; i++) {
     showLog = true;
   } else if (args[i] === "--skip-update") {
     skipUpdate = true;
+  } else if (args[i] === "--3proc") {
+    threeProc = true;
+    process.env.NINEROUTER_TOPOLOGY = "3proc";
   } else if (args[i] === "--tray" || args[i] === "-t") {
     trayMode = true;
     process.env.TRAY_MODE = "1";
@@ -177,11 +192,14 @@ Options:
   -n, --no-browser    Don't open browser automatically
   -l, --log           Show server logs (default: hidden)
   -t, --tray          Run in system tray mode (background)
+  --3proc             Run isolated 3-process topology (9r-data, 9r-control, 9r-workers)
   --skip-update       Skip auto-update check
   -h, --help          Show this help message
   -v, --version       Show version
 
 Commands:
+  doctor [--fix] [--json]
+                      Run preflight diagnostics and optional safe repairs
   connect <server-url> Configure Claude Code for a remote 9router server
                       (npx 9router connect http://host:20128 — no install needed)
   show [tool…]        Show each CLI tool's current 9router config and models
@@ -688,10 +706,47 @@ function startServer(updatePromise) {
     return child;
   }
 
-  let server = spawnServer();
+  let server = null;
+  let threeProcSupervisor = null;
+
+  if (threeProc) {
+    const { pathToFileURL } = require("url");
+    const bundledSupervisor = path.join(standaloneDir, "src", "lib", "ipc", "topologySupervisor.js");
+    const repoSupervisor = path.join(__dirname, "..", "src", "lib", "ipc", "topologySupervisor.js");
+    const supervisorPath = fs.existsSync(bundledSupervisor) ? bundledSupervisor : repoSupervisor;
+    import(pathToFileURL(supervisorPath).href)
+      .then(({ createThreeProcessSupervisor }) =>
+        createThreeProcessSupervisor({
+          dataDir: getAppDataDir(),
+          dataPort: port,
+          host,
+          controlEntry: serverPath,
+          dataEntry: serverPath,
+          stdio: showLog ? "inherit" : "ignore",
+          env: buildEnvWithRuntime(process.env),
+        })
+      )
+      .then((supervisor) => {
+        threeProcSupervisor = supervisor;
+        const st = supervisor.getStatus();
+        try {
+          writePidRecord(launcherPidFile, {
+            cliPid: process.pid,
+            serverPid: st.dataPid || null,
+            port,
+            exe: path.basename(RUNTIME),
+          });
+        } catch {}
+      })
+      .catch((err) => {
+        console.error("Failed to start 3-process supervisor:", err?.message || err);
+        process.exit(1);
+      });
+  } else {
+    server = spawnServer();
+  }
   const bootSpinner = createSpinner("Starting server...");
 
-  // Cleanup function - force kill server process
   let isCleaningUp = false;
   function cleanup() {
     if (isCleaningUp) return;
@@ -699,21 +754,19 @@ function startServer(updatePromise) {
     bootSpinner.stop();
     removePidRecordIfOwner(launcherPidFile, process.pid);
     try {
-      // Kill tray if running
       try {
         const { killTray } = require("./src/cli/tray/tray");
         killTray();
       } catch (e) { }
-      // Kill MIT server (privileged process) via PID file
       killProxyByPidFile();
-      // Kill cloudflared/tailscale via PID file (only this app's tunnel)
       killTunnelByPidFile();
-      // Kill server process directly
-      if (server.pid) {
-        process.kill(server.pid, "SIGKILL");
+      if (threeProcSupervisor) {
+        threeProcSupervisor.stopAll().catch(() => {});
       }
-      // Also try to kill process group
-      process.kill(-server.pid, "SIGKILL");
+      if (server && server.pid) {
+        process.kill(server.pid, "SIGKILL");
+        process.kill(-server.pid, "SIGKILL");
+      }
     } catch (e) { }
   }
 
@@ -941,5 +994,5 @@ function startServer(updatePromise) {
     }, delay);
   }
 
-  attachServerEvents();
+  if (server) attachServerEvents();
 }

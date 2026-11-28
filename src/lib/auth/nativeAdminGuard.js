@@ -79,7 +79,10 @@ function isLoopbackIp(rawIp) {
 }
 
 function getExpectedServerPort() {
-  const rawPort = process.env.PORT;
+  const rawPort =
+    process.env.NINEROUTER_ROLE === "control" && process.env.NINEROUTER_PUBLIC_PORT
+      ? process.env.NINEROUTER_PUBLIC_PORT
+      : process.env.PORT;
   return typeof rawPort === "string" && /^\d+$/.test(rawPort.trim()) ? rawPort.trim() : "20128";
 }
 

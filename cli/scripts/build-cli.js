@@ -361,6 +361,29 @@ function buildCliPackage() {
     console.log("⏭️  No updater files found\n");
   }
 
+  console.log("7️⃣ c Copying 3-process IPC & isolated worker runtime files...");
+  const runtimeDirs = [
+    ["src/lib/ipc", "src/lib/ipc"],
+    ["src/lib/workers", "src/lib/workers"],
+    ["src/lib/pxpipe", "src/lib/pxpipe"],
+    ["src/lib/headroom", "src/lib/headroom"],
+    ["src/lib/mcp", "src/lib/mcp"],
+  ];
+  for (const [srcRel, destRel] of runtimeDirs) {
+    const src = path.join(appDir, srcRel);
+    const dest = path.join(cliAppDir, destRel);
+    if (fs.existsSync(src)) {
+      copyRecursive(src, dest);
+    }
+  }
+  const browserPoolSrc = path.join(appDir, "open-sse", "services", "browserPool.js");
+  const browserPoolDest = path.join(cliAppDir, "open-sse", "services", "browserPool.js");
+  if (fs.existsSync(browserPoolSrc)) {
+    fs.mkdirSync(path.dirname(browserPoolDest), { recursive: true });
+    fs.copyFileSync(browserPoolSrc, browserPoolDest);
+  }
+  console.log("✅ Copied IPC & worker runtime files\n");
+
   // Step 8: Build MITM server (config driven - see app/cli/scripts/buildMitm.js)
   console.log("8️⃣  Building MITM server...");
   try {

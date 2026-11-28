@@ -428,7 +428,23 @@ export async function releaseBrowserContext(key) {
   }
 }
 
+function isWorkerDelegationEnabled() {
+  return process.env.NINEROUTER_ISOLATE_WORKERS === "1" && process.env.NINEROUTER_ROLE !== "workers";
+}
+
+async function callWorkerBrowserIpc(method, params) {
+  const { callWorkerHost } = await import("../../src/lib/workers/workerHost.js");
+  return callWorkerHost(method, params);
+}
+
 export async function shutdownPool(reason) {
+  if (isWorkerDelegationEnabled()) {
+    try {
+      return await callWorkerBrowserIpc("browser.shutdown", { reason });
+    } catch (err) {
+      if (process.env.NINEROUTER_REQUIRE_WORKERS === "1") throw err;
+    }
+  }
   state.generation++;
   state.metrics.shutdowns++;
   state.metrics.lastShutdownReason = reason;
@@ -489,6 +505,28 @@ export function getBrowserPoolStatus() {
 /** Browser-pool observability: live status plus cumulative lifecycle telemetry. */
 export function getBrowserPoolMetrics() {
   return { status: getBrowserPoolStatus(), metrics: { ...state.metrics } };
+}
+
+export async function getRemoteBrowserPoolStatus() {
+  if (isWorkerDelegationEnabled()) {
+    try {
+      return await callWorkerBrowserIpc("browser.status", {});
+    } catch (err) {
+      if (process.env.NINEROUTER_REQUIRE_WORKERS === "1") throw err;
+    }
+  }
+  return getBrowserPoolStatus();
+}
+
+export async function getRemoteBrowserPoolMetrics() {
+  if (isWorkerDelegationEnabled()) {
+    try {
+      return await callWorkerBrowserIpc("browser.metrics", {});
+    } catch (err) {
+      if (process.env.NINEROUTER_REQUIRE_WORKERS === "1") throw err;
+    }
+  }
+  return getBrowserPoolMetrics();
 }
 
 /** Test-only: reset cumulative metrics so assertions start from a clean slate. */
