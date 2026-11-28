@@ -28,6 +28,12 @@ import { backup as shadowBackupFiles, listBackups as listShadowBackups, restore 
 import { classifyShellCommand } from "@/lib/agents/shellGuard";
 import { emitBoardEvent, getBoardRev } from "@/lib/agents/boardEvents";
 import { getSetupStatus, runAutoSetupAll, TOGGLEABLE_COMPONENTS, toggleSetupComponent } from "@/lib/agents/setupManager";
+import {
+  clearSteeringSession,
+  enqueueSteeringDirective,
+  getRingSnapshot,
+  peekSteeringDirectives,
+} from "open-sse/services/runtimeSteering.js";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -346,6 +352,8 @@ const SETUP_STATUS_KEYS = new Set(["action"]);
 const SETUP_TOGGLE_KEYS = new Set(["action", "component", "enabled"]);
 const SETUP_AUTO_ALL_KEYS = new Set(["action", "preferRust"]);
 const AGENT_SWEEP_KEYS = new Set(["action", "projectRoot"]);
+const STEERING_PUSH_KEYS = new Set(["action", "sessionId", "directive", "source", "ttlMs"]);
+const STEERING_CLEAR_KEYS = new Set(["action", "sessionId"]);
 
 function hasOnlyAllowedKeys(obj, allowedKeys) {
   for (const key of Object.keys(obj)) {
@@ -1196,6 +1204,31 @@ function parseAgentsPayload(body) {
       };
     }
 
+    case "steering.push": {
+      if (!hasOnlyAllowedKeys(body, STEERING_PUSH_KEYS)) return null;
+      if (!isNonEmptyString(body.sessionId, 128)) return null;
+      if (!isNonEmptyString(body.directive, 2000)) return null;
+      if (!isOptionalString(body.source, 64)) return null;
+      const ttlMs = clampInt(body.ttlMs, 1000, 24 * 60 * 60_000, undefined);
+      if (ttlMs === null) return null;
+      return {
+        action: body.action,
+        sessionId: body.sessionId.trim(),
+        directive: body.directive.trim(),
+        ...(body.source !== undefined ? { source: body.source.trim() } : {}),
+        ...(ttlMs !== undefined ? { ttlMs } : {}),
+      };
+    }
+
+    case "steering.clear": {
+      if (!hasOnlyAllowedKeys(body, STEERING_CLEAR_KEYS)) return null;
+      if (!isNonEmptyString(body.sessionId, 128)) return null;
+      return {
+        action: body.action,
+        sessionId: body.sessionId.trim(),
+      };
+    }
+
     default:
       return null;
   }
@@ -1216,6 +1249,8 @@ const ADMIN_ONLY_ACTIONS = new Set([
   "setup.toggle",
   "setup.autoAll",
   "agent.sweep",
+  "steering.push",
+  "steering.clear",
 ]);
 
 function isAdminOnlyAction(parsed) {
@@ -1326,8 +1361,18 @@ export async function GET(request) {
   let projectRoot = "";
   let sinceRev = null;
   let force = false;
+  let view = "";
+  let steeringSessionId = "";
   try {
     const url = new URL(request.url, "http://127.0.0.1");
+    view = url.searchParams.get("view") || "";
+    if (view === "steering") {
+      const rawSessionId = url.searchParams.get("sessionId");
+      if (!isNonEmptyString(rawSessionId, 128)) {
+        return jsonResponse({ error: "Invalid request payload" }, 400);
+      }
+      steeringSessionId = rawSessionId.trim();
+    }
     const rawRoot = url.searchParams.get("projectRoot");
     if (rawRoot !== null) {
       if (typeof rawRoot !== "string" || rawRoot.length > 512 || rawRoot.includes("\0")) {
@@ -1346,6 +1391,17 @@ export async function GET(request) {
     force = rawForce === "1" || rawForce === "true";
   } catch {
     return jsonResponse({ error: "Invalid request payload" }, 400);
+  }
+
+  if (view === "steering") {
+    return jsonResponse(
+      {
+        sessionId: steeringSessionId,
+        ring: getRingSnapshot(steeringSessionId),
+        pendingDirectives: peekSteeringDirectives(steeringSessionId),
+      },
+      200
+    );
   }
 
   const filter = projectRoot ? { projectRoot } : {};
@@ -1898,6 +1954,17 @@ export async function POST(request) {
         invalidateSetupCache();
         notifyBoardMutation(parsed);
         return jsonResponse(res, 200);
+      }
+      case "steering.push": {
+        const result = enqueueSteeringDirective(parsed.sessionId, parsed.directive, {
+          ...(parsed.source !== undefined ? { source: parsed.source } : {}),
+          ...(parsed.ttlMs !== undefined ? { ttlMs: parsed.ttlMs } : {}),
+        });
+        return jsonResponse({ ok: true, ...result }, 200);
+      }
+      case "steering.clear": {
+        const result = clearSteeringSession(parsed.sessionId);
+        return jsonResponse({ ok: true, ...result }, 200);
       }
       default:
         return jsonResponse({ error: "Invalid request payload" }, 400);

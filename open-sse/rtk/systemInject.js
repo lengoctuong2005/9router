@@ -291,3 +291,138 @@ function injectKiroSystem(body, prompt) {
     try { targetMsg.content = next; } catch (_) { /* frozen/proxy fail-open */ }
   } catch (_) {}
 }
+
+export function injectDynamicTailSystemPrompt(body, format, prompt) {
+  try {
+    if (!body || !prompt) return;
+    if (typeof body !== "object") return;
+
+    if (isKiroBody(body) || format === FORMATS.KIRO) {
+      injectKiroTail(body, prompt);
+      return;
+    }
+
+    if (format === FORMATS.CLAUDE) {
+      injectClaudeTail(body, prompt);
+      return;
+    }
+
+    if (
+      format === FORMATS.GEMINI ||
+      format === FORMATS.GEMINI_CLI ||
+      format === FORMATS.VERTEX ||
+      format === FORMATS.ANTIGRAVITY
+    ) {
+      injectGeminiTail(body, prompt);
+      return;
+    }
+
+    if (Array.isArray(body.input)) {
+      injectResponsesTail(body, prompt);
+      return;
+    }
+
+    if (Array.isArray(body.messages)) {
+      injectChatTail(body, prompt);
+      return;
+    }
+
+    if (typeof body.instructions === "string") {
+      injectInstructionsSystem(body, prompt);
+      return;
+    }
+  } catch (_) {}
+}
+
+function injectClaudeTail(body, prompt) {
+  try {
+    const sys = body.system;
+    if (typeof sys === "string") {
+      if (hasPrompt(sys, prompt)) return;
+      try {
+        body.system = sys.length > 0 ? `${sys}${SEP}${prompt}` : prompt;
+      } catch (_) {}
+      return;
+    }
+    if (Array.isArray(sys)) {
+      try {
+        if (sys.some((b) => b && b.text === prompt)) return;
+      } catch (_) {}
+      try {
+        sys.push({ type: CLAUDE_BLOCK.TEXT, text: prompt });
+      } catch (_) {}
+      return;
+    }
+    try {
+      body.system = [{ type: CLAUDE_BLOCK.TEXT, text: prompt }];
+    } catch (_) {}
+  } catch (_) {}
+}
+
+function injectChatTail(body, prompt) {
+  try {
+    const arr = body.messages;
+    if (!Array.isArray(arr)) return;
+    if (containsPromptInMessages(arr, prompt)) return;
+    try {
+      arr.push({ role: ROLE.SYSTEM, content: prompt });
+    } catch (_) {}
+  } catch (_) {}
+}
+
+function injectResponsesTail(body, prompt) {
+  try {
+    const arr = body.input;
+    if (!Array.isArray(arr)) return;
+    if (containsPromptInResponsesInput(arr, prompt)) return;
+    try {
+      arr.push({
+        type: RESPONSES_ITEM.MESSAGE,
+        role: ROLE.SYSTEM,
+        content: [{ type: RESPONSES_ITEM.INPUT_TEXT, text: prompt }],
+      });
+    } catch (_) {}
+  } catch (_) {}
+}
+
+function injectGeminiTail(body, prompt) {
+  try {
+    let target = body;
+    try {
+      if (body.request && typeof body.request === "object") target = body.request;
+    } catch (_) {}
+    if (Array.isArray(target.contents)) {
+      const already = target.contents.some(
+        (c) => Array.isArray(c?.parts) && c.parts.some((p) => p && p.text === prompt)
+      );
+      if (already) return;
+      try {
+        target.contents.push({ role: "user", parts: [{ text: prompt }] });
+      } catch (_) {}
+      return;
+    }
+    injectGeminiSystem(body, prompt);
+  } catch (_) {}
+}
+
+function injectKiroTail(body, prompt) {
+  try {
+    const cs = body.conversationState;
+    let targetMsg = cs?.currentMessage?.userInputMessage || null;
+    if (!targetMsg && Array.isArray(cs?.history)) {
+      for (let i = cs.history.length - 1; i >= 0; i--) {
+        if (cs.history[i]?.userInputMessage) {
+          targetMsg = cs.history[i].userInputMessage;
+          break;
+        }
+      }
+    }
+    if (!targetMsg) return;
+    const content = typeof targetMsg.content === "string" ? targetMsg.content : "";
+    const next = dedupStringAppend(content, prompt);
+    if (next === content) return;
+    try {
+      targetMsg.content = next;
+    } catch (_) {}
+  } catch (_) {}
+}
