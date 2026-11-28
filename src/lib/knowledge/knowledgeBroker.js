@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { redactSecretText } from "open-sse/utils/secretRedactor.js";
+import { extractCausalEnvelope } from "open-sse/utils/sessionManager.js";
 import {
   getApiKeys,
   getCombos,
@@ -2394,6 +2395,7 @@ function getOrCreateSessionSeen(sessionId) {
 function recordTrace(trace) {
   traceRing.unshift(trace);
   if (traceRing.length > MAX_TRACES) traceRing.length = MAX_TRACES;
+  const causal = extractCausalEnvelope(trace);
   emitMeshSignal("guide", {
     harness: trace.harness || "claude",
     mode: trace.mode || (trace.skipped ? "skipped" : "code"),
@@ -2401,6 +2403,10 @@ function recordTrace(trace) {
     itemCount: trace.itemCount || 0,
     tokens: trace.tokens || 0,
     latencyMs: trace.latencyMs || 0,
+    ...(causal.session_id ? { session_id: causal.session_id } : {}),
+    ...(causal.trace_id ? { trace_id: causal.trace_id } : {}),
+    ...(causal.turn_seq !== null ? { turn_seq: causal.turn_seq } : {}),
+    ...(causal.causal_parent_id ? { causal_parent_id: causal.causal_parent_id } : {}),
   });
 }
 
@@ -2627,6 +2633,12 @@ function observationMatchesNamespace(row, memoryNamespace) {
 export function routePromptContext({
   sessionId = "",
   sessionKey = "",
+  traceId = null,
+  trace_id = null,
+  turnSeq = null,
+  turn_seq = null,
+  causalParentId = null,
+  causal_parent_id = null,
   apiKeyId = null,
   keyId = null,
   keyProfile = null,
@@ -2641,6 +2653,15 @@ export function routePromptContext({
   env = process.env,
 } = {}) {
   const effSessionId = sessionKey || sessionId || "default";
+  const routeCausal = extractCausalEnvelope({
+    session_id: effSessionId,
+    traceId,
+    trace_id,
+    turnSeq,
+    turn_seq,
+    causalParentId,
+    causal_parent_id,
+  });
   const effKeyId = keyId || apiKeyId || null;
   const t0 = Date.now();
   const trimmed = String(prompt || "").trim();
@@ -2660,6 +2681,9 @@ export function routePromptContext({
     recordTrace({
       ts: new Date().toISOString(),
       sessionId: effSessionId,
+      ...(routeCausal.trace_id ? { trace_id: routeCausal.trace_id } : {}),
+      ...(routeCausal.turn_seq !== null ? { turn_seq: routeCausal.turn_seq } : {}),
+      ...(routeCausal.causal_parent_id ? { causal_parent_id: routeCausal.causal_parent_id } : {}),
       apiKeyId: effKeyId,
       harness,
       skipped: true,
@@ -3189,6 +3213,9 @@ export function routePromptContext({
   recordTrace({
     ts: new Date().toISOString(),
     sessionId: effSessionId,
+    ...(routeCausal.trace_id ? { trace_id: routeCausal.trace_id } : {}),
+    ...(routeCausal.turn_seq !== null ? { turn_seq: routeCausal.turn_seq } : {}),
+    ...(routeCausal.causal_parent_id ? { causal_parent_id: routeCausal.causal_parent_id } : {}),
     apiKeyId: effKeyId,
     harness,
     gitBranch: gitBranch ? gitBranch.slice(0, 60) : "",

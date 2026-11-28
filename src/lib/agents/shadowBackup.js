@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { extractCausalEnvelope } from "open-sse/utils/sessionManager.js";
 import { resolveHarnessPaths } from "@/lib/paths/harnessPaths.js";
 
 const LIST_CACHE_TTL_MS = 15_000;
@@ -19,7 +20,22 @@ function normalizeEnvAndOptions(envOrOptions) {
   if (!envOrOptions || typeof envOrOptions !== "object") {
     return { env: process.env, options: {} };
   }
-  if ("env" in envOrOptions || "now" in envOrOptions || "force" in envOrOptions || "onlyPaths" in envOrOptions || "baseDir" in envOrOptions) {
+  if (
+    "env" in envOrOptions ||
+    "now" in envOrOptions ||
+    "force" in envOrOptions ||
+    "onlyPaths" in envOrOptions ||
+    "baseDir" in envOrOptions ||
+    "causalEnvelope" in envOrOptions ||
+    "sessionId" in envOrOptions ||
+    "session_id" in envOrOptions ||
+    "traceId" in envOrOptions ||
+    "trace_id" in envOrOptions ||
+    "turnSeq" in envOrOptions ||
+    "turn_seq" in envOrOptions ||
+    "causalParentId" in envOrOptions ||
+    "causal_parent_id" in envOrOptions
+  ) {
     return { env: envOrOptions.env || process.env, options: envOrOptions };
   }
   return { env: envOrOptions, options: {} };
@@ -115,10 +131,20 @@ export function backup(paths, envOrOptions = process.env) {
     });
   }
 
+  const causal = extractCausalEnvelope(options.causalEnvelope || options);
+  const hasCausal = Boolean(
+    options.causalEnvelope ||
+    causal.session_id ||
+    causal.trace_id ||
+    causal.turn_seq !== null ||
+    causal.causal_parent_id
+  );
+
   const manifest = {
     id,
     date: dateStr,
     createdAt: now,
+    ...(hasCausal ? { causalEnvelope: causal } : {}),
     files: entries,
   };
   const manifestPath = path.join(backupDir, "manifest.json");
@@ -131,6 +157,7 @@ export function backup(paths, envOrOptions = process.env) {
     dir: backupDir,
     manifestPath,
     createdAt: now,
+    ...(hasCausal ? { causalEnvelope: causal } : {}),
     files: entries,
   };
 }

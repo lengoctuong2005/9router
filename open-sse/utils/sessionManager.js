@@ -92,7 +92,7 @@ const MAX_ASSISTANT_SESSIONS = 5000;
 const MAX_CONTINUATION_SESSIONS = 5000;
 
 // Client headers/body fields that carry an upstream session id (priority order)
-const SESSION_HEADER_KEYS = ["x-session-id", "session-id", "session_id", "x-amp-thread-id"];
+const SESSION_HEADER_KEYS = ["x-9r-session-id", "x-session-id", "session-id", "session_id", "x-amp-thread-id"];
 const CLAUDE_CODE_SESSION_RE = /_session_([a-f0-9-]+)$/;
 const CLAUDE_CODE_SESSION_HEADER = "x-claude-code-session-id";
 
@@ -258,6 +258,55 @@ export function toNumericSessionId(sessionId) {
     return `-${n.toString()}`;
 }
 
+function normalizeCausalId(value, maxLen = 128) {
+    if (typeof value !== "string") return null;
+    const v = value.trim();
+    if (!v || v.length > maxLen) return null;
+    return v;
+}
+
+function readHeaderCaseInsensitive(headers, key) {
+    if (!headers || typeof headers !== "object") return null;
+    if (typeof headers.get === "function") {
+        return normalizeCausalId(headers.get(key) ?? headers.get(key.toLowerCase()));
+    }
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+        if (k.toLowerCase() === lower) {
+            return normalizeCausalId(Array.isArray(v) ? v[0] : v);
+        }
+    }
+    return null;
+}
+
+export function resolveCausalParentId(headers, body) {
+    return (
+        readHeaderCaseInsensitive(headers, "x-9r-causal-parent-id") ||
+        readHeaderCaseInsensitive(headers, "x-causal-parent-id") ||
+        normalizeCausalId(body?.causalParentId ?? body?.causal_parent_id) ||
+        null
+    );
+}
+
+export function extractCausalEnvelope(source = {}) {
+    if (!source || typeof source !== "object") {
+        return { session_id: null, trace_id: null, turn_seq: null, causal_parent_id: null };
+    }
+    const rawTurn = source.turn_seq ?? source.turnSeq;
+    const parsedTurn =
+        typeof rawTurn === "number"
+            ? rawTurn
+            : typeof rawTurn === "string" && rawTurn.trim() !== ""
+              ? Number(rawTurn)
+              : NaN;
+    return {
+        session_id: normalizeSessionId(source.session_id ?? source.sessionId),
+        trace_id: normalizeCausalId(source.trace_id ?? source.traceId),
+        turn_seq: Number.isInteger(parsedTurn) && parsedTurn >= 0 ? parsedTurn : null,
+        causal_parent_id: normalizeCausalId(source.causal_parent_id ?? source.causalParentId),
+    };
+}
+
 export function isChronosEnabled() {
     return process.env.CHRONOS_ENABLED === "1";
 }
@@ -266,15 +315,17 @@ export function issueTraceId() {
     return crypto.randomUUID();
 }
 
-export function createChronosTraceContext({ headers, body, sessionId, isRetry = false } = {}) {
+export function createChronosTraceContext({ headers, body, sessionId, isRetry = false, causalParentId } = {}) {
     if (!isChronosEnabled()) return null;
     const sid = normalizeSessionId(sessionId) || resolveSessionId({ headers, body }) || null;
+    const resolvedParent = normalizeCausalId(causalParentId) || resolveCausalParentId(headers, body) || null;
     return {
         traceId: issueTraceId(),
         sessionId: sid,
         turnSeq: null,
         turnKnown: false,
         isRetry: Boolean(isRetry),
+        causalParentId: resolvedParent,
     };
 }
 

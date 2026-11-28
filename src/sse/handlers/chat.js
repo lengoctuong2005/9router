@@ -62,7 +62,8 @@ import {
 
 function computeSessionStickyKey(request, body, apiKey) {
   const h = request?.headers;
-  const explicit = h?.get?.("x-session-id")
+  const explicit = h?.get?.("x-9r-session-id")
+    || h?.get?.("x-session-id")
     || h?.get?.("x-claude-session-id")
     || h?.get?.("x-claude-code-session-id")
     || h?.get?.("x-conversation-id");
@@ -251,7 +252,14 @@ export async function handleChat(request, clientRawRequest = null) {
       .then((m) => {
         let turnMeta = null;
         if (hasUserMsg && !isHookCapturedClient && allowContentCapture && lookupSessionId) {
-          turnMeta = m.capturePromptFromChat?.({ client: clientSource, sessionId: lookupSessionId, model: effectiveModelStr, body });
+          turnMeta = m.capturePromptFromChat?.({
+            client: clientSource,
+            sessionId: lookupSessionId,
+            model: effectiveModelStr,
+            body,
+            traceId: chronosTrace?.traceId || null,
+            causalParentId: chronosTrace?.causalParentId || null,
+          });
         } else if (chronosTrace && hasUserMsg && lookupSessionId) {
           turnMeta = m.findExistingPromptTurn?.({ sessionId: lookupSessionId, body });
         }
@@ -264,6 +272,7 @@ export async function handleChat(request, clientRawRequest = null) {
           turnKnown: Boolean(turnMeta?.sessionId && Number.isInteger(turnMeta?.seq)),
           client: clientSource,
           model: effectiveModelStr,
+          causalParentId: chronosTrace.causalParentId || null,
         });
       })
       .catch(() => {});

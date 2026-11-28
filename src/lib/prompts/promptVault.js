@@ -238,6 +238,26 @@ function getDb() {
 
     CREATE INDEX IF NOT EXISTS idx_ct_session_turn ON chronos_traces(session_id, turn_seq);
   `);
+  const ensureColumns = (table, cols) => {
+    const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
+    for (const [name, def] of cols) {
+      if (!existing.has(name)) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${def}`);
+      }
+    }
+  };
+  ensureColumns("prompt_entries", [
+    ["trace_id", "TEXT"],
+    ["causal_parent_id", "TEXT"],
+  ]);
+  ensureColumns("chronos_traces", [
+    ["causal_parent_id", "TEXT"],
+  ]);
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_pe_trace_id ON prompt_entries(trace_id);
+    CREATE INDEX IF NOT EXISTS idx_pe_causal_parent ON prompt_entries(causal_parent_id);
+    CREATE INDEX IF NOT EXISTS idx_ct_causal_parent ON chronos_traces(causal_parent_id);
+  `);
   enforceDbPermissions(dbPath);
   cachedDb = db;
   cachedDbPath = dbPath;
@@ -305,7 +325,7 @@ export function pruneOldEntries({ maxAgeDays = RETENTION_DAYS, maxRows = RETENTI
   return { deleted: totalDeleted };
 }
 
-export function recordPrompt({ sessionId, client, workspacePath, model, promptText, createdAt, skipFavoritesCapture = false } = {}) {
+export function recordPrompt({ sessionId, client, workspacePath, model, promptText, createdAt, skipFavoritesCapture = false, traceId, trace_id, causalParentId, causal_parent_id } = {}) {
   if (!isVaultEnabled()) {
     return { skipped: true, reason: "disabled" };
   }
@@ -325,6 +345,10 @@ export function recordPrompt({ sessionId, client, workspacePath, model, promptTe
   const normWorkspacePath = typeof workspacePath === "string" ? workspacePath.trim().slice(0, 512) : "";
   const workspaceName = normWorkspacePath ? path.basename(normWorkspacePath) : "";
   const normModel = typeof model === "string" ? model.trim().slice(0, 128) : "";
+  const rawTraceId = traceId ?? trace_id;
+  const normTraceId = typeof rawTraceId === "string" && rawTraceId.trim() ? rawTraceId.trim().slice(0, 128) : null;
+  const rawParentId = causalParentId ?? causal_parent_id;
+  const normCausalParentId = typeof rawParentId === "string" && rawParentId.trim() ? rawParentId.trim().slice(0, 128) : null;
   const ts = Number.isFinite(Number(createdAt)) && Number(createdAt) > 0 ? Math.trunc(Number(createdAt)) : Date.now();
   const title = deriveTitle(safeText);
 
@@ -358,10 +382,10 @@ export function recordPrompt({ sessionId, client, workspacePath, model, promptTe
   const ins = db
     .prepare(
       `INSERT OR IGNORE INTO prompt_entries (
-        session_id, seq, created_at, client, model, prompt_text, prompt_hash, char_len, redacted
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        session_id, seq, created_at, client, model, prompt_text, prompt_hash, char_len, redacted, trace_id, causal_parent_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(sid, seq, ts, normClient, normModel, safeText, promptHash, safeText.length, redacted ? 1 : 0);
+    .run(sid, seq, ts, normClient, normModel, safeText, promptHash, safeText.length, redacted ? 1 : 0, normTraceId, normCausalParentId);
 
   const inserted = Number(ins.changes || 0) > 0;
   let entryId = inserted ? Number(ins.lastInsertRowid || 0) : null;
@@ -433,6 +457,8 @@ export function ingestSpool() {
           model: obj.model || "",
           promptText: obj.promptText || obj.prompt_text || obj.prompt || "",
           createdAt: obj.createdAt || obj.created_at,
+          traceId: obj.traceId || obj.trace_id,
+          causalParentId: obj.causalParentId || obj.causal_parent_id,
         });
         if (res.inserted) inserted += 1;
         else skipped += 1;
@@ -465,7 +491,7 @@ function extractUserTextFromMessage(msg) {
   return parts.join("\n");
 }
 
-export function capturePromptFromChat({ client, sessionId, model, body, workspacePath } = {}) {
+export function capturePromptFromChat({ client, sessionId, model, body, workspacePath, traceId, causalParentId } = {}) {
   try {
     if (!isVaultEnabled()) return { skipped: true, reason: "disabled" };
     if (!Array.isArray(body?.messages) && Array.isArray(body?.input)) {
@@ -484,6 +510,8 @@ export function capturePromptFromChat({ client, sessionId, model, body, workspac
         workspacePath: workspacePath || "",
         model: model || body?.model || "",
         promptText: text,
+        traceId: traceId ?? body?.traceId ?? body?.trace_id,
+        causalParentId: causalParentId ?? body?.causalParentId ?? body?.causal_parent_id,
       });
     }
     return { skipped: true, reason: "no_user_message" };
@@ -535,6 +563,8 @@ export function recordChronosCorrelation({
   client = "",
   model = "",
   isRetry = false,
+  causalParentId = null,
+  causal_parent_id = null,
   createdAt,
 } = {}) {
   if (process.env.CHRONOS_ENABLED !== "1") {
@@ -550,14 +580,16 @@ export function recordChronosCorrelation({
   const normTurnKnown = Boolean(turnKnown && sid && normTurnSeq !== null);
   const normClient = typeof client === "string" ? client.trim().slice(0, 64) : "";
   const normModel = typeof model === "string" ? model.trim().slice(0, 128) : "";
+  const rawParentId = causalParentId ?? causal_parent_id;
+  const normCausalParentId = typeof rawParentId === "string" && rawParentId.trim() ? rawParentId.trim().slice(0, 128) : null;
   const ts = Number.isFinite(Number(createdAt)) && Number(createdAt) > 0 ? Math.trunc(Number(createdAt)) : Date.now();
 
   const db = getDb();
   db.prepare(
     `INSERT OR REPLACE INTO chronos_traces (
-      trace_id, session_id, turn_seq, turn_entry_id, turn_known, client, model, is_retry, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(tid, sid, normTurnSeq, normTurnEntryId, normTurnKnown ? 1 : 0, normClient, normModel, isRetry ? 1 : 0, ts);
+      trace_id, session_id, turn_seq, turn_entry_id, turn_known, client, model, is_retry, causal_parent_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(tid, sid, normTurnSeq, normTurnEntryId, normTurnKnown ? 1 : 0, normClient, normModel, isRetry ? 1 : 0, normCausalParentId, ts);
 
   enforceDbPermissions(getPromptDbPath());
   return {
@@ -567,6 +599,7 @@ export function recordChronosCorrelation({
     turnSeq: normTurnSeq,
     turnEntryId: normTurnEntryId,
     turnKnown: normTurnKnown,
+    causalParentId: normCausalParentId,
   };
 }
 
@@ -585,6 +618,7 @@ export function getChronosTrace(traceId) {
     client: row.client || "",
     model: row.model || "",
     isRetry: Boolean(row.is_retry),
+    causalParentId: row.causal_parent_id || null,
     createdAt: Number(row.created_at),
   };
 }
@@ -605,6 +639,7 @@ export function listChronosTracesForTurn({ sessionId, turnSeq } = {}) {
     client: row.client || "",
     model: row.model || "",
     isRetry: Boolean(row.is_retry),
+    causalParentId: row.causal_parent_id || null,
     createdAt: Number(row.created_at),
   }));
 }

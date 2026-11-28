@@ -1,4 +1,5 @@
 import { EventEmitter } from "events";
+import { extractCausalEnvelope } from "open-sse/utils/sessionManager.js";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getMeta, setMeta } from "../helpers/metaStore.js";
@@ -331,13 +332,22 @@ export async function saveRequestUsage(entry) {
       }
 
       const entryMeta = entry.client ? { client: entry.client } : {};
+      const baseCausal = extractCausalEnvelope(entry);
+      const chronosCausal = entry.chronos && typeof entry.chronos === "object" ? extractCausalEnvelope(entry.chronos) : {};
+      const causal = {
+        session_id: baseCausal.session_id ?? chronosCausal.session_id ?? null,
+        trace_id: baseCausal.trace_id ?? chronosCausal.trace_id ?? null,
+        turn_seq: baseCausal.turn_seq ?? chronosCausal.turn_seq ?? null,
+        causal_parent_id: baseCausal.causal_parent_id ?? chronosCausal.causal_parent_id ?? null,
+      };
       db.run(
-        `INSERT INTO usageHistory(timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO usageHistory(timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, session_id, trace_id, turn_seq, causal_parent_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           entry.timestamp, entry.provider || null, entry.model || null,
           entry.connectionId || null, entry.apiKey || null, entry.endpoint || null,
           promptTokens, completionTokens, entry.cost || 0, entry.status || "ok",
           stringifyJson(tokens), stringifyJson(entryMeta),
+          causal.session_id, causal.trace_id, causal.turn_seq, causal.causal_parent_id,
         ]
       );
 
@@ -473,6 +483,45 @@ export async function getUsageHistory(filter = {}) {
       connectionId: r.connectionId, apiKeyMasked: maskApiKey(r.apiKey), endpoint: r.endpoint,
       client: meta.client || null,
       cost: r.cost, status: r.status, tokens: parseJson(r.tokens, {}),
+    };
+  });
+}
+
+export async function getUsageHistoryByCausalKeys({ sessionId, traceId, causalParentId, limit = 100 } = {}) {
+  const db = await getAdapter();
+  const conds = [];
+  const params = [];
+
+  if (sessionId) { conds.push("session_id = ?"); params.push(String(sessionId).trim()); }
+  if (traceId) { conds.push("trace_id = ?"); params.push(String(traceId).trim()); }
+  if (causalParentId) { conds.push("causal_parent_id = ?"); params.push(String(causalParentId).trim()); }
+
+  const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+  const safeLimit = Math.min(1000, Math.max(1, Number(limit) || 100));
+  const rows = db.all(
+    `SELECT timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, session_id, trace_id, turn_seq, causal_parent_id FROM usageHistory ${where} ORDER BY id ASC LIMIT ?`,
+    [...params, safeLimit]
+  );
+
+  return rows.map((r) => {
+    const meta = parseJson(r.meta, {}) || {};
+    return {
+      timestamp: r.timestamp,
+      provider: r.provider,
+      model: r.model,
+      connectionId: r.connectionId,
+      apiKeyMasked: maskApiKey(r.apiKey),
+      endpoint: r.endpoint,
+      client: meta.client || null,
+      promptTokens: r.promptTokens || 0,
+      completionTokens: r.completionTokens || 0,
+      cost: r.cost || 0,
+      status: r.status,
+      tokens: parseJson(r.tokens, {}),
+      session_id: r.session_id || null,
+      trace_id: r.trace_id || null,
+      turn_seq: r.turn_seq !== null && r.turn_seq !== undefined ? Number(r.turn_seq) : null,
+      causal_parent_id: r.causal_parent_id || null,
     };
   });
 }

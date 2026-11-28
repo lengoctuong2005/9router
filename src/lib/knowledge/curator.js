@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { extractCausalEnvelope } from "open-sse/utils/sessionManager.js";
 import { resolveHarnessPaths } from "@/lib/paths/harnessPaths";
 import { scanContextFileSecurity } from "@/lib/knowledge/hygieneScanner";
 
@@ -398,7 +399,20 @@ export function evaluateCuratorLifecycle(
 
 export function archiveStaleAsset(
   assetId,
-  { reason = "stale", srcPath, dryRun = false } = {},
+  {
+    reason = "stale",
+    srcPath,
+    dryRun = false,
+    causalEnvelope,
+    sessionId,
+    session_id,
+    traceId,
+    trace_id,
+    turnSeq,
+    turn_seq,
+    causalParentId,
+    causal_parent_id,
+  } = {},
   env = process.env
 ) {
   if (typeof assetId !== "string" || !assetId.trim()) {
@@ -421,6 +435,10 @@ export function archiveStaleAsset(
   }
   assertWithinHarnessRoots(archivePath, paths);
 
+  const causal = extractCausalEnvelope(
+    causalEnvelope || { sessionId, session_id, traceId, trace_id, turnSeq, turn_seq, causalParentId, causal_parent_id }
+  );
+
   const record = {
     opId,
     ts,
@@ -430,6 +448,10 @@ export function archiveStaleAsset(
     srcPath: resolvedSrc,
     archivePath,
     sha256,
+    ...(causal.session_id ? { session_id: causal.session_id } : {}),
+    ...(causal.trace_id ? { trace_id: causal.trace_id } : {}),
+    ...(causal.turn_seq !== null ? { turn_seq: causal.turn_seq } : {}),
+    ...(causal.causal_parent_id ? { causal_parent_id: causal.causal_parent_id } : {}),
   };
 
   if (dryRun) {
@@ -443,7 +465,7 @@ export function archiveStaleAsset(
   return { ok: true, dryRun: false, ...record };
 }
 
-export function rollbackCuratorOperation(opId, env = process.env) {
+export function rollbackCuratorOperation(opId, env = process.env, causalInput = null) {
   if (typeof opId !== "string" || !opId.trim()) {
     throw new Error("opId is required");
   }
@@ -493,6 +515,7 @@ export function rollbackCuratorOperation(opId, env = process.env) {
 
   const rollbackOpId = `cur_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
   const ts = new Date().toISOString();
+  const causal = extractCausalEnvelope(causalInput || archiveEntry);
   appendJsonl0600(ledgerPath, {
     opId: rollbackOpId,
     ts,
@@ -502,6 +525,10 @@ export function rollbackCuratorOperation(opId, env = process.env) {
     srcPath: safeSrcPath,
     archivePath: safeArchivePath,
     sha256: archiveEntry.sha256,
+    ...(causal.session_id ? { session_id: causal.session_id } : {}),
+    ...(causal.trace_id ? { trace_id: causal.trace_id } : {}),
+    ...(causal.turn_seq !== null ? { turn_seq: causal.turn_seq } : {}),
+    ...(causal.causal_parent_id ? { causal_parent_id: causal.causal_parent_id } : {}),
   });
 
   return {

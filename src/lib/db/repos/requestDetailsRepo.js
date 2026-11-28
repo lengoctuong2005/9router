@@ -1,4 +1,5 @@
 import { redactSecretText, redactSecretsInValue, sanitizeSensitiveHeaders } from "open-sse/utils/secretRedactor.js";
+import { extractCausalEnvelope } from "open-sse/utils/sessionManager.js";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 
@@ -73,12 +74,17 @@ function sanitizeChronosMeta(item) {
     ? src.sessionId.trim().slice(0, 128)
     : null;
   const turnSeq = Number.isInteger(src?.turnSeq) && src.turnSeq > 0 ? src.turnSeq : null;
+  const rawParent = src?.causalParentId ?? src?.causal_parent_id ?? item?.causalParentId ?? item?.causal_parent_id;
+  const causalParentId = typeof rawParent === "string" && rawParent.trim()
+    ? rawParent.trim().slice(0, 128)
+    : null;
   return {
     traceId,
     sessionId,
     turnSeq,
     turnKnown: Boolean(src?.turnKnown && sessionId && turnSeq !== null),
     isRetry: Boolean(src?.isRetry),
+    causalParentId,
   };
 }
 
@@ -140,12 +146,36 @@ async function flushToDatabase() {
             providerResponse: truncateField(item.providerResponse, config.maxJsonSize),
             response: truncateField(item.response, config.maxJsonSize),
             pxpipe: item.pxpipe ? redactSecretsInValue(item.pxpipe) : undefined,
+            ...(Number.isFinite(Number(item.cost)) ? { cost: Number(item.cost) } : {}),
             chronos: sanitizeChronosMeta(item),
           };
 
+          const itemCausal = extractCausalEnvelope(item);
+          const chronosCausal = record.chronos
+            ? extractCausalEnvelope(record.chronos)
+            : (item.chronos && typeof item.chronos === "object" ? extractCausalEnvelope(item.chronos) : {});
+          const causal = {
+            session_id: chronosCausal.session_id ?? itemCausal.session_id ?? null,
+            trace_id: chronosCausal.trace_id ?? itemCausal.trace_id ?? null,
+            turn_seq: chronosCausal.turn_seq ?? itemCausal.turn_seq ?? null,
+            causal_parent_id: chronosCausal.causal_parent_id ?? itemCausal.causal_parent_id ?? null,
+          };
+
           db.run(
-            `INSERT INTO requestDetails(id, timestamp, provider, model, connectionId, status, data) VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET timestamp = excluded.timestamp, provider = excluded.provider, model = excluded.model, connectionId = excluded.connectionId, status = excluded.status, data = excluded.data`,
-            [record.id, record.timestamp, record.provider, record.model, record.connectionId, record.status, stringifyJson(record)]
+            `INSERT INTO requestDetails(id, timestamp, provider, model, connectionId, status, data, session_id, trace_id, turn_seq, causal_parent_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET timestamp = excluded.timestamp, provider = excluded.provider, model = excluded.model, connectionId = excluded.connectionId, status = excluded.status, data = excluded.data, session_id = excluded.session_id, trace_id = excluded.trace_id, turn_seq = excluded.turn_seq, causal_parent_id = excluded.causal_parent_id`,
+            [
+              record.id,
+              record.timestamp,
+              record.provider,
+              record.model,
+              record.connectionId,
+              record.status,
+              stringifyJson(record),
+              causal.session_id,
+              causal.trace_id,
+              causal.turn_seq,
+              causal.causal_parent_id,
+            ]
           );
         }
 
@@ -227,6 +257,39 @@ export async function getRequestDetailById(id) {
   const db = await getAdapter();
   const row = db.get(`SELECT data FROM requestDetails WHERE id = ?`, [id]);
   return row ? parseJson(row.data, null) : null;
+}
+
+export async function getRequestDetailsByCausalKeys({ sessionId, traceId, causalParentId, limit = 100 } = {}) {
+  const db = await getAdapter();
+  const conds = [];
+  const params = [];
+
+  if (sessionId) { conds.push("session_id = ?"); params.push(String(sessionId).trim()); }
+  if (traceId) { conds.push("trace_id = ?"); params.push(String(traceId).trim()); }
+  if (causalParentId) { conds.push("causal_parent_id = ?"); params.push(String(causalParentId).trim()); }
+
+  const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+  const safeLimit = Math.min(1000, Math.max(1, Number(limit) || 100));
+  const rows = db.all(
+    `SELECT data, session_id, trace_id, turn_seq, causal_parent_id FROM requestDetails ${where} ORDER BY timestamp ASC LIMIT ?`,
+    [...params, safeLimit]
+  );
+
+  return rows.map((r) => {
+    const parsed = parseJson(r.data, {}) || {};
+    return {
+      ...parsed,
+      session_id: r.session_id ?? parsed.chronos?.sessionId ?? null,
+      trace_id: r.trace_id ?? parsed.chronos?.traceId ?? null,
+      turn_seq: r.turn_seq !== null && r.turn_seq !== undefined ? Number(r.turn_seq) : (parsed.chronos?.turnSeq ?? null),
+      causal_parent_id: r.causal_parent_id ?? parsed.chronos?.causalParentId ?? null,
+    };
+  });
+}
+
+export async function flushRequestDetails() {
+  if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+  await flushToDatabase();
 }
 
 const _shutdownHandler = async () => {

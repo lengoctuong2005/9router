@@ -83,7 +83,10 @@ CREATE TABLE IF NOT EXISTS file_claims (
   worktree_root TEXT NOT NULL DEFAULT '',
   branch TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL
+  expires_at INTEGER NOT NULL,
+  trace_id TEXT,
+  turn_seq INTEGER,
+  causal_parent_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS file_events (
@@ -98,7 +101,10 @@ CREATE TABLE IF NOT EXISTS file_events (
   ts INTEGER NOT NULL,
   sha_before TEXT,
   sha_after TEXT,
-  lines_changed INTEGER NOT NULL DEFAULT 0
+  lines_changed INTEGER NOT NULL DEFAULT 0,
+  turn_seq INTEGER,
+  trace_id TEXT,
+  causal_parent_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS board_settings (
@@ -128,7 +134,10 @@ CREATE TABLE IF NOT EXISTS audit_events (
   session_id TEXT,
   project_root TEXT NOT NULL DEFAULT '',
   details_json TEXT NOT NULL DEFAULT '{}',
-  ts INTEGER NOT NULL
+  ts INTEGER NOT NULL,
+  trace_id TEXT,
+  turn_seq INTEGER,
+  causal_parent_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS rooms (
@@ -174,7 +183,10 @@ CREATE TABLE IF NOT EXISTS chronos_feedback (
   verified_result TEXT NOT NULL,
   rewind_observed INTEGER NOT NULL DEFAULT 0,
   task_context TEXT NOT NULL DEFAULT '',
-  ts INTEGER NOT NULL
+  ts INTEGER NOT NULL,
+  trace_id TEXT,
+  turn_seq INTEGER,
+  causal_parent_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_agents_project_status ON agents(project_root, status);
@@ -203,6 +215,9 @@ const MIGRATION_COLUMNS = {
     ["repo_root", "TEXT NOT NULL DEFAULT ''"],
     ["worktree_root", "TEXT NOT NULL DEFAULT ''"],
     ["branch", "TEXT NOT NULL DEFAULT ''"],
+    ["trace_id", "TEXT"],
+    ["turn_seq", "INTEGER"],
+    ["causal_parent_id", "TEXT"],
   ],
   file_events: [
     ["origin", "TEXT NOT NULL DEFAULT 'agent_direct'"],
@@ -210,6 +225,12 @@ const MIGRATION_COLUMNS = {
     ["worktree_root", "TEXT NOT NULL DEFAULT ''"],
     ["turn_seq", "INTEGER"],
     ["trace_id", "TEXT"],
+    ["causal_parent_id", "TEXT"],
+  ],
+  audit_events: [
+    ["trace_id", "TEXT"],
+    ["turn_seq", "INTEGER"],
+    ["causal_parent_id", "TEXT"],
   ],
   board_settings: [
     ["preset", "TEXT NOT NULL DEFAULT 'parallel-dev'"],
@@ -225,6 +246,9 @@ const MIGRATION_COLUMNS = {
   ],
   chronos_feedback: [
     ["task_context", "TEXT NOT NULL DEFAULT ''"],
+    ["trace_id", "TEXT"],
+    ["turn_seq", "INTEGER"],
+    ["causal_parent_id", "TEXT"],
   ],
 };
 
@@ -429,6 +453,14 @@ function applyMigrations(adapter) {
   }
   adapter.exec("CREATE INDEX IF NOT EXISTS idx_agents_worktree_status ON agents(worktree_root, status)");
   adapter.exec("CREATE INDEX IF NOT EXISTS idx_file_claims_worktree ON file_claims(worktree_root, kind, expires_at)");
+  adapter.exec("CREATE INDEX IF NOT EXISTS idx_file_events_session_trace ON file_events(session_id, trace_id)");
+  adapter.exec("CREATE INDEX IF NOT EXISTS idx_file_events_causal_parent ON file_events(causal_parent_id)");
+  adapter.exec("CREATE INDEX IF NOT EXISTS idx_audit_events_session_trace ON audit_events(session_id, trace_id)");
+  adapter.exec("CREATE INDEX IF NOT EXISTS idx_audit_events_causal_parent ON audit_events(causal_parent_id)");
+  adapter.exec("CREATE INDEX IF NOT EXISTS idx_file_claims_session_trace ON file_claims(session_id, trace_id)");
+  adapter.exec("CREATE INDEX IF NOT EXISTS idx_file_claims_causal_parent ON file_claims(causal_parent_id)");
+  adapter.exec("CREATE INDEX IF NOT EXISTS idx_chronos_feedback_session_trace ON chronos_feedback(session_id, trace_id)");
+  adapter.exec("CREATE INDEX IF NOT EXISTS idx_chronos_feedback_causal_parent ON chronos_feedback(causal_parent_id)");
 }
 
 async function openBoardAdapter(dbPath) {
@@ -549,6 +581,17 @@ function resolveAgentGitFields(input, fallbackCwd = "") {
   return ctx;
 }
 
+function extractOptionalCausalFields(input = {}) {
+  const rawTraceId = input.traceId ?? input.trace_id;
+  const traceId = typeof rawTraceId === "string" && rawTraceId.trim() ? clampText(rawTraceId, 128) : null;
+  const rawTurnSeq = input.turnSeq ?? input.turn_seq;
+  const parsedTurn = typeof rawTurnSeq === "number" ? rawTurnSeq : (typeof rawTurnSeq === "string" && rawTurnSeq.trim() !== "" ? Number(rawTurnSeq) : NaN);
+  const turnSeq = Number.isInteger(parsedTurn) && parsedTurn >= 0 ? parsedTurn : null;
+  const rawParentId = input.causalParentId ?? input.causal_parent_id;
+  const causalParentId = typeof rawParentId === "string" && rawParentId.trim() ? clampText(rawParentId, 128) : null;
+  return { traceId, turnSeq, causalParentId };
+}
+
 export async function recordAudit(input = {}, options = {}) {
   const db = await getAgentBoardDb(options);
   const action = clampText(input.action || "unknown", 64);
@@ -557,11 +600,12 @@ export async function recordAudit(input = {}, options = {}) {
   const projectRoot = normalizeOptionalRoot(input.projectRoot, "");
   const ts = Number.isFinite(input.ts ?? options.now) ? (input.ts ?? options.now) : Date.now();
   const detailsJson = redactSecrets(JSON.stringify(input.details ?? {}));
+  const { traceId, turnSeq, causalParentId } = extractOptionalCausalFields(input);
 
   const res = db.run(
-    `INSERT INTO audit_events (action, actor, session_id, project_root, details_json, ts)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [action, actor, sessionId, projectRoot, detailsJson, ts]
+    `INSERT INTO audit_events (action, actor, session_id, project_root, details_json, ts, trace_id, turn_seq, causal_parent_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [action, actor, sessionId, projectRoot, detailsJson, ts, traceId, turnSeq, causalParentId]
   );
   return db.get("SELECT * FROM audit_events WHERE id = ?", [res.lastInsertRowid]);
 }
@@ -1124,6 +1168,7 @@ export async function addClaims(sessionIdInput, paths, opts = {}, options = {}) 
   }
 
   const normalizedPaths = [...new Set(pathList.map((p) => normalizeClaimPath(p, scope, baseDir || null)))];
+  const { traceId, turnSeq, causalParentId } = extractOptionalCausalFields(opts);
   const saved = [];
 
   db.transaction(() => {
@@ -1144,18 +1189,19 @@ export async function addClaims(sessionIdInput, paths, opts = {}, options = {}) 
         db.run(
           `UPDATE file_claims
            SET kind = ?, intent = ?, scope = ?, mode = ?, base_hash = COALESCE(?, base_hash),
-               advisory = 0, repo_root = ?, worktree_root = ?, branch = ?, expires_at = ?
+               advisory = 0, repo_root = ?, worktree_root = ?, branch = ?, expires_at = ?,
+               trace_id = COALESCE(?, trace_id), turn_seq = COALESCE(?, turn_seq), causal_parent_id = COALESCE(?, causal_parent_id)
            WHERE id = ?`,
-          [kind, intent, scope, mode, baseHash, repoRoot, worktreeRoot, branch, expiresAt, existing.id]
+          [kind, intent, scope, mode, baseHash, repoRoot, worktreeRoot, branch, expiresAt, traceId, turnSeq, causalParentId, existing.id]
         );
         saved.push(db.get("SELECT * FROM file_claims WHERE id = ?", [existing.id]));
       } else {
         const res = db.run(
           `INSERT INTO file_claims (
             session_id, path, kind, intent, scope, mode, base_hash, advisory,
-            repo_root, worktree_root, branch, created_at, expires_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
-          [sessionId, normPath, kind, intent, scope, mode, baseHash, repoRoot, worktreeRoot, branch, now, expiresAt]
+            repo_root, worktree_root, branch, created_at, expires_at, trace_id, turn_seq, causal_parent_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [sessionId, normPath, kind, intent, scope, mode, baseHash, repoRoot, worktreeRoot, branch, now, expiresAt, traceId, turnSeq, causalParentId]
         );
         saved.push(db.get("SELECT * FROM file_claims WHERE id = ?", [res.lastInsertRowid]));
       }
@@ -1297,8 +1343,10 @@ export async function recordFileEvent(input = {}, options = {}) {
   const linesChanged = clampInt(input.linesChanged, 0, 1000000, 0);
   const worktreeRoot = normalizeOptionalRoot(input.worktreeRoot ?? input.worktree_root, agent.worktree_root || "");
   const chronosOn = isChronosEnabled(options);
-  const turnSeq = chronosOn && Number.isInteger(input.turnSeq) && input.turnSeq >= 0 ? input.turnSeq : null;
-  const traceId = chronosOn && typeof input.traceId === "string" && input.traceId.trim() ? clampText(input.traceId, 128) : null;
+  const optionalCausal = extractOptionalCausalFields(input);
+  const turnSeq = chronosOn ? optionalCausal.turnSeq : null;
+  const traceId = chronosOn ? optionalCausal.traceId : null;
+  const causalParentId = chronosOn ? optionalCausal.causalParentId : null;
 
   let origin = input.origin ? String(input.origin).trim().toLowerCase() : "";
   if (!VALID_EVENT_ORIGINS.has(origin)) {
@@ -1312,9 +1360,9 @@ export async function recordFileEvent(input = {}, options = {}) {
   db.transaction(() => {
     const res = db.run(
       `INSERT INTO file_events (
-        session_id, path, op, tool, origin, event_type, worktree_root, ts, sha_before, sha_after, lines_changed, turn_seq, trace_id
-      ) VALUES (?, ?, ?, ?, ?, 'file_op', ?, ?, ?, ?, ?, ?, ?)`,
-      [sessionId, normPath, op, tool, origin, worktreeRoot, ts, shaBefore, shaAfter, linesChanged, turnSeq, traceId]
+        session_id, path, op, tool, origin, event_type, worktree_root, ts, sha_before, sha_after, lines_changed, turn_seq, trace_id, causal_parent_id
+      ) VALUES (?, ?, ?, ?, ?, 'file_op', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [sessionId, normPath, op, tool, origin, worktreeRoot, ts, shaBefore, shaAfter, linesChanged, turnSeq, traceId, causalParentId]
     );
     insertedId = res.lastInsertRowid;
 
@@ -2147,8 +2195,9 @@ function readChronosHookEvents(sessionIdFilter = null, options = {}) {
       ...(targets.length > 0 ? { targets } : {}),
       ...(parsed.shellEffect ? { shellEffect: String(parsed.shellEffect) } : {}),
       ...(casSnapshots && casSnapshots.length > 0 ? { casSnapshots } : {}),
-      turnSeq: Number.isInteger(parsed.turnSeq) ? parsed.turnSeq : null,
-      traceId: parsed.traceId ? redactSecrets(String(parsed.traceId)) : null,
+      turnSeq: Number.isInteger(parsed.turnSeq ?? parsed.turn_seq) ? (parsed.turnSeq ?? parsed.turn_seq) : null,
+      traceId: (parsed.traceId ?? parsed.trace_id) ? redactSecrets(String(parsed.traceId ?? parsed.trace_id)) : null,
+      causalParentId: (parsed.causalParentId ?? parsed.causal_parent_id) ? redactSecrets(String(parsed.causalParentId ?? parsed.causal_parent_id)) : null,
       source: "hook",
     });
   }
@@ -2215,9 +2264,25 @@ function readGatewayWindow(sessionId, size, options) {
     const { DatabaseSync } = require("node:sqlite");
     db = new DatabaseSync(file, { readOnly: true });
     const { count } = db.prepare("SELECT COUNT(*) AS count FROM chronos_traces WHERE session_id = ?").get(sessionId);
-    const events = db.prepare(`SELECT created_at AS ts, trace_id AS traceId, turn_seq AS turnSeq
-      FROM chronos_traces WHERE session_id = ? ORDER BY created_at, trace_id LIMIT ?`).all(sessionId, size);
-    return { count, events: events.map((row) => ({ ...row, kind: "llm_request", source: "gateway" })) };
+    let events;
+    try {
+      events = db.prepare(`SELECT created_at AS ts, trace_id AS traceId, turn_seq AS turnSeq, causal_parent_id AS causalParentId
+        FROM chronos_traces WHERE session_id = ? ORDER BY created_at, trace_id LIMIT ?`).all(sessionId, size);
+    } catch {
+      events = db.prepare(`SELECT created_at AS ts, trace_id AS traceId, turn_seq AS turnSeq, NULL AS causalParentId
+        FROM chronos_traces WHERE session_id = ? ORDER BY created_at, trace_id LIMIT ?`).all(sessionId, size);
+    }
+    return {
+      count,
+      events: events.map((row) => ({
+        ts: row.ts,
+        traceId: row.traceId,
+        turnSeq: row.turnSeq,
+        ...(row.causalParentId ? { causalParentId: redactSecrets(String(row.causalParentId)) } : {}),
+        kind: "llm_request",
+        source: "gateway",
+      })),
+    };
   } catch {
     return { count: 0, events: [] };
   } finally {
@@ -2236,13 +2301,13 @@ export async function getFlightRecorderTimeline(params = {}, options = {}) {
   );
 
   const rows = db.all(
-    `SELECT src, id, event_type, op, path, lines_changed, turn_seq, trace_id, ts
+    `SELECT src, id, event_type, op, path, lines_changed, turn_seq, trace_id, causal_parent_id, ts
      FROM (
-       SELECT 'file' AS src, id, event_type, op, path, lines_changed, turn_seq, trace_id, ts
+       SELECT 'file' AS src, id, event_type, op, path, lines_changed, turn_seq, trace_id, causal_parent_id, ts
        FROM file_events
        WHERE session_id = ?
        UNION ALL
-       SELECT 'audit' AS src, id, action AS event_type, '' AS op, '' AS path, 0 AS lines_changed, NULL AS turn_seq, NULL AS trace_id, ts
+       SELECT 'audit' AS src, id, action AS event_type, '' AS op, '' AS path, 0 AS lines_changed, turn_seq, trace_id, causal_parent_id, ts
        FROM audit_events
        WHERE session_id = ?
      )
@@ -2251,13 +2316,17 @@ export async function getFlightRecorderTimeline(params = {}, options = {}) {
   );
 
   const dbEvents = rows.map((row) => {
+    const turnSeq = Number.isInteger(row.turn_seq) ? row.turn_seq : null;
+    const traceId = row.trace_id ? redactSecrets(String(row.trace_id)) : null;
+    const causalParentId = row.causal_parent_id ? redactSecrets(String(row.causal_parent_id)) : null;
     if (row.src === "file") {
       const kind = row.event_type === "read_pin_stale" ? "read_pin_stale" : `file_${row.op || "op"}`;
       const evt = {
         kind,
         ts: Number(row.ts),
-        turnSeq: Number.isInteger(row.turn_seq) ? row.turn_seq : null,
-        traceId: row.trace_id ? redactSecrets(String(row.trace_id)) : null,
+        turnSeq,
+        traceId,
+        ...(causalParentId ? { causalParentId } : {}),
       };
       if (row.path) evt.path = redactSecrets(String(row.path));
       evt.linesChanged = Number(row.lines_changed || 0);
@@ -2266,8 +2335,9 @@ export async function getFlightRecorderTimeline(params = {}, options = {}) {
     return {
       kind: `audit_${row.event_type || "event"}`,
       ts: Number(row.ts),
-      turnSeq: null,
-      traceId: null,
+      turnSeq,
+      traceId,
+      ...(causalParentId ? { causalParentId } : {}),
     };
   });
 
@@ -2388,11 +2458,12 @@ export async function recordChronosFeedback(input = {}, options = {}) {
   const rewindObserved = input.rewind === true ? 1 : 0;
   const taskContext = normalizeTaskContext(input.taskContext);
   const ts = Number.isFinite(input.ts ?? options.now) ? (input.ts ?? options.now) : Date.now();
+  const { traceId, turnSeq, causalParentId } = extractOptionalCausalFields(input);
 
   const res = db.run(
-    `INSERT INTO chronos_feedback (session_id, model, verified_result, rewind_observed, task_context, ts)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [sessionId, model, verifiedResult, rewindObserved, taskContext, ts]
+    `INSERT INTO chronos_feedback (session_id, model, verified_result, rewind_observed, task_context, ts, trace_id, turn_seq, causal_parent_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [sessionId, model, verifiedResult, rewindObserved, taskContext, ts, traceId, turnSeq, causalParentId]
   );
 
   db.run(
@@ -2409,6 +2480,9 @@ export async function recordChronosFeedback(input = {}, options = {}) {
     verifiedResult,
     rewindObserved: Boolean(rewindObserved),
     taskContext: taskContext || null,
+    traceId,
+    turnSeq,
+    causalParentId,
     ts,
   };
 }

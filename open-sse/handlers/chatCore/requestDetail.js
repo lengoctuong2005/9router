@@ -121,7 +121,7 @@ export function formatDoneLine({ usage, latency }) {
   return `DONE ${latency?.total ?? 0}ms${ttftStr} · ${inStr} · OUT ${outTok}`;
 }
 
-export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, endpoint, client, clientRawRequest, body, sessionId, label = "USAGE", silent = false }) {
+export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, endpoint, client, clientRawRequest, body, sessionId, chronos, label = "USAGE", silent = false }) {
   if (!tokens || typeof tokens !== "object") return;
 
   const inTokens = tokens.input_tokens ?? tokens.prompt_tokens ?? 0;
@@ -142,7 +142,8 @@ export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, 
     completion_tokens: tokens.completion_tokens ?? tokens.output_tokens ?? 0
   };
   const resolvedClient = client || (clientRawRequest ? detectClientSource(clientRawRequest.headers, body) : null) || undefined;
-  const resolvedSessionId = sessionId || clientRawRequest?.sessionId || clientRawRequest?.chronos?.sessionId || undefined;
+  const resolvedChronos = chronos || clientRawRequest?.chronos || undefined;
+  const resolvedSessionId = sessionId || clientRawRequest?.sessionId || resolvedChronos?.sessionId || undefined;
 
   saveRequestUsage({
     provider: provider || "unknown",
@@ -153,6 +154,10 @@ export function saveUsageStats({ provider, model, tokens, connectionId, apiKey, 
     apiKey: apiKey || undefined,
     endpoint: endpoint || null,
     client: resolvedClient,
-    sessionId: resolvedSessionId
+    sessionId: resolvedSessionId,
+    traceId: resolvedChronos?.traceId ?? undefined,
+    turnSeq: resolvedChronos?.turnSeq ?? undefined,
+    causalParentId: resolvedChronos?.causalParentId ?? undefined,
+    ...(resolvedChronos ? { chronos: resolvedChronos } : {})
   }).catch(() => {});
 }

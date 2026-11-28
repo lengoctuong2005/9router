@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { extractCausalEnvelope } from "open-sse/utils/sessionManager.js";
 import {
   getCasBlob,
   isChronosEnabled,
@@ -232,6 +233,10 @@ function findStoredBackup(id, env) {
       id: manifest.id,
       createdAt: Number.isFinite(Number(manifest.createdAt)) ? Number(manifest.createdAt) : null,
       dir: fs.realpathSync(backupDir),
+      causalEnvelope:
+        manifest.causalEnvelope && typeof manifest.causalEnvelope === "object"
+          ? extractCausalEnvelope(manifest.causalEnvelope)
+          : null,
       files: manifest.files,
     };
   }
