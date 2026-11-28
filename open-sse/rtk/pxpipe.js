@@ -25,11 +25,88 @@ function skipped(reason, extra = {}) {
   return { body: null, summary: { applied: false, reason, ...extra } };
 }
 
+export function detectDisallowedPxpipeContent(text) {
+  if (typeof text !== "string" || text.length < 32) return null;
+
+  if (
+    /^diff --git /m.test(text) ||
+    (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m.test(text) && (/^--- /m.test(text) || /^\+\+\+ /m.test(text)))
+  ) {
+    return "diff";
+  }
+
+  if (/Traceback \(most recent call last\):/i.test(text) || /^\s*at\s+\S+\s+\([^():\n]+:\d+(?::\d+)?\)/m.test(text)) {
+    return "stacktrace";
+  }
+
+  if (/"\$schema"\s*:/.test(text) || (/"properties"\s*:/.test(text) && /"required"\s*:/.test(text))) {
+    return "json_schema";
+  }
+
+  const trimmed = text.trim();
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") return "structured_config";
+    } catch {}
+  }
+
+  const lines = trimmed.split(/\r?\n/);
+  const yamlKvCount = lines.filter((line) => /^[a-zA-Z_][\w.-]*:\s*(?:\S.*)?$/.test(line)).length;
+  if (yamlKvCount >= 4 && yamlKvCount >= lines.length * 0.4) {
+    return "structured_config";
+  }
+
+  const codeLineCount = lines.filter((line) =>
+    /^\s*(?:import\s+.+\s+from\s+|export\s+(?:default\s+|const\s+|function\s+|class\s+)|function\s+\w+\s*\(|const\s+\w+\s*=|class\s+\w+|def\s+\w+\s*\(|async\s+def\s+\w+|func\s+\w+\s*\()/.test(
+      line
+    )
+  ).length;
+  if (codeLineCount >= 3) {
+    return "source_code";
+  }
+
+  return null;
+}
+
+function collectCandidateTexts(body) {
+  const texts = [];
+  const pushContent = (content) => {
+    if (typeof content === "string") {
+      texts.push(content);
+    } else if (Array.isArray(content)) {
+      for (const block of content) {
+        if (!block) continue;
+        if (block.type === "text" && typeof block.text === "string") {
+          texts.push(block.text);
+        } else if (block.type === "tool_result") {
+          pushContent(block.content);
+        }
+      }
+    }
+  };
+  if (body?.system) pushContent(body.system);
+  if (Array.isArray(body?.messages)) {
+    for (const msg of body.messages) {
+      if (msg?.content) pushContent(msg.content);
+    }
+  }
+  return texts;
+}
+
+function detectBlockedBodyContent(body) {
+  for (const text of collectCandidateTexts(body)) {
+    const detectedType = detectDisallowedPxpipeContent(text);
+    if (detectedType) return detectedType;
+  }
+  return null;
+}
+
 // Transform a Claude-format request body through pxpipe. Returns
 // { body: <new body object> | null, summary } — body is null when nothing changed.
 // opts.transform is injected by the host (src side) so open-sse stays free of
 // filesystem/install concerns and remains usable standalone.
-export async function compressWithPxpipe(body, { enabled, format, model, minChars, timeoutMs, transform } = {}) {
+export async function compressWithPxpipe(body, { enabled, format, model, minChars, timeoutMs, transform, allowCodeImaging } = {}) {
   if (!enabled) return skipped("disabled");
   if (typeof transform !== "function") return skipped("not_installed");
   if (!body) return skipped("missing_body");
@@ -40,6 +117,13 @@ export async function compressWithPxpipe(body, { enabled, format, model, minChar
   const threshold = Number(minChars) > 0 ? Number(minChars) : DEFAULT_MIN_CHARS;
   if (originalChars < threshold) {
     return skipped("below_threshold", { originalChars, threshold });
+  }
+
+  if (allowCodeImaging !== true) {
+    const detectedType = detectBlockedBodyContent(body);
+    if (detectedType) {
+      return skipped("content_type_blocked", { detectedType, originalChars });
+    }
   }
 
   try {

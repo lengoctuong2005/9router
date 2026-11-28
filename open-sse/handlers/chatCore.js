@@ -37,6 +37,7 @@ import { reconstructStream } from "../services/emptyFailover.js";
 import { compressMessages, formatRtkLog } from "../rtk/index.js";
 import { compressWithHeadroom, formatHeadroomLog, formatHeadroomSizeLog, isHeadroomPhantomSavings } from "../rtk/headroom.js";
 import { compressWithPxpipe } from "../rtk/pxpipe.js";
+import { recordStageCompression, recordCacheRoiOutcome, shouldBypassStageForProvider } from "../rtk/cacheRoi.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
 import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
@@ -70,7 +71,7 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, antigravityFilterBypassEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, signal: externalSignal }) {
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, sessionId, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, antigravityFilterBypassEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, signal: externalSignal }) {
   const { provider, model } = modelInfo;
   if (provider === "agy-cli") {
     const peerIp = clientRawRequest?.headers?.["x-9r-real-ip"];
@@ -158,8 +159,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // the source body before translation. Every other pair translates the tool
   // shapes 1:1 — keep the post-translate pass there so those providers are
   // untouched (and a retry never re-compresses an already-compressed body).
+  const rtkBypassed = shouldBypassStageForProvider(provider, "rtk");
   const preTranslateRtk = provider === "cursor"
-    ? compressMessages(body, tokenSaverEnabled && rtkEnabled)
+    ? compressMessages(body, tokenSaverEnabled && rtkEnabled && !rtkBypassed)
     : null;
   const preTranslateRtkLine = formatRtkLog(preTranslateRtk);
   if (preTranslateRtkLine) console.log(preTranslateRtkLine);
@@ -301,12 +303,24 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     translatedBody.tools = defaultClaudeToolType(translatedBody.tools);
   }
 
+  const activeRoiStages = [];
+
   // RTK: compress tool_result content. Skipped when already done pre-translate.
-  const rtkStats = preTranslateRtk || compressMessages(translatedBody, tokenSaverEnabled && rtkEnabled);
+  const rtkStats = preTranslateRtk || compressMessages(translatedBody, tokenSaverEnabled && rtkEnabled && !rtkBypassed);
+  if (rtkStats?.hits?.length) {
+    const rtkTokensSaved = Math.round(Math.max(0, rtkStats.bytesBefore - rtkStats.bytesAfter) / 4);
+    recordStageCompression({ provider, stage: "rtk", tokensSaved: rtkTokensSaved });
+    activeRoiStages.push({ name: "rtk", tokensSaved: rtkTokensSaved });
+  }
 
   // Headroom: optional external proxy compression; fail open if proxy is absent.
+  const headroomBypassed = shouldBypassStageForProvider(provider, "headroom");
   const headroomDiagnostics = {};
-  const headroomStats = await compressWithHeadroom(translatedBody, { enabled: tokenSaverEnabled && headroomEnabled, url: headroomUrl, model: upstreamModel, format: finalFormat, compressUserMessages: headroomCompressUserMessages, timeoutMs: headroomTimeoutMs, diagnostics: headroomDiagnostics });
+  const headroomStats = await compressWithHeadroom(translatedBody, { enabled: tokenSaverEnabled && headroomEnabled && !headroomBypassed, url: headroomUrl, model: upstreamModel, format: finalFormat, compressUserMessages: headroomCompressUserMessages, timeoutMs: headroomTimeoutMs, diagnostics: headroomDiagnostics });
+  if (headroomStats?.tokens_saved > 0) {
+    recordStageCompression({ provider, stage: "headroom", tokensSaved: headroomStats.tokens_saved });
+    activeRoiStages.push({ name: "headroom", tokensSaved: headroomStats.tokens_saved });
+  }
   const headroomLine = formatHeadroomLog(headroomStats);
   const headroomSizeLine = formatHeadroomSizeLog(headroomDiagnostics);
   if (headroomLine) {
@@ -314,7 +328,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     if (isHeadroomPhantomSavings(headroomStats, headroomDiagnostics)) {
       log?.warn?.("HEADROOM", `reported token delta, but messages and outbound JSON shrank <5% | ${formatHeadroomSizeLog(headroomDiagnostics)}`);
     }
-  } else if (tokenSaverEnabled && headroomEnabled) log?.warn?.("HEADROOM", `skipped: ${headroomDiagnostics.reason || "compression unavailable"}${headroomDiagnostics.endpoint ? ` (${headroomDiagnostics.endpoint})` : ""}`);
+  } else if (tokenSaverEnabled && headroomEnabled && !headroomBypassed) log?.warn?.("HEADROOM", `skipped: ${headroomDiagnostics.reason || "compression unavailable"}${headroomDiagnostics.endpoint ? ` (${headroomDiagnostics.endpoint})` : ""}`);
 
   // Token-saver flags accumulator for the single "⚙" log line below.
   const xf = [];
@@ -345,14 +359,21 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // PXPIPE: image bulky context (Claude-format bodies only), last saver before dispatch
   let pxpipeSummary = null;
-  if (pxpipeEnabled) {
+  const pxpipeBypassed = shouldBypassStageForProvider(provider, "pxpipe");
+  if (pxpipeEnabled && !pxpipeBypassed) {
     const pxpipeResult = await compressWithPxpipe(translatedBody, {
       enabled: true, format: finalFormat, model: upstreamModel,
       minChars: pxpipeMinChars, timeoutMs: pxpipeTimeoutMs, transform: pxpipeTransform,
     });
     pxpipeSummary = pxpipeResult.summary;
     if (pxpipeResult.body) translatedBody = pxpipeResult.body;
-    if (pxpipeSummary?.applied) xf.push(`PXPIPE:${pxpipeSummary.imageCount}img`);
+    if (pxpipeSummary?.applied) {
+      xf.push(`PXPIPE:${pxpipeSummary.imageCount}img`);
+      if (pxpipeSummary.tokensSavedEst > 0) {
+        recordStageCompression({ provider, stage: "pxpipe", tokensSaved: pxpipeSummary.tokensSavedEst });
+        activeRoiStages.push({ name: "pxpipe", tokensSaved: pxpipeSummary.tokensSavedEst });
+      }
+    }
     try { onPxpipeEvent?.({ provider, model, ...pxpipeSummary }); } catch { /* stats must not break requests */ }
   }
 
@@ -623,7 +644,27 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   }
 
   let pendingDone = false;
-  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log };
+  const resolvedSessionId = sessionId || clientRawRequest?.sessionId || clientRawRequest?.chronos?.sessionId || null;
+  const hasPriorAssistantTurn = (
+    (Array.isArray(body?.messages) && body.messages.some((m) => m?.role === "assistant" || m?.role === "model"))
+    || (Array.isArray(body?.input) && body.input.some((m) => m?.role === "assistant"))
+  );
+  const recordRoiFromUsage = (usage) => {
+    if (!usage || activeRoiStages.length === 0) return;
+    const cacheCreation = usage.cache_creation_input_tokens || 0;
+    const cacheRead = usage.cached_tokens ?? usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? 0;
+    const cacheMissPenaltyUsd = cacheCreation > 0 && cacheRead === 0 && hasPriorAssistantTurn ? cacheCreation * 0.00000375 : 0;
+    for (const stage of activeRoiStages) {
+      recordCacheRoiOutcome({
+        provider,
+        stage: stage.name,
+        tokensSaved: stage.tokensSaved,
+        cacheMissPenaltyUsd,
+        log,
+      });
+    }
+  };
+  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, sessionId: resolvedSessionId, onRequestSuccess, onUsageRecorded: recordRoiFromUsage, pxpipe: pxpipeSummary, reqTag, log };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   const trackDone = () => {
     if (pendingDone) return;
@@ -663,7 +704,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     return finalResult;
   }
 
-  const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
+  const { onStreamComplete: baseOnStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
+  const onStreamComplete = (contentObj, usage, ttftAt) => {
+    recordRoiFromUsage(usage);
+    return baseOnStreamComplete(contentObj, usage, ttftAt);
+  };
   const streamResult = await handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, credentials });
   if (!antigravityFilterBypassEnabled || filterBypassRetried || !streamResult?.success || !streamResult.response?.body) {
     return streamResult;
@@ -692,7 +737,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   if (retryExec?.response?.ok) {
     peeked.reader.cancel().catch(() => {});
     const retryCtx = { ...sharedCtx, finalBody: retryExec.transformedBody || finalBody };
-    const { onStreamComplete: retryComplete, streamDetailId: retryDetailId } = buildOnStreamComplete(retryCtx);
+    const { onStreamComplete: baseRetryComplete, streamDetailId: retryDetailId } = buildOnStreamComplete(retryCtx);
+    const retryComplete = (contentObj, usage, ttftAt) => {
+      recordRoiFromUsage(usage);
+      return baseRetryComplete(contentObj, usage, ttftAt);
+    };
     return handleStreamingResponse({
       ...retryCtx,
       providerResponse: retryExec.response,

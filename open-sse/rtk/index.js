@@ -3,6 +3,7 @@
 import { RAW_CAP, MIN_COMPRESS_SIZE } from "./constants.js";
 import { autoDetectFilter } from "./autodetect.js";
 import { safeApply } from "./applyFilter.js";
+import { hashCompressionKey, getCachedCompression, setCachedCompression } from "./compressCas.js";
 
 // Compress tool_result content in-place. Returns stats or null if disabled/failed.
 export function compressMessages(body, enabled) {
@@ -20,7 +21,7 @@ export function compressMessages(body, enabled) {
     : null;
   if (!items) return null;
 
-  const stats = { bytesBefore: 0, bytesAfter: 0, hits: [] };
+  const stats = { bytesBefore: 0, bytesAfter: 0, hits: [], cacheHits: 0 };
   try {
     for (let i = 0; i < items.length; i++) {
       const msg = items[i];
@@ -89,7 +90,7 @@ export function compressMessages(body, enabled) {
 
 // Compress Kiro format: conversationState.history[].userInputMessage.userInputMessageContext.toolResults[].content[].text
 function compressKiroFormat(body, enabled) {
-  const stats = { bytesBefore: 0, bytesAfter: 0, hits: [] };
+  const stats = { bytesBefore: 0, bytesAfter: 0, hits: [], cacheHits: 0 };
   try {
     const state = body.conversationState;
     const allMessages = [...(Array.isArray(state?.history) ? state.history : [])];
@@ -126,9 +127,21 @@ function compressText(text, stats, shape) {
     return text;
   }
 
+  const cacheKey = hashCompressionKey("rtk", shape, text);
+  const cached = getCachedCompression(cacheKey);
+  if (cached !== undefined) {
+    stats.cacheHits += 1;
+    stats.bytesAfter += cached.text.length;
+    if (cached.filter) {
+      stats.hits.push({ shape, filter: cached.filter, saved: bytesIn - cached.text.length, cached: true });
+    }
+    return cached.text;
+  }
+
   const fn = autoDetectFilter(text);
   if (!fn) {
     stats.bytesAfter += bytesIn;
+    setCachedCompression(cacheKey, { text, filter: null });
     return text;
   }
 
@@ -137,11 +150,14 @@ function compressText(text, stats, shape) {
   // Safety: never return empty, never grow the input
   if (!out || out.length === 0 || out.length >= bytesIn) {
     stats.bytesAfter += bytesIn;
+    setCachedCompression(cacheKey, { text, filter: null });
     return text;
   }
 
+  const filterName = fn.filterName || fn.name;
+  setCachedCompression(cacheKey, { text: out, filter: filterName });
   stats.bytesAfter += out.length;
-  stats.hits.push({ shape, filter: fn.filterName || fn.name, saved: bytesIn - out.length });
+  stats.hits.push({ shape, filter: filterName, saved: bytesIn - out.length });
   return out;
 }
 
