@@ -1,0 +1,105 @@
+import { authorizeAdminRequest, jsonResponse } from "@/lib/auth/nativeAdminGuard";
+import {
+  CODILA_CATALOG_COLLECTIONS,
+  formatUntrustedCatalogPrompt,
+  getExternalPromptById,
+  listExternalSources,
+  queryExternalCatalog,
+} from "@/lib/prompts/externalCatalog";
+import { listOperatorPresets } from "@/lib/presets/operatorComboPresets";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const ALLOWED_VIEWS = new Set(["sources", "prompts", "presets", "all", ""]);
+
+export async function GET(request) {
+  const auth = await authorizeAdminRequest(request, { requireWriteOrigin: false });
+  if (!auth.ok) return auth.response;
+
+  try {
+    const url = new URL(request.url, "http://127.0.0.1");
+    const view = url.searchParams.get("view") || "";
+    if (!ALLOWED_VIEWS.has(view)) {
+      return jsonResponse({ error: "Invalid view parameter" }, 400);
+    }
+
+    const id = url.searchParams.get("id") || "";
+    const wrapUntrusted =
+      url.searchParams.get("wrapUntrusted") === "1" ||
+      url.searchParams.get("wrapUntrusted") === "true";
+
+    if (id) {
+      const base = getExternalPromptById(id);
+      if (!base) {
+        return jsonResponse({ error: "Catalog prompt not found" }, 404);
+      }
+      const prompt = wrapUntrusted || base.untrusted === true
+        ? formatUntrustedCatalogPrompt(id)
+        : base;
+      return jsonResponse({ prompt }, 200);
+    }
+
+    const q = url.searchParams.get("q") || "";
+    const category = url.searchParams.get("category") || "";
+    const source = url.searchParams.get("source") || "";
+    const kind = url.searchParams.get("kind") || "";
+    const status = url.searchParams.get("status") || "";
+    const target = url.searchParams.get("target") || "";
+    const includeTruncatedParam = url.searchParams.get("includeTruncated");
+    const includeTruncated =
+      includeTruncatedParam === "0" || includeTruncatedParam === "false" ? false : true;
+    const limitParam = url.searchParams.get("limit");
+    const limit = limitParam && /^\d+$/.test(limitParam) ? Number(limitParam) : undefined;
+
+    if (view === "sources") {
+      return jsonResponse(
+        { sources: listExternalSources({ kind, status, target }) },
+        200
+      );
+    }
+
+    const serializeCatalogPrompts = (items) =>
+      items.map((item) => {
+        if (!item?.untrusted) return item;
+        const wrapped = formatUntrustedCatalogPrompt(item.id);
+        return {
+          ...item,
+          prompt: wrapped?.wrappedPrompt ?? item.prompt,
+        };
+      });
+
+    if (view === "prompts") {
+      return jsonResponse(
+        {
+          prompts: serializeCatalogPrompts(
+            queryExternalCatalog({ q, category, source, includeTruncated, limit })
+          ),
+          collections: CODILA_CATALOG_COLLECTIONS,
+        },
+        200
+      );
+    }
+
+    if (view === "presets") {
+      return jsonResponse(
+        { presets: listOperatorPresets({ category }) },
+        200
+      );
+    }
+
+    return jsonResponse(
+      {
+        sources: listExternalSources({ kind, status, target }),
+        prompts: serializeCatalogPrompts(
+          queryExternalCatalog({ q, category, source, includeTruncated, limit })
+        ),
+        collections: CODILA_CATALOG_COLLECTIONS,
+        presets: listOperatorPresets({ category }),
+      },
+      200
+    );
+  } catch {
+    return jsonResponse({ error: "Failed to query external prompt catalog" }, 500);
+  }
+}
