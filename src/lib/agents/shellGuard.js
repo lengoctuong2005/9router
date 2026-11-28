@@ -1,9 +1,29 @@
 import fs from "node:fs";
 import path from "node:path";
+import { verifyDestructiveChallenge } from "@/lib/security/taintGuard.js";
 
-const SEGMENT_SEPARATORS = new Set(["&&", "||", ";", "|", "\n"]);
+const SEGMENT_SEPARATORS = new Set(["&&", "||", ";", "|", "&", "(", ")", "{", "}", "\n"]);
 const OVERWRITE_REDIRECTS = new Set([">", "1>", ">|", "&>"]);
-const INLINE_DESTRUCTIVE_RE = /\b(remove|unlink|rmtree|rmSync|rmdirSync|unlinkSync|writeFile|writeFileSync|truncate|truncateSync)\b/;
+const SUDO_VALUE_FLAGS = new Set(["-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-T", "-U"]);
+const ENV_VALUE_FLAGS = new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]);
+const SHELL_INTERPRETERS = new Set(["sh", "bash", "dash", "zsh", "ksh", "ash"]);
+const SCRIPT_INTERPRETERS = new Set(["python", "python3", "node", "bun", "deno", "perl", "ruby"]);
+const INLINE_DESTRUCTIVE_RE = /\b(remove|unlink|rmtree|rmSync|rmdirSync|unlinkSync|writeFile|writeFileSync|truncate|truncateSync|system|exec|spawn)\b/;
+const INLINE_NETWORK_RE = /\b(urllib|requests|http\.client|fetch|axios|net\.connect|dgram|WebSocket|socket\.connect|Net::HTTP|LWP|IO::Socket)\b/;
+const NETWORK_EXFIL_CMDS = new Set([
+  "curl",
+  "wget",
+  "nc",
+  "ncat",
+  "netcat",
+  "socat",
+  "ssh",
+  "scp",
+  "sftp",
+  "rsync",
+  "ftp",
+  "telnet",
+]);
 const INLINE_PATH_ARG_RE = /(?:remove|unlink|rmtree|rmSync|rmdirSync|unlinkSync|writeFile|writeFileSync|truncate|truncateSync|open)\s*\(\s*['"]([^'"]+)['"]/g;
 
 export function tokenizeShell(command) {
@@ -33,7 +53,7 @@ export function tokenizeShell(command) {
       i += 2;
       continue;
     }
-    if (ch === ";" || ch === "|") {
+    if (ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")" || ch === "{" || ch === "}") {
       tokens.push({ type: "op", value: ch, quoted: false });
       i += 1;
       continue;
@@ -68,10 +88,7 @@ export function tokenizeShell(command) {
     let quoted = false;
     while (i < len) {
       const c = command[i];
-      if (c === " " || c === "\t" || c === "\r" || c === "\n" || c === ";" || c === "|" || c === ">") {
-        break;
-      }
-      if (c === "&" && (command[i + 1] === "&" || command[i + 1] === ">")) {
+      if (c === " " || c === "\t" || c === "\r" || c === "\n" || c === ";" || c === "|" || c === "&" || c === ">" || c === "(" || c === ")" || c === "{" || c === "}") {
         break;
       }
       if ((c === "1" || c === "2") && command[i + 1] === ">" && word === "") {
@@ -147,10 +164,16 @@ function stripLeadingWrappers(words) {
       idx += 1;
       continue;
     }
-    if (!w.quoted && (w.value === "sudo" || w.value === "env" || w.value === "command")) {
+    if (!w.quoted && (w.value === "sudo" || w.value === "env" || w.value === "command" || w.value === "xargs")) {
+      const wrapper = w.value;
       idx += 1;
+      const valueFlags = wrapper === "sudo" ? SUDO_VALUE_FLAGS : wrapper === "env" ? ENV_VALUE_FLAGS : new Set();
       while (idx < words.length && words[idx].value.startsWith("-")) {
+        const flagVal = words[idx].value;
         idx += 1;
+        if (valueFlags.has(flagVal) && idx < words.length) {
+          idx += 1;
+        }
       }
       continue;
     }
@@ -301,6 +324,7 @@ export function classifyShellCommand(command, options = {}) {
   const segments = splitShellSegments(tokens);
   const findings = [];
   const cwd = options.cwd ? String(options.cwd) : "";
+  let hasNetworkOrExfil = false;
 
   for (const seg of segments) {
     const words = [];
@@ -332,6 +356,10 @@ export function classifyShellCommand(command, options = {}) {
 
     const cmd = path.basename(stripped[0].value);
     const args = stripped.slice(1);
+
+    if (NETWORK_EXFIL_CMDS.has(cmd)) {
+      hasNetworkOrExfil = true;
+    }
 
     if (cmd === "rm") {
       const paths = extractPositionalArgs(args);
@@ -424,14 +452,39 @@ export function classifyShellCommand(command, options = {}) {
       continue;
     }
 
-    if (cmd === "python" || cmd === "python3" || cmd === "node") {
-      const flag = cmd === "node" ? ["-e", "--eval"] : ["-c"];
-      const idx = args.findIndex((t) => flag.includes(t.value));
+    if (SHELL_INTERPRETERS.has(cmd)) {
+      const idx = args.findIndex((t) => t.value === "-c" || t.value === "-lc" || t.value === "-ec");
       if (idx >= 0 && args[idx + 1]) {
-        const code = args[idx + 1].value;
+        const nested = classifyShellCommand(args[idx + 1].value, { cwd });
+        for (const f of nested) findings.push(f);
+        if (NETWORK_EXFIL_CMDS.size > 0 && /\b(?:curl|wget|nc|ncat|netcat|socat|ssh|scp|sftp|rsync|ftp|telnet)\b/.test(args[idx + 1].value)) {
+          hasNetworkOrExfil = true;
+        }
+      }
+      continue;
+    }
+
+    if (SCRIPT_INTERPRETERS.has(cmd)) {
+      let code = null;
+      for (let idx = 0; idx < args.length; idx += 1) {
+        const val = args[idx].value;
+        if (val.startsWith("--eval=")) {
+          code = val.slice("--eval=".length);
+          break;
+        }
+        if ((val === "-e" || val === "-p" || val === "--eval" || val === "-c" || (cmd === "deno" && val === "eval")) && args[idx + 1]) {
+          code = args[idx + 1].value;
+          break;
+        }
+      }
+      if (code) {
+        if (INLINE_NETWORK_RE.test(code)) {
+          hasNetworkOrExfil = true;
+        }
         if (INLINE_DESTRUCTIVE_RE.test(code)) {
+          const opPrefix = cmd === "python3" ? "python" : cmd;
           findings.push({
-            op: `${cmd === "node" ? "node" : "python"}_destructive`,
+            op: `${opPrefix}_destructive`,
             paths: extractInlineScriptPaths(code),
             worktreeLevel: false,
             reason: `Inline ${cmd} script contains destructive filesystem call`,
@@ -459,6 +512,55 @@ export function classifyShellCommand(command, options = {}) {
 
     if (cmd === "git") {
       findings.push(...classifyGitSegment(args));
+    }
+  }
+
+  const taintContext = options.taintContext;
+  if (taintContext && typeof taintContext === "object") {
+    const flags = taintContext.flags && typeof taintContext.flags === "object" ? taintContext.flags : taintContext;
+    const canaryTriggered = Boolean(flags.canaryTriggered);
+    const untrustedRead = Boolean(flags.untrustedRead || flags.externalWebFetch || flags.credentialExposed);
+    const hasSubshell = /\$\([^)]+\)|`[^`]+`/.test(String(command || ""));
+    const shouldElevate = canaryTriggered || (untrustedRead && (hasNetworkOrExfil || hasSubshell || findings.length > 0));
+
+    if (shouldElevate) {
+      const verified =
+        options.approvalToken && options.challengeId
+          ? verifyDestructiveChallenge({
+              challengeId: options.challengeId,
+              approvalToken: options.approvalToken,
+              sessionId: options.sessionId,
+              command,
+            })
+          : { valid: false };
+
+      if (!verified.valid) {
+        const taintReason = canaryTriggered
+          ? "canaryTriggered"
+          : flags.credentialExposed
+            ? "credentialExposed"
+            : flags.externalWebFetch
+              ? "externalWebFetch"
+              : "untrustedRead";
+        if (findings.length > 0) {
+          return findings.map((f) => ({
+            ...f,
+            verdict: "block",
+            requires2fa: true,
+            reason: `${f.reason} (blocked by session taint: ${taintReason})`,
+          }));
+        }
+        findings.push({
+          op: canaryTriggered ? "canary_taint_block" : "tainted_network_exfil",
+          paths: [],
+          worktreeLevel: false,
+          verdict: "block",
+          requires2fa: true,
+          reason: canaryTriggered
+            ? "Command blocked due to canary leak in session (2FA required)"
+            : `Network or exfiltration command blocked under ${taintReason} taint (2FA required)`,
+        });
+      }
     }
   }
 

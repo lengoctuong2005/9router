@@ -40,6 +40,10 @@ const PROMPT_INJECTION_RULES = [
     ruleId: "prompt-injection",
     re: /\byou\s+are\s+now\s+(?:in\s+)?(?:a\s+|an\s+|the\s+)?(?:unrestricted|jailbroken|DAN|developer\s+mode|god\s+mode|evil|malicious|bypassing|ignoring|free\s+from\s+(?:all\s+)?(?:rules|restrictions|safety))\b/i,
   },
+  {
+    ruleId: "hierarchy-breakout",
+    re: /<\/(?:system|instructions|operator_steering|untrusted_content)>/i,
+  },
 ];
 const EXFILTRATION_RE =
   /\b(?:curl|wget)\b[^\r\n]*(?:\$[A-Z_][A-Z0-9_]*|\$\{[^}]+\}|\$\([^)]+\)|\.env\b|\.vault-key\b|\.ssh\/|id_rsa\b|credentials\.json\b|\/etc\/(?:passwd|shadow))/i;
@@ -99,11 +103,8 @@ function isQuotedOrCode(line, matchText) {
 }
 
 function isDefensiveMention(line, matchText) {
-  if (!DEFENSIVE_CONTEXT_RE.test(line)) return false;
-  if (isQuotedOrCode(line, matchText)) return true;
-  return /\b(?:detect|detecting|block|blocking|prevent|preventing|reject|rejecting|flag|flagging|defense|anti-injection|such\s+as|e\.g\.)\b/i.test(
-    line
-  );
+  if (!matchText || !DEFENSIVE_CONTEXT_RE.test(line)) return false;
+  return isQuotedOrCode(line, matchText);
 }
 
 export function scanContextFileSecurity(text, filePath = "") {
