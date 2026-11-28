@@ -23,7 +23,12 @@ import {
   buildAntigravityRefusalReplayResponse,
 } from "open-sse/services/antigravity429Guard.js";
 import { getSettings } from "@/lib/localDb";
-import { getTodayCostSummaryCached } from "@/lib/db/repos/usageRepo.js";
+import {
+  reserveBudgetSlot,
+  reconcileBudgetSlot,
+  checkRunawayGuard,
+  parseSessionBudgetHeader,
+} from "@/lib/budget/atomicBudget.js";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
@@ -100,6 +105,9 @@ export async function handleChat(request, clientRawRequest = null) {
 
   const session = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
   const sessionId = session?.sessionId || null;
+  if (sessionId && clientRawRequest && !clientRawRequest.sessionId) {
+    clientRawRequest.sessionId = sessionId;
+  }
   const chronosTrace = createChronosTraceContext({ headers: clientRawRequest?.headers, body, sessionId });
   if (chronosTrace && clientRawRequest && !clientRawRequest.chronos) {
     clientRawRequest.chronos = chronosTrace;
@@ -149,35 +157,75 @@ export async function handleChat(request, clientRawRequest = null) {
   if (bypassResponse) return bypassResponse.response || bypassResponse;
 
   let effectiveModelStr = modelStr;
-  if (Number.isFinite(settings.dailyBudgetUsd) && settings.dailyBudgetUsd > 0) {
-    try {
-      const todayCost = await getTodayCostSummaryCached();
-      if (todayCost && todayCost.totalCostUsd >= settings.dailyBudgetUsd) {
-        const fallbackCombo = typeof settings.dailyBudgetFallbackCombo === "string"
-          ? settings.dailyBudgetFallbackCombo.trim()
-          : "";
-        if (fallbackCombo && effectiveModelStr === fallbackCombo) {
-          log.debug("BUDGET", `Daily budget $${settings.dailyBudgetUsd} exceeded, allowing direct fallback target "${fallbackCombo}"`);
-        } else if (fallbackCombo) {
-          const isValidFallback = fallbackCombo.includes("/") || Boolean(await getComboModels(fallbackCombo));
-          if (!isValidFallback) {
-            log.warn("BUDGET", `Daily budget $${settings.dailyBudgetUsd} exceeded ($${todayCost.totalCostUsd.toFixed(4)}), invalid fallback "${fallbackCombo}", rejecting "${effectiveModelStr}"`);
-            return errorResponse(HTTP_STATUS.RATE_LIMITED, `Daily budget limit exceeded ($${todayCost.totalCostUsd.toFixed(4)} / $${settings.dailyBudgetUsd})`);
-          }
-          const fallbackDenied = await enforceKeyAccess(keyAccess, fallbackCombo);
-          if (fallbackDenied) return fallbackDenied;
-          log.warn("BUDGET", `Daily budget $${settings.dailyBudgetUsd} exceeded ($${todayCost.totalCostUsd.toFixed(4)}), rerouting "${effectiveModelStr}" to "${fallbackCombo}"`);
-          effectiveModelStr = fallbackCombo;
-          body = { ...body, model: fallbackCombo };
-        } else {
-          log.warn("BUDGET", `Daily budget $${settings.dailyBudgetUsd} exceeded ($${todayCost.totalCostUsd.toFixed(4)}), rejecting "${effectiveModelStr}"`);
-          return errorResponse(HTTP_STATUS.RATE_LIMITED, `Daily budget limit exceeded ($${todayCost.totalCostUsd.toFixed(4)} / $${settings.dailyBudgetUsd})`);
-        }
-      }
-    } catch (e) {
-      log.warn("BUDGET", `Daily budget check failed: ${e.message}`);
+  let budgetReservationId = null;
+
+  async function resolveGuardFallback(fallbackRaw, reasonLabel) {
+    const fallbackCombo = typeof fallbackRaw === "string" ? fallbackRaw.trim() : "";
+    if (fallbackCombo && effectiveModelStr === fallbackCombo) {
+      log.debug("BUDGET", `${reasonLabel}, allowing direct fallback target "${fallbackCombo}"`);
+      return null;
     }
+    if (fallbackCombo) {
+      const isValidFallback = fallbackCombo.includes("/") || Boolean(await getComboModels(fallbackCombo));
+      if (!isValidFallback) {
+        log.warn("BUDGET", `${reasonLabel}, invalid fallback "${fallbackCombo}", rejecting "${effectiveModelStr}"`);
+        return errorResponse(HTTP_STATUS.RATE_LIMITED, reasonLabel);
+      }
+      const fallbackDenied = await enforceKeyAccess(keyAccess, fallbackCombo);
+      if (fallbackDenied) return fallbackDenied;
+      log.warn("BUDGET", `${reasonLabel}, rerouting "${effectiveModelStr}" to "${fallbackCombo}"`);
+      effectiveModelStr = fallbackCombo;
+      body = { ...body, model: fallbackCombo };
+      return null;
+    }
+    log.warn("BUDGET", `${reasonLabel}, rejecting "${effectiveModelStr}"`);
+    return errorResponse(HTTP_STATUS.RATE_LIMITED, reasonLabel);
   }
+
+  const runaway = checkRunawayGuard({ settings, apiKey, sessionId, body });
+  if (runaway.tripped) {
+    const runawayReason = `Runaway kill-switch triggered (${runaway.reason})`;
+    const blocked = await resolveGuardFallback(
+      settings.runawayFallbackCombo || settings.dailyBudgetFallbackCombo,
+      runawayReason
+    );
+    if (blocked) return blocked;
+  }
+
+  try {
+    const reqHeaders = request?.headers || clientRawRequest?.headers;
+    const hasBudgetCap =
+      Number(settings.dailyBudgetUsd) > 0 ||
+      Number(settings.perKeyDailyBudgetUsd ?? settings.perKeyBudgetUsd) > 0 ||
+      Number(settings.sessionBudgetUsd) > 0 ||
+      parseSessionBudgetHeader(reqHeaders) > 0;
+    const estimatedCostUsd = hasBudgetCap
+      ? (Number(settings.budgetSlotEstUsd) > 0 ? Number(settings.budgetSlotEstUsd) : 0.002)
+      : 0;
+    const reservation = await reserveBudgetSlot({
+      settings,
+      apiKey,
+      sessionId,
+      headers: reqHeaders,
+      estimatedCostUsd,
+    });
+    if (!reservation.allowed) {
+      const budgetReason = `${reservation.layer} budget limit exceeded ($${reservation.spent.toFixed(4)} / $${reservation.effectiveCap.toFixed(4)})`;
+      const blocked = await resolveGuardFallback(settings.dailyBudgetFallbackCombo, budgetReason);
+      if (blocked) return blocked;
+    } else {
+      budgetReservationId = reservation.reservationId;
+    }
+  } catch (e) {
+    log.warn("BUDGET", `Atomic budget check failed: ${e.message}`);
+  }
+
+  const releaseBudgetReservation = () => {
+    if (!budgetReservationId) return;
+    const id = budgetReservationId;
+    budgetReservationId = null;
+    reconcileBudgetSlot(id, 0, { recordSpend: false });
+  };
 
   const requiredCapabilities = detectRequiredCapabilities(body);
 
@@ -221,85 +269,97 @@ export async function handleChat(request, clientRawRequest = null) {
       .catch(() => {});
   }
 
-  // Check if model is a combo (has multiple models with fallback)
-  const comboModels = await getComboModels(effectiveModelStr);
-  if (comboModels) {
-    const weightedComboModels = await applyChronosComboWeights(comboModels);
-    const comboStrategies = settings.comboStrategies || {};
-    const comboSpecificStrategy = comboStrategies[effectiveModelStr]?.fallbackStrategy;
-    const comboStrategy = comboSpecificStrategy || settings.comboStrategy || "fallback";
-    const augmentedModels = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter(weightedComboModels, requiredCapabilities, settings), weightedComboModels);
-    const adapterAdded = augmentedModels.filter((m) => !weightedComboModels.includes(m));
+  const finalizeBudgetResponse = (res) => {
+    if (!budgetReservationId) return res;
+    const id = budgetReservationId;
+    budgetReservationId = null;
+    return attachSlotToResponse(res, () => reconcileBudgetSlot(id, 0, { recordSpend: false }));
+  };
 
-    if (comboStrategy === "fusion") {
-      log.info("CHAT", `Combo "${effectiveModelStr}" with ${weightedComboModels.length} models (strategy: fusion)`);
-      return handleFusionChat({
+  try {
+    // Check if model is a combo (has multiple models with fallback)
+    const comboModels = await getComboModels(effectiveModelStr);
+    if (comboModels) {
+      const weightedComboModels = await applyChronosComboWeights(comboModels);
+      const comboStrategies = settings.comboStrategies || {};
+      const comboSpecificStrategy = comboStrategies[effectiveModelStr]?.fallbackStrategy;
+      const comboStrategy = comboSpecificStrategy || settings.comboStrategy || "fallback";
+      const augmentedModels = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter(weightedComboModels, requiredCapabilities, settings), weightedComboModels);
+      const adapterAdded = augmentedModels.filter((m) => !weightedComboModels.includes(m));
+
+      if (comboStrategy === "fusion") {
+        log.info("CHAT", `Combo "${effectiveModelStr}" with ${weightedComboModels.length} models (strategy: fusion)`);
+        return finalizeBudgetResponse(await handleFusionChat({
+          body,
+          models: weightedComboModels,
+          handleSingleModel: (b, m, isPanel) => {
+            let cleanRawReq = clientRawRequest;
+            if (isPanel && clientRawRequest) {
+              const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
+              cleanRawReq = { ...clientRawRequest, body: cleanBody };
+            }
+            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
+          },
+          log,
+          comboName: effectiveModelStr,
+          judgeModel: comboStrategies[effectiveModelStr]?.judgeModel,
+          tuning: comboStrategies[effectiveModelStr]?.fusionTuning,
+        }));
+      }
+
+      const comboStickyLimit = settings.comboStickyRoundRobinLimit;
+      const comboCfg = comboStrategies[effectiveModelStr] || {};
+      log.info("CHAT", `Combo "${effectiveModelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
+      return finalizeBudgetResponse(await handleComboChat({
         body,
-        models: weightedComboModels,
-        handleSingleModel: (b, m, isPanel) => {
-          let cleanRawReq = clientRawRequest;
-          if (isPanel && clientRawRequest) {
-            const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-            cleanRawReq = { ...clientRawRequest, body: cleanBody };
-          }
-          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
-        },
+        models: augmentedModels,
+        handleSingleModel: withCapacityAdapterStripping(
+          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+          adapterAdded
+        ),
         log,
         comboName: effectiveModelStr,
-        judgeModel: comboStrategies[effectiveModelStr]?.judgeModel,
-        tuning: comboStrategies[effectiveModelStr]?.fusionTuning,
-      });
+        comboStrategy,
+        comboStickyLimit,
+        sessionId,
+        smartPolicy: comboCfg.smartPolicy || "smart",
+        sessionSticky: comboCfg.sessionSticky !== false,
+        confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
+        resolveSmartChoice: comboStrategy === "smart"
+          ? (b, m) => resolveSmartChoice({
+              body: b,
+              models: m,
+              routerModel: comboCfg.routerModel,
+              log,
+            })
+          : null,
+      }));
     }
 
-    const comboStickyLimit = settings.comboStickyRoundRobinLimit;
-    const comboCfg = comboStrategies[effectiveModelStr] || {};
-    log.info("CHAT", `Combo "${effectiveModelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
-    return handleComboChat({
-      body,
-      models: augmentedModels,
-      handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
-        adapterAdded
-      ),
-      log,
-      comboName: effectiveModelStr,
-      comboStrategy,
-      comboStickyLimit,
-      sessionId,
-      smartPolicy: comboCfg.smartPolicy || "smart",
-      sessionSticky: comboCfg.sessionSticky !== false,
-      confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
-      resolveSmartChoice: comboStrategy === "smart"
-        ? (b, m) => resolveSmartChoice({
-            body: b,
-            models: m,
-            routerModel: comboCfg.routerModel,
-            log,
-          })
-        : null,
-    });
-  }
+    // Single model request — may still switch to a capacity-adapter model if the
+    // target lacks a capability the request needs (e.g. no vision, request has an image).
+    const soloAugmented = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter([effectiveModelStr], requiredCapabilities, settings), [effectiveModelStr]);
+    if (soloAugmented.length > 1) {
+      const adapterAdded = soloAugmented.filter((m) => m !== effectiveModelStr);
+      log.info("CHAT", `Capacity adapter for [${[...requiredCapabilities].join(",")}] on "${effectiveModelStr}" → trying ${soloAugmented.join(", ")}`);
+      return finalizeBudgetResponse(await handleComboChat({
+        body,
+        models: soloAugmented,
+        handleSingleModel: withCapacityAdapterStripping(
+          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+          adapterAdded
+        ),
+        log,
+        comboName: effectiveModelStr,
+        comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings)
+      }));
+    }
 
-  // Single model request — may still switch to a capacity-adapter model if the
-  // target lacks a capability the request needs (e.g. no vision, request has an image).
-  const soloAugmented = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter([effectiveModelStr], requiredCapabilities, settings), [effectiveModelStr]);
-  if (soloAugmented.length > 1) {
-    const adapterAdded = soloAugmented.filter((m) => m !== effectiveModelStr);
-    log.info("CHAT", `Capacity adapter for [${[...requiredCapabilities].join(",")}] on "${effectiveModelStr}" → trying ${soloAugmented.join(", ")}`);
-    return handleComboChat({
-      body,
-      models: soloAugmented,
-      handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
-        adapterAdded
-      ),
-      log,
-      comboName: effectiveModelStr,
-      comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings)
-    });
+    return finalizeBudgetResponse(await handleSingleModelChat(body, effectiveModelStr, clientRawRequest, request, apiKey, effectiveModelStr === modelStr && contextMarker ? `${effectiveModelStr.slice(effectiveModelStr.indexOf("/") + 1)}[${contextMarker}]` : null));
+  } catch (err) {
+    releaseBudgetReservation();
+    throw err;
   }
-
-  return handleSingleModelChat(body, effectiveModelStr, clientRawRequest, request, apiKey, effectiveModelStr === modelStr && contextMarker ? `${effectiveModelStr.slice(effectiveModelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
 }
 
 /**
@@ -471,12 +531,16 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
 
       const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
+      const resolvedSessionId = clientRawRequest?.sessionId
+        || resolveSessionIdentity({ headers: clientRawRequest?.headers || request?.headers, body })?.sessionId
+        || null;
       result = await handleChatCore({
         body: { ...body, model: `${provider}/${model}` },
         modelInfo: { provider, model },
         credentials: refreshedCredentials,
         log,
         clientRawRequest,
+        sessionId: resolvedSessionId,
         connectionId: credentials.connectionId,
         userAgent,
         apiKey,

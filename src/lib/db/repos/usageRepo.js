@@ -2,6 +2,7 @@ import { EventEmitter } from "events";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getMeta, setMeta } from "../helpers/metaStore.js";
+import { syncUsageToBudgetLedger } from "../../budget/atomicBudget.js";
 
 function maskApiKey(key) {
   if (!key || typeof key !== "string") return null;
@@ -359,6 +360,13 @@ export async function saveRequestUsage(entry) {
     if (inserted) {
       todayCostCache.ts = 0;
       todayCostCache.value = null;
+      syncUsageToBudgetLedger({
+        dateKey: getLocalDateKey(entry.timestamp),
+        apiKey: entry.apiKey || null,
+        costUsd: entry.cost || 0,
+        sessionId: entry.sessionId || null,
+        adapter: db,
+      });
       pushToRing(entry);
       scheduleStatsEvent("update", 250);
       if (global._usagePruneCounter === undefined) global._usagePruneCounter = 0;

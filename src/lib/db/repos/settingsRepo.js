@@ -78,6 +78,12 @@ const DEFAULT_SETTINGS = {
   mcpBridgeIdleTimeoutSec: 180,
   dailyBudgetUsd: 0,
   dailyBudgetFallbackCombo: "",
+  perKeyDailyBudgetUsd: 0,
+  sessionBudgetUsd: 0,
+  verificationReservePct: 0.15,
+  runawayRpmLimit: 60,
+  runawayErrorRepeatLimit: 4,
+  runawayFallbackCombo: "",
 };
 
 const SETTINGS_CACHE_TTL_MS = 5000;
