@@ -361,3 +361,242 @@ export function withCapacityAdapterStripping(handleSingleModel, adapterModels, o
     return handleSingleModel(body, modelStr, ...rest);
   };
 }
+
+function sanitizeMediaUrl(raw) {
+  if (typeof raw !== "string" || !raw) return "";
+  if (raw.startsWith("data:")) {
+    const semi = raw.indexOf(";");
+    const header = semi > 0 ? raw.slice(0, semi) : "data:unknown";
+    return `${header};base64,[OMITTED]`;
+  }
+  return redactSecretText(raw);
+}
+
+function classifyMediaBlock(block) {
+  if (!block || typeof block !== "object") return null;
+  const type = typeof block.type === "string" ? block.type.toLowerCase() : "";
+
+  const inline = block.inlineData || block.inline_data;
+  if (inline && typeof inline === "object") {
+    const mime = String(inline.mimeType || inline.mime_type || "").toLowerCase();
+    if (mime.startsWith("image/")) {
+      return { cap: "vision", kind: "inlineData", summaryHint: `inlineData (${mime})` };
+    }
+    if (mime === "application/pdf") {
+      return { cap: "pdf", kind: "inlineData", summaryHint: `inlineData (${mime})` };
+    }
+    if (mime.startsWith("audio/")) {
+      return { cap: "audioInput", kind: "inlineData", summaryHint: `inlineData (${mime})` };
+    }
+  }
+
+  const fileData = block.fileData || block.file_data;
+  if (fileData && typeof fileData === "object") {
+    const mime = String(fileData.mimeType || fileData.mime_type || "").toLowerCase();
+    const uri = sanitizeMediaUrl(fileData.fileUri || fileData.file_uri || "");
+    if (mime.startsWith("image/")) {
+      return { cap: "vision", kind: "fileData", summaryHint: `fileData (${mime}${uri ? `, ${uri}` : ""})` };
+    }
+    if (mime === "application/pdf" || /\.pdf(?:$|[?#])/i.test(uri)) {
+      return { cap: "pdf", kind: "fileData", summaryHint: `fileData (${mime || "application/pdf"}${uri ? `, ${uri}` : ""})` };
+    }
+    if (mime.startsWith("audio/")) {
+      return { cap: "audioInput", kind: "fileData", summaryHint: `fileData (${mime}${uri ? `, ${uri}` : ""})` };
+    }
+  }
+
+  if (type === "image_url" || type === "image" || type === "input_image") {
+    const rawUrl = typeof block.image_url === "string"
+      ? block.image_url
+      : block.image_url?.url || block.source?.url || block.url || "";
+    const url = sanitizeMediaUrl(rawUrl);
+    const mediaType = String(block.source?.media_type || "").toLowerCase();
+    const detail = url || mediaType || "image";
+    return { cap: "vision", kind: type, summaryHint: `${type} (${detail})` };
+  }
+
+  if (type === "input_audio" || type === "audio") {
+    const fmt = String(block.input_audio?.format || block.format || block.source?.media_type || "audio").toLowerCase();
+    return { cap: "audioInput", kind: type, summaryHint: `${type} (${fmt})` };
+  }
+
+  if (type === "document" || type === "file" || type === "input_file") {
+    const mediaType = String(block.source?.media_type || block.file?.mime_type || block.mime_type || "").toLowerCase();
+    const filename = redactSecretText(String(block.file?.filename || block.filename || block.title || block.name || ""));
+    const url = sanitizeMediaUrl(block.source?.url || block.file?.url || block.file_url || block.url || "");
+    const hintParts = [filename, mediaType, url].filter(Boolean);
+    if (mediaType.startsWith("image/")) {
+      return { cap: "vision", kind: type, summaryHint: `${type} (${hintParts.join(", ") || "image"})` };
+    }
+    if (mediaType.startsWith("audio/")) {
+      return { cap: "audioInput", kind: type, summaryHint: `${type} (${hintParts.join(", ") || "audio"})` };
+    }
+    if (
+      type === "document" ||
+      mediaType === "application/pdf" ||
+      /\.pdf(?:$|[?#])/i.test(filename) ||
+      /\.pdf(?:$|[?#])/i.test(url)
+    ) {
+      return { cap: "pdf", kind: type, summaryHint: `${type} (${hintParts.join(", ") || "application/pdf"})` };
+    }
+  }
+
+  return null;
+}
+
+function scanUnsupportedMediaBlocks(body, format, targetCaps = {}) {
+  if (!body || typeof body !== "object") return [];
+  const findings = [];
+  const fmt = typeof format === "string" ? format.toLowerCase() : "";
+
+  const pushIfUnsupported = (container, index, location, blockFormat) => {
+    const block = container[index];
+    const meta = classifyMediaBlock(block);
+    if (!meta) return;
+    if (targetCaps?.[meta.cap] === true) return;
+    findings.push({
+      cap: meta.cap,
+      location,
+      kind: meta.kind,
+      summaryHint: meta.summaryHint,
+      block,
+      container,
+      index,
+      blockFormat,
+    });
+  };
+
+  if (Array.isArray(body.messages)) {
+    const msgFmt = fmt.includes("claude") ? "claude" : "openai";
+    for (let i = 0; i < body.messages.length; i++) {
+      const content = body.messages[i]?.content;
+      if (!Array.isArray(content)) continue;
+      for (let j = 0; j < content.length; j++) {
+        pushIfUnsupported(content, j, `messages[${i}].content[${j}]`, msgFmt);
+      }
+    }
+  }
+
+  if (Array.isArray(body.input)) {
+    for (let i = 0; i < body.input.length; i++) {
+      const item = body.input[i];
+      if (!item || typeof item !== "object") continue;
+      if (Array.isArray(item.content)) {
+        for (let j = 0; j < item.content.length; j++) {
+          pushIfUnsupported(item.content, j, `input[${i}].content[${j}]`, "responses");
+        }
+      } else {
+        pushIfUnsupported(body.input, i, `input[${i}]`, "responses");
+      }
+    }
+  }
+
+  const geminiContents = Array.isArray(body.contents)
+    ? { list: body.contents, prefix: "contents" }
+    : (Array.isArray(body.request?.contents) ? { list: body.request.contents, prefix: "request.contents" } : null);
+  if (geminiContents) {
+    for (let i = 0; i < geminiContents.list.length; i++) {
+      const parts = geminiContents.list[i]?.parts;
+      if (!Array.isArray(parts)) continue;
+      for (let j = 0; j < parts.length; j++) {
+        pushIfUnsupported(parts, j, `${geminiContents.prefix}[${i}].parts[${j}]`, "gemini");
+      }
+    }
+  }
+
+  return findings;
+}
+
+export function detectUnsupportedMediaBlocks(body, format, targetCaps = {}) {
+  return scanUnsupportedMediaBlocks(body, format, targetCaps).map(
+    ({ cap, location, kind, summaryHint, block }) => ({
+      cap,
+      location,
+      kind,
+      summaryHint,
+      block,
+    })
+  );
+}
+
+function buildReplacementTextBlock(blockFormat, text, location = "") {
+  if (blockFormat === "gemini") return { text };
+  if (blockFormat === "responses") {
+    if (!location.includes(".content[")) {
+      return { type: "message", role: "user", content: [{ type: "input_text", text }] };
+    }
+    return { type: "input_text", text };
+  }
+  return { type: "text", text };
+}
+
+function buildSyntheticDescriptor(cap, summaryHint, coprocessorModel) {
+  const modelSuffix = coprocessorModel ? ` via ${coprocessorModel}` : "";
+  return redactSecretText(`[VIRTUAL_COPROCESSOR:${cap}] ${summaryHint}${modelSuffix}`);
+}
+
+export async function runCrossModalCoprocessor(
+  body,
+  { format, targetCaps = {}, settings = {}, invokeCoprocessor = null, maxBlocks = 6 } = {}
+) {
+  if (!body || typeof body !== "object" || settings?.crossModalCoprocessor?.enabled === false) {
+    return { processed: false, convertedCount: 0, handledCaps: [], fallbackStripped: 0 };
+  }
+
+  const findings = scanUnsupportedMediaBlocks(body, format, targetCaps);
+  if (findings.length === 0) {
+    return { processed: false, convertedCount: 0, handledCaps: [], fallbackStripped: 0 };
+  }
+
+  const limit = Number.isFinite(maxBlocks) && maxBlocks > 0 ? maxBlocks : 6;
+  const targets = findings.slice(0, limit);
+  const handledCapSet = new Set();
+  const syntheticBlocks = [];
+  let convertedCount = 0;
+
+  for (const item of targets) {
+    const capConfig = getCapacityAdapterConfig(item.cap, settings);
+    const coprocessorModel = capConfig.enabled ? capConfig.models[0] || null : null;
+    let extractedText = "";
+    let usedFallback = false;
+
+    if (typeof invokeCoprocessor === "function" && coprocessorModel) {
+      try {
+        const res = await invokeCoprocessor({
+          cap: item.cap,
+          block: item.block,
+          coprocessorModel,
+          summaryHint: item.summaryHint,
+        });
+        const raw = typeof res === "string" ? res : typeof res?.text === "string" ? res.text : "";
+        extractedText = redactSecretText(raw.trim());
+      } catch {
+        extractedText = "";
+      }
+    }
+
+    if (!extractedText) {
+      usedFallback = true;
+      extractedText = buildSyntheticDescriptor(item.cap, item.summaryHint, coprocessorModel);
+    }
+
+    item.container[item.index] = buildReplacementTextBlock(item.blockFormat, extractedText, item.location);
+    convertedCount += 1;
+    handledCapSet.add(item.cap);
+    syntheticBlocks.push({
+      cap: item.cap,
+      location: item.location,
+      kind: item.kind,
+      coprocessorModel,
+      fallback: usedFallback,
+      text: extractedText,
+    });
+  }
+
+  return {
+    processed: convertedCount > 0,
+    convertedCount,
+    handledCaps: [...handledCapSet],
+    syntheticBlocks,
+  };
+}

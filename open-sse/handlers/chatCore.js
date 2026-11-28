@@ -39,6 +39,9 @@ import { compressWithHeadroom, formatHeadroomLog, formatHeadroomSizeLog, isHeadr
 import { compressWithPxpipe } from "../rtk/pxpipe.js";
 import { recordStageCompression, recordCacheRoiOutcome, shouldBypassStageForProvider } from "../rtk/cacheRoi.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
+import { detectUnsupportedMediaBlocks, runCrossModalCoprocessor } from "../services/capacityAdapter.js";
+import { injectDynamicTailSystemPrompt } from "../rtk/systemInject.js";
+import { consumeSteeringDirectives, formatOperatorSteeringBlock, getRingSnapshot, peekSteeringDirectives } from "../services/runtimeSteering.js";
 import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
 import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
 import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translator/concerns/toolCall.js";
@@ -71,7 +74,7 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, sessionId, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, antigravityFilterBypassEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, signal: externalSignal }) {
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, sessionId, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, antigravityFilterBypassEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, settings = {}, signal: externalSignal }) {
   const { provider, model } = modelInfo;
   if (provider === "agy-cli") {
     const peerIp = clientRawRequest?.headers?.["x-9r-real-ip"];
@@ -208,6 +211,13 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Auto-strip media blocks the model can't read (vision/audio/pdf) before translation.
   if (!passthrough) {
     const caps = getCapabilitiesForModel(provider, model);
+    if (detectUnsupportedMediaBlocks(body, sourceFormat, caps).length > 0) {
+      body = structuredClone(body);
+      const coproc = await runCrossModalCoprocessor(body, { format: sourceFormat, targetCaps: caps, settings });
+      if (coproc?.convertedCount > 0) {
+        log?.debug?.("MODALITY", `virtual co-processor converted ${coproc.convertedCount} block(s) for ${provider}/${model}`);
+      }
+    }
     if (stripUnsupportedModalities(body, sourceFormat, caps)) {
       log?.debug?.("MODALITY", `stripped unsupported media for ${provider}/${model}`);
     }
@@ -377,11 +387,22 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     try { onPxpipeEvent?.({ provider, model, ...pxpipeSummary }); } catch { /* stats must not break requests */ }
   }
 
-  if (xf.length && log?.line) log.line(reqTag, "⚙", xf.join(" · "));
-
   // Pin cache breakpoints to the final body — every saver above can reshape
   // system/tools/messages, and a stale anchor costs a full prefix rewrite.
   if (passthrough && clientTool === "claude") anchorClaudeCache(translatedBody);
+
+  const steeringSessionId = sessionId || sessionSeed;
+  const pendingSteering = steeringSessionId ? peekSteeringDirectives(steeringSessionId) : [];
+  if (pendingSteering.length > 0) {
+    const ringSnap = getRingSnapshot(steeringSessionId);
+    const steeringBlock = formatOperatorSteeringBlock(pendingSteering, { ringSnapshot: ringSnap });
+    if (steeringBlock) {
+      injectDynamicTailSystemPrompt(translatedBody, finalFormat, steeringBlock);
+      xf.push(`STEER:${pendingSteering.length}`);
+    }
+  }
+
+  if (xf.length && log?.line) log.line(reqTag, "⚙", xf.join(" · "));
 
   const executor = getExecutor(provider);
   trackPendingRequest(model, provider, connectionId, true);
@@ -641,6 +662,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       reqLogger.logError(new Error(message), finalBody || translatedBody);
       return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
     }
+  }
+
+  if (pendingSteering.length > 0 && steeringSessionId) {
+    consumeSteeringDirectives(steeringSessionId);
   }
 
   let pendingDone = false;
