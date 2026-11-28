@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { redactSecretText } from "open-sse/utils/secretRedactor.js";
 import {
   getApiKeys,
   getCombos,
@@ -32,18 +33,6 @@ const sessionSeenMap = new Map();
 const compactionMap = new Map();
 const traceRing = [];
 const cacheStats = { hits: 0, misses: 0, invalidations: 0 };
-
-const SECRET_PATTERNS = [
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-  /\bsk-[A-Za-z0-9_-]{8,}\b/g,
-  /\bghp_[A-Za-z0-9]{16,}\b/g,
-  /\bgithub_pat_[A-Za-z0-9_]{16,}\b/g,
-  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
-  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{6,})?\b/g,
-  /\bBearer\s+[A-Za-z0-9._-]{12,}\b/gi,
-  /\.vault-key\b/gi,
-  /\b(api_?key|secret|password|passwd|auth_?token|access_?token|private_?key)\s*[:=]\s*["']?[A-Za-z0-9_./+=-]{8,}["']?/gi,
-];
 
 const STOPWORDS = new Set([
   "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
@@ -91,26 +80,12 @@ const TRIVIAL_PROMPT_RE =
 
 export function containsSecret(text) {
   if (!text || typeof text !== "string") return false;
-  for (const re of SECRET_PATTERNS) {
-    re.lastIndex = 0;
-    if (re.test(text)) return true;
-  }
-  return false;
+  return redactSecretText(text) !== text;
 }
 
 export function redactSecrets(text) {
   if (!text || typeof text !== "string") return "";
-  let out = text;
-  for (const re of SECRET_PATTERNS) {
-    re.lastIndex = 0;
-    out = out.replace(re, (match, group1) => {
-      if (group1 && /^[a-z_]+$/i.test(group1)) {
-        return `${group1}=[REDACTED]`;
-      }
-      return "[REDACTED]";
-    });
-  }
-  return out;
+  return redactSecretText(text);
 }
 
 function stripControlTags(text) {

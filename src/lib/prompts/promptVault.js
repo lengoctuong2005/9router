@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { redactSecretText } from "open-sse/utils/secretRedactor.js";
 import { listAgents } from "@/lib/agents/agentBoard";
 
 const MAX_PROMPT_CHARS = 32768;
@@ -259,22 +260,7 @@ export function stripSystemNoise(text) {
 
 export function redactSecrets(text) {
   if (typeof text !== "string") return { text: "", redacted: false };
-  let out = text;
-  out = out.replace(
-    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-    "[REDACTED]"
-  );
-  out = out.replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]");
-  out = out.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]");
-  out = out.replace(/\bsk[-_](?:live[-_]|test[-_]|proj[-_]|ant[-_])?[A-Za-z0-9_-]{12,}\b/g, "[REDACTED]");
-  out = out.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}\b/g, "[REDACTED]");
-  out = out.replace(/\bgithub_pat_[A-Za-z0-9_]{10,}\b/g, "[REDACTED]");
-  out = out.replace(/\bAIza[0-9A-Za-z\-_]{20,}\b/g, "[REDACTED]");
-  out = out.replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]");
-  out = out.replace(
-    /\b(password|passwd|secret|token|api_key|apikey)\s*([:=])\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}\]]+)/gi,
-    "$1=[REDACTED]"
-  );
+  const out = redactSecretText(text);
   return { text: out, redacted: out !== text };
 }
 

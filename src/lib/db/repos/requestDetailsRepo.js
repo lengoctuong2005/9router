@@ -1,3 +1,4 @@
+import { redactSecretText, redactSecretsInValue, sanitizeSensitiveHeaders } from "open-sse/utils/secretRedactor.js";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 
@@ -59,13 +60,7 @@ let flushTimer = null;
 let isFlushing = false;
 
 function sanitizeHeaders(headers) {
-  if (!headers || typeof headers !== "object") return {};
-  const sensitiveKeys = ["authorization", "x-api-key", "cookie", "token", "api-key"];
-  const sanitized = { ...headers };
-  for (const key of Object.keys(sanitized)) {
-    if (sensitiveKeys.some((s) => key.toLowerCase().includes(s))) delete sanitized[key];
-  }
-  return sanitized;
+  return sanitizeSensitiveHeaders(headers);
 }
 
 function sanitizeChronosMeta(item) {
@@ -97,12 +92,21 @@ function generateDetailId(model) {
 }
 
 function truncateField(obj, maxSize) {
-  if (obj?.headers) obj = { ...obj, headers: sanitizeHeaders(obj.headers) };
-  const str = JSON.stringify(obj || {});
-  if (str.length > maxSize) {
-    return { _truncated: true, _originalSize: str.length, _preview: str.substring(0, 200) };
+  if (typeof obj === "string") {
+    const redactedText = redactSecretText(obj);
+    if (redactedText.length > maxSize) {
+      return { _truncated: true, _originalSize: redactedText.length, _preview: redactSecretText(redactedText.substring(0, 200)) };
+    }
+    return redactedText;
   }
-  return obj || {};
+  if (!obj || typeof obj !== "object") return {};
+  const redacted = redactSecretsInValue(obj);
+  if (redacted?.headers) redacted.headers = sanitizeHeaders(redacted.headers);
+  const str = JSON.stringify(redacted);
+  if (str.length > maxSize) {
+    return { _truncated: true, _originalSize: str.length, _preview: redactSecretText(str.substring(0, 200)) };
+  }
+  return redacted;
 }
 
 async function flushToDatabase() {
@@ -123,19 +127,19 @@ async function flushToDatabase() {
 
           const record = {
             id: item.id,
-            provider: item.provider || null,
-            model: item.model || null,
-            connectionId: item.connectionId || null,
-            client: item.client || null,
+            provider: item.provider ? redactSecretText(String(item.provider)) : null,
+            model: item.model ? redactSecretText(String(item.model)) : null,
+            connectionId: item.connectionId ? redactSecretText(String(item.connectionId)) : null,
+            client: item.client ? redactSecretText(String(item.client)) : null,
             timestamp: item.timestamp,
-            status: item.status || null,
+            status: item.status ? redactSecretText(String(item.status)) : null,
             latency: item.latency || {},
             tokens: item.tokens || {},
             request: truncateField(item.request, config.maxJsonSize),
             providerRequest: truncateField(item.providerRequest, config.maxJsonSize),
             providerResponse: truncateField(item.providerResponse, config.maxJsonSize),
             response: truncateField(item.response, config.maxJsonSize),
-            pxpipe: item.pxpipe || undefined,
+            pxpipe: item.pxpipe ? redactSecretsInValue(item.pxpipe) : undefined,
             chronos: sanitizeChronosMeta(item),
           };
 
