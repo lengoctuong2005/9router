@@ -22,6 +22,11 @@ import {
   buildChoiceCriteria,
   parseSystemOneRouteAnswer,
 } from "open-sse/services/systemoneRouter.js";
+import {
+  classifyTaskGravity,
+  detectSideChannelDownshift,
+  selectGearboxModels,
+} from "open-sse/services/gearbox.js";
 
 const strictModel = (id) => getModelInfo(id, { strictProvider: true });
 /**
@@ -46,8 +51,23 @@ export async function resolveSmartChoice({
   routerModel = DEFAULT_SYSTEMONE_ROUTER_MODEL,
   log,
   timeoutMs = DEFAULT_SYSTEMONE_TIMEOUT_MS,
+  headers,
+  sessionId,
+  gearMarker = null,
 }) {
   if (!Array.isArray(models) || models.length <= 1) return null;
+
+  const downshift = detectSideChannelDownshift(body, headers);
+  const gravity = downshift.downshifted ? null : classifyTaskGravity({ body, headers, modelMarker: gearMarker, sessionId });
+  if (downshift.downshifted || gravity?.level === "L0") {
+    return {
+      choice: selectGearboxModels({ models, level: "L1" })[0],
+      confidence: 0.95,
+      probabilities: null,
+      gearboxLevel: "L0",
+      downshifted: true,
+    };
+  }
 
   const targetModel = (typeof routerModel === "string" && routerModel.trim())
     ? routerModel.trim()

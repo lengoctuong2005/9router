@@ -9,6 +9,7 @@
 // the request route normally and still reach the upstream as a 1M request.
 
 const CONTEXT_MARKER = /\[1m\]$/i;
+const TRAILING_MARKER = /\[(1m|l[0-4]|smart)\]$/i;
 
 // Returns { model, contextMarker } — contextMarker is null when there is none.
 export function stripModelContextMarker(modelStr) {
@@ -17,4 +18,37 @@ export function stripModelContextMarker(modelStr) {
   const match = trimmed.match(CONTEXT_MARKER);
   if (!match) return { model: modelStr, contextMarker: null };
   return { model: trimmed.slice(0, -match[0].length), contextMarker: match[0].slice(1, -1).toLowerCase() };
+}
+
+export function parseModelMarkers(modelStr) {
+  if (typeof modelStr !== "string") {
+    return { model: modelStr, contextMarker: null, gearMarker: null, smartMarker: false };
+  }
+  let current = modelStr.trim();
+  let contextMarker = null;
+  let gearMarker = null;
+  let smartMarker = false;
+  let matchedAny = false;
+
+  while (true) {
+    const match = current.match(TRAILING_MARKER);
+    if (!match) break;
+    matchedAny = true;
+    const token = match[1].toLowerCase();
+    if (token === "1m") {
+      contextMarker = "1m";
+    } else if (token === "smart") {
+      smartMarker = true;
+    } else {
+      gearMarker = token.toUpperCase();
+    }
+    current = current.slice(0, -match[0].length);
+  }
+
+  return {
+    model: matchedAny ? current : modelStr,
+    contextMarker,
+    gearMarker,
+    smartMarker,
+  };
 }

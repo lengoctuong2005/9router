@@ -4,6 +4,8 @@
  * before generation begins, with session stickiness for prompt-cache retention.
  */
 
+import { classifyTaskGravity, selectGearboxModels } from "./gearbox.js";
+
 export const DEFAULT_SYSTEMONE_ROUTER_MODEL = "oc/jev-1.13-free";
 export const DEFAULT_SYSTEMONE_TIMEOUT_MS = 8000;
 export const MAX_STATE_CHARS = 2000;
@@ -27,17 +29,19 @@ const comboSessionModelStore = new Map();
 export function extractPromptState(body, maxChars = MAX_STATE_CHARS) {
   if (!body || typeof body !== "object") return "";
 
-  // Messages array (OpenAI / Claude / etc.) or input array (Codex)
+  const geminiContents = Array.isArray(body.contents)
+    ? body.contents
+    : (Array.isArray(body.request?.contents) ? body.request.contents : null);
   const messages = Array.isArray(body.messages)
     ? body.messages
-    : (Array.isArray(body.input) ? body.input : null);
+    : (Array.isArray(body.input) ? body.input : geminiContents);
 
   if (messages && messages.length > 0) {
     // Find the latest user message
     for (let i = messages.length - 1; i >= 0; i--) {
       const msg = messages[i];
-      if (msg?.role === "user" || msg?.type === "message" || (!msg?.role && msg?.content)) {
-        const text = extractTextFromContent(msg.content ?? msg.text);
+      if (msg?.role === "user" || msg?.type === "message" || (!msg?.role && (msg?.content || msg?.parts))) {
+        const text = extractTextFromContent(msg.content ?? msg.parts ?? msg.text);
         if (text && text.trim().length > 0) {
           return text.trim().slice(0, maxChars);
         }
@@ -45,7 +49,7 @@ export function extractPromptState(body, maxChars = MAX_STATE_CHARS) {
     }
     // Fallback: latest message of any role
     const lastMsg = messages[messages.length - 1];
-    const text = extractTextFromContent(lastMsg?.content ?? lastMsg?.text);
+    const text = extractTextFromContent(lastMsg?.content ?? lastMsg?.parts ?? lastMsg?.text);
     if (text) return text.trim().slice(0, maxChars);
   }
 
@@ -256,4 +260,20 @@ export function pruneStickyComboSessions() {
  */
 export function resetStickyComboStore() {
   comboSessionModelStore.clear();
+}
+
+export function classifySmartGearboxFallback(body, models, { headers, sessionId } = {}) {
+  const gravity = classifyTaskGravity({ body, headers, sessionId });
+  const orderedModels = selectGearboxModels({
+    models,
+    level: gravity.level,
+    preferDownshift: gravity.downshifted,
+  });
+  return {
+    choice: orderedModels[0] ?? null,
+    orderedModels,
+    gravity,
+    confidence: 0.75,
+    probabilities: null,
+  };
 }
