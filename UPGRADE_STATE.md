@@ -11,15 +11,15 @@
 | P1-3 | Structured Summary Bridge thay `stripHistoryForContext` trong `capacityAdapter.js` | DONE | `7060826` | `p1-capacity-summary-bridge.test.js` 11/11 PASS; secret redaction verified |
 | P1-4 | Atomic Budget 4 Lớp & Runaway Kill-Switch (`chat.js`, `usageRepo.js`) | DONE | `c4debd9` | `p1-atomic-budget.test.js` + `phase1-timeout-db-budget.test.js` + burst/TTL checks PASS |
 | P1-5 | Mã hóa AES-256-GCM cho token/cookie `providerConnections` (OS Keychain / env unlock + migration an toàn) | DONE | `2f85af2` | `p1-credential-vault.test.js` + `db-settings-connections-opt.test.js` + export/import roundtrip PASS |
-| P2-1 | Tách 3 tiến trình cô lập (`9r-data`, `9r-control`, `9r-workers`) qua IPC | IN_PROGRESS | - | - |
-| P2-2 | 4 khóa nhân quả thống nhất xuyên suốt 6 kho + API truy vết Flight Recorder | IN_PROGRESS | - | - |
-| P2-3 | Lệnh `9router doctor` (kèm `--fix` an toàn có backup) | IN_PROGRESS | - | - |
-| P3-1 | Elastic Task-Gravity Gearbox (L0-L4), Auto-Upshift, Side-Channel Downshift, Smart Mode | TODO | - | - |
-| P3-2 | Zero-Loss Mid-Stream Stitching (`emptyFailover.js`) + Hedged P99 Racing | TODO | - | - |
-| P3-3 | Cross-Modal Virtual Co-Processors trong `capacityAdapter.js` | TODO | - | - |
-| P3-4 | Live Runtime 300-Token Ring-Buffer + Mid-Flight Steering Injection (`<operator_steering>`) | TODO | - | - |
-| P4-1 | Session Taint Tracking + Active Canary Honeypots + Out-of-Band 2FA | TODO | - | - |
+| P2-1 | Tách 3 tiến trình cô lập (`9r-data`, `9r-control`, `9r-workers`) qua IPC | DONE | `8dc68d2` | `p2-process-isolation.test.js` 8/8 PASS (TCP/UDS proxy provenance + worker SIGKILL < 1s) |
+| P2-2 | 4 khóa nhân quả thống nhất xuyên suốt 6 kho + API truy vết Flight Recorder | DONE | `a74cadd` | `p2-causal-ledger.test.js` 6/6 + `chronos-api.test.js` PASS (6-store ledger + chat correlation) |
+| P2-3 | Lệnh `9router doctor` (kèm `--fix` an toàn có backup) | DONE | `4331ab5` | `p2-doctor.test.js` 9/9 PASS (SQLite integrity, vault, perms, `--fix` symlink guard) |
+| P3-1 | Elastic Task-Gravity Gearbox (L0-L4), Auto-Upshift, Side-Channel Downshift, Smart Mode | IN_PROGRESS | - | - |
+| P3-2 | Zero-Loss Mid-Stream Stitching (`emptyFailover.js`) + Hedged P99 Racing | IN_PROGRESS | - | - |
+| P3-3 | Cross-Modal Virtual Co-Processors trong `capacityAdapter.js` | IN_PROGRESS | - | - |
+| P3-4 | Live Runtime 300-Token Ring-Buffer + Mid-Flight Steering Injection (`<operator_steering>`) | IN_PROGRESS | - | - |
+| P4-1 | Session Taint Tracking + Active Canary Honeypots + Out-of-Band 2FA + Defensive Prompt-Injection/Hierarchy Guard (từ `TheBigPromptLibrary`, `Ultimate_Prompts_Directory`, `awesome-ai-red-team`, `TrustAIRLab/JailbreakLLMs`, `jailbreakdb.com`) | TODO | - | - |
 | P4-2 | `combo.js` `fusion-agentic` trên git worktree + Hybrid MCP Paging/Minifier + Local Dedup Cache | TODO | - | - |
 | P4-3 | Adaptive Concurrency (AIMD/EWMA) + Predictive 5h Quota Bin-Packing + Drift Probe | TODO | - | - |
-| P4-4 | Chronos Regression Lab + `9router chaos` + Skill Distillation Draft | TODO | - | - |
-| P4-X | Tích hợp bộ prompt & tham chiếu công cụ từ `0xcodila.com` (REA Home / Homecloud / Bot Status / Uncensored AI catalog filter) | TODO | - | - |
+| P4-4 | Chronos Regression Lab (gồm benchmark fixtures từ `jailbreakbench`, `TrustAIRLab/JailbreakLLMs`, `awesome-ai-red-team`, `hodios`, `awesome-agents-md`, `JailbreakHub`) + `9router chaos` + Skill Distillation Draft | TODO | - | - |
+| P4-X | Tích hợp bộ prompt & tham chiếu công cụ từ `0xcodila.com` (`gemini-4-neon`, `rea-home`, `homecloud`, `grokbot-wallpaper`, `uncensored-ai`), 7 prompt Operator/Team/Quant/Local-AI (gồm phần trích xuất từ ảnh) và catalog nguồn (`demolab`, `awesome-agents-md`, `TheBigPromptLibrary`, `hodios`, `Ultimate_Prompts_Directory`, `system_prompts_research`, `awesome-prompt-library`, `systemprompts.org`, `agitracker.io`, `runchr.com`, `codepromptsai.com`, `promptbuild.io`) | TODO | - | - |
