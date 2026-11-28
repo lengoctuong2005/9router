@@ -36,14 +36,15 @@ import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
-import { handleComboChat, handleFusionChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
+import { handleComboChat, handleFusionChat, handleFusionAgenticChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity, createChronosTraceContext } from "open-sse/utils/sessionManager.js";
 import { extractTextFromSSELine } from "open-sse/services/emptyFailover.js";
-import { pushRingTokens } from "open-sse/services/runtimeSteering.js";
+import { pushRingTokens, estimateTokens } from "open-sse/services/runtimeSteering.js";
+import { getRuntimeDriftOverride, probeModelCapabilityDrift } from "@/lib/modelCatalog/driftProbe.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
@@ -56,6 +57,8 @@ import {
   acquireAccountSlot,
   attachSlotToResponse,
   checkCircuitState,
+  getEffectiveAccountLimit,
+  recordAccountLatencyOutcome,
   recordCircuitFailure,
   recordCircuitSuccess,
   releaseCircuitProbe,
@@ -343,6 +346,29 @@ export async function handleChat(request, clientRawRequest = null) {
       const augmentedModels = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter(weightedComboModels, requiredCapabilities, settings), weightedComboModels);
       const adapterAdded = augmentedModels.filter((m) => !weightedComboModels.includes(m));
 
+      if (comboStrategy === "fusion-agentic") {
+        const comboCfg = comboStrategies[effectiveModelStr] || {};
+        log.info("CHAT", `Combo "${effectiveModelStr}" with ${weightedComboModels.length} models (strategy: fusion-agentic)`);
+        return finalizeBudgetResponse(await handleFusionAgenticChat({
+          body,
+          models: weightedComboModels,
+          handleSingleModel: (b, m, isPanel, meta) => {
+            let cleanRawReq = clientRawRequest;
+            if (isPanel && clientRawRequest) {
+              const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
+              cleanRawReq = { ...clientRawRequest, body: cleanBody };
+            }
+            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, meta);
+          },
+          log,
+          comboName: effectiveModelStr,
+          judgeModel: comboCfg.judgeModel,
+          repoRoot: comboCfg.repoRoot || null,
+          worktreeBaseDir: comboCfg.worktreeBaseDir || null,
+          tuning: comboCfg.fusionTuning,
+        }));
+      }
+
       if (comboStrategy === "fusion") {
         log.info("CHAT", `Combo "${effectiveModelStr}" with ${weightedComboModels.length} models (strategy: fusion)`);
         return finalizeBudgetResponse(await handleFusionChat({
@@ -388,6 +414,8 @@ export async function handleChat(request, clientRawRequest = null) {
         smartPolicy: comboCfg.smartPolicy || "smart",
         sessionSticky: comboCfg.sessionSticky !== false,
         confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
+        enableDedupCache: Boolean(comboCfg.enableDedupCache),
+        cacheScope: apiKey || sessionId || "local",
         resolveSmartChoice: activeComboStrategy === "smart"
           ? (b, m) => resolveSmartChoice({
               body: b,
@@ -448,6 +476,29 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       const augmentedModels = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter(weightedComboModels, requiredCapabilities, chatSettings), weightedComboModels);
       const adapterAdded = augmentedModels.filter((m) => !weightedComboModels.includes(m));
 
+      if (comboStrategy === "fusion-agentic") {
+        const comboCfg = comboStrategies[modelStr] || {};
+        log.info("CHAT", `Combo "${modelStr}" with ${weightedComboModels.length} models (strategy: fusion-agentic)`);
+        return handleFusionAgenticChat({
+          body,
+          models: weightedComboModels,
+          handleSingleModel: (b, m, isPanel, meta) => {
+            let cleanRawReq = clientRawRequest;
+            if (isPanel && clientRawRequest) {
+              const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
+              cleanRawReq = { ...clientRawRequest, body: cleanBody };
+            }
+            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, meta);
+          },
+          log,
+          comboName: modelStr,
+          judgeModel: comboCfg.judgeModel,
+          repoRoot: comboCfg.repoRoot || null,
+          worktreeBaseDir: comboCfg.worktreeBaseDir || null,
+          tuning: comboCfg.fusionTuning,
+        });
+      }
+
       if (comboStrategy === "fusion") {
         log.info("CHAT", `Combo "${modelStr}" with ${weightedComboModels.length} models (strategy: fusion)`);
         return handleFusionChat({
@@ -493,6 +544,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         smartPolicy: comboCfg.smartPolicy || "smart",
         sessionSticky: comboCfg.sessionSticky !== false,
         confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
+        enableDedupCache: Boolean(comboCfg.enableDedupCache),
+        cacheScope: apiKey || nestedSessionId || "local",
         resolveSmartChoice: comboStrategy === "smart"
           ? (b, m) => resolveSmartChoice({
               body: b,
@@ -539,9 +592,14 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let healthyDetailFree429Count = 0;
 
   const sessionStickyKey = computeSessionStickyKey(request, body, apiKey);
+  const estimatedTokens = estimateTokens(JSON.stringify(body?.messages || body?.input || body?.contents || ""));
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model, sessionStickyKey });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+      requestedModel: requestedModel || model,
+      sessionStickyKey,
+      estimatedTokens,
+    });
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -576,7 +634,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     const accountSlot = acquireAccountSlot(
       credentials.connectionId,
-      resolveAccountConcurrencyLimit(chatSettings)
+      getEffectiveAccountLimit(credentials.connectionId, chatSettings)
     );
     if (!accountSlot.acquired) {
       if (circuit.halfOpen) releaseCircuitProbe(circuitKey);
@@ -592,6 +650,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     let circuitSettled = false;
     let refreshedCredentials;
     let result;
+    const attemptStart = Date.now();
     try {
       refreshedCredentials = await checkAndRefreshToken(provider, credentials);
 
@@ -657,17 +716,51 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       });
 
       if (result.success) {
+        recordAccountLatencyOutcome(credentials.connectionId, {
+          latencyMs: Date.now() - attemptStart,
+          ok: true,
+          rateLimited: false,
+          maxLimit: resolveAccountConcurrencyLimit(chatSettings),
+        });
         recordCircuitSuccess(circuitKey);
         circuitSettled = true;
         const wrappedResponse = attachSlotToResponse(result.response, accountSlot.release);
         slotHandedOff = true;
         return wrappedResponse;
       }
+      const isUpstreamFault =
+        result.status >= 500 ||
+        result.status === HTTP_STATUS.RATE_LIMITED ||
+        result.status === 408;
+      recordAccountLatencyOutcome(credentials.connectionId, {
+        latencyMs: Date.now() - attemptStart,
+        ok: !isUpstreamFault,
+        rateLimited: result.status === HTTP_STATUS.RATE_LIMITED,
+        maxLimit: resolveAccountConcurrencyLimit(chatSettings),
+      });
+      if (result.status === 400 || result.status === 422) {
+        const drift = probeModelCapabilityDrift({
+          provider,
+          model,
+          observedError: result.error,
+          observedStatus: result.status,
+        });
+        if (drift.detected) {
+          const activeOverride = getRuntimeDriftOverride(provider, model);
+          log.warn("DRIFT", `${provider}/${model} capability drift: ${JSON.stringify(activeOverride)}`);
+        }
+      }
       if (result.status >= 500) {
         recordCircuitFailure(circuitKey);
         circuitSettled = true;
       }
     } catch (err) {
+      recordAccountLatencyOutcome(credentials.connectionId, {
+        latencyMs: Date.now() - attemptStart,
+        ok: false,
+        rateLimited: false,
+        maxLimit: resolveAccountConcurrencyLimit(chatSettings),
+      });
       recordCircuitFailure(circuitKey);
       circuitSettled = true;
       throw err;

@@ -10,6 +10,7 @@ import {
 } from "./antigravityQuota.js";
 import * as log from "../utils/logger.js";
 import { startOauthSweeper } from "./oauthSweeper.js";
+import { selectAccountsBinPacked } from "@/shared/services/quotaBinPacking.js";
 
 const selectionMutexes = new Map();
 const STICKY_TTL_MS = 1_800_000;
@@ -195,7 +196,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         log.info("AUTH", `${provider} | pinned to ${connection.id?.slice(0, 8)} (${connection.name || connection.email || "unnamed"})`);
       }
     }
-    if (!connection && stickyKey && healthyConnections.length > 0) {
+    if (!connection && stickyKey && healthyConnections.length > 0 && strategy !== "bin-packing") {
       const stickyMap = getStickyAccountsMap();
       const stickyEntry = stickyMap.get(stickyKey);
       if (stickyEntry) {
@@ -207,6 +208,28 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       }
     }
     if (connection) {
+    } else if (strategy === "bin-packing") {
+      const enrichedPool = isAntigravity && model && antigravityQuotaCache
+        ? candidatePool.map((c) => {
+            if (c.providerSpecificData?.quotaSnapshot || c.quota) return c;
+            const connQuotas = antigravityQuotaCache.get(c.id);
+            const agQuota = getAntigravityModelQuota(connQuotas, model) || connQuotas?.[model];
+            if (!agQuota) return c;
+            const pct = typeof agQuota.remainingPercentage === "number" ? agQuota.remainingPercentage : null;
+            return {
+              ...c,
+              quota: {
+                remainingRatio: pct !== null ? Math.max(0, Math.min(1, pct > 1 ? pct / 100 : pct)) : null,
+                resetAt: agQuota.resetAt || null,
+              },
+            };
+          })
+        : candidatePool;
+      const packed = selectAccountsBinPacked(enrichedPool, {
+        estimatedTokens: Number(options?.estimatedTokens) || 0,
+        preferredConnectionId,
+      });
+      connection = packed[0];
     } else if (strategy === "round-robin") {
       const stickyLimit = providerOverride.stickyRoundRobinLimit || settings.stickyRoundRobinLimit || 3;
 
