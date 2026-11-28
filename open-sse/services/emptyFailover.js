@@ -218,3 +218,514 @@ export function reconstructStream(head, reader, pendingRead = null) {
     },
   });
 }
+
+const CONTINUE_PROMPT = "Continue seamlessly from your partial response without repeating already emitted text.";
+const encoder = new TextEncoder();
+const SSE_DONE_FRAME = encoder.encode("data: [DONE]\n\n");
+
+export function extractTextFromSSELine(line) {
+  const parsed = parseSSELine(line.trimStart());
+  if (!parsed || parsed.done) return "";
+  if (typeof parsed.type === "string" && !Array.isArray(parsed.choices)) {
+    if (parsed.type === CLAUDE_EVENT.CONTENT_BLOCK_DELTA && parsed.delta?.type === CLAUDE_DELTA.TEXT) {
+      return typeof parsed.delta.text === "string" ? parsed.delta.text : "";
+    }
+    if (parsed.type === CLAUDE_EVENT.CONTENT_BLOCK_START && parsed.content_block?.type === CLAUDE_BLOCK.TEXT) {
+      return typeof parsed.content_block.text === "string" ? parsed.content_block.text : "";
+    }
+    if (parsed.type === RESPONSES_EVENT.OUTPUT_TEXT_DELTA) {
+      return typeof parsed.delta === "string" ? parsed.delta : "";
+    }
+    return "";
+  }
+  const delta = parsed.choices?.[0]?.delta;
+  if (!delta) return "";
+  if (typeof delta.content === "string") return delta.content;
+  if (typeof delta.output_text === "string") return delta.output_text;
+  return "";
+}
+
+export function buildContinuationBody(originalBody, partialText, { format = FORMATS.OPENAI } = {}) {
+  const body = structuredClone(originalBody || {});
+  if (format === "responses" || (format !== "gemini" && format !== FORMATS.CLAUDE && Array.isArray(body.input))) {
+    const baseInput = typeof body.input === "string"
+      ? [{ role: "user", content: body.input }]
+      : Array.isArray(body.input) ? body.input : [];
+    body.input = [
+      ...baseInput,
+      { role: "assistant", content: partialText },
+      { role: "user", content: CONTINUE_PROMPT },
+    ];
+    return body;
+  }
+  if (format === "gemini" || Array.isArray(body.contents) || Array.isArray(body.request?.contents)) {
+    const target = body.request && typeof body.request === "object" ? body.request : body;
+    const contents = Array.isArray(target.contents) ? target.contents : [];
+    target.contents = [
+      ...contents,
+      { role: "model", parts: [{ text: partialText }] },
+      { role: "user", parts: [{ text: CONTINUE_PROMPT }] },
+    ];
+    return body;
+  }
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  body.messages = [
+    ...messages,
+    { role: "assistant", content: partialText },
+    { role: "user", content: CONTINUE_PROMPT },
+  ];
+  return body;
+}
+
+function isTerminalSSELine(line) {
+  const trimmed = line.trimStart();
+  const parsed = parseSSELine(trimmed);
+  if (!parsed) return false;
+  if (parsed.done) return true;
+  if (parsed.type === "message_stop") return true;
+  return inspectSSELine(trimmed).finishReason !== null;
+}
+
+function isDoneSSELine(line) {
+  const parsed = parseSSELine(line.trimStart());
+  return Boolean(parsed?.done);
+}
+
+function rewriteSSELineText(line, newText) {
+  const parsed = parseSSELine(line.trimStart());
+  if (!parsed || parsed.done) return line;
+  if (typeof parsed.type === "string" && !Array.isArray(parsed.choices)) {
+    if (parsed.type === CLAUDE_EVENT.CONTENT_BLOCK_DELTA && parsed.delta?.type === CLAUDE_DELTA.TEXT) {
+      parsed.delta.text = newText;
+    } else if (parsed.type === CLAUDE_EVENT.CONTENT_BLOCK_START && parsed.content_block?.type === CLAUDE_BLOCK.TEXT) {
+      parsed.content_block.text = newText;
+    } else if (parsed.type === RESPONSES_EVENT.OUTPUT_TEXT_DELTA) {
+      parsed.delta = newText;
+    }
+  } else if (parsed.choices?.[0]?.delta) {
+    if (typeof parsed.choices[0].delta.content === "string") {
+      parsed.choices[0].delta.content = newText;
+    } else if (typeof parsed.choices[0].delta.output_text === "string") {
+      parsed.choices[0].delta.output_text = newText;
+    }
+  }
+  return `data: ${JSON.stringify(parsed)}`;
+}
+
+function findPrefixOverlap(accumulatedText, fallbackText) {
+  const maxLen = Math.min(accumulatedText.length, fallbackText.length);
+  for (let k = maxLen; k > 0; k--) {
+    if (accumulatedText.endsWith(fallbackText.slice(0, k))) return k;
+  }
+  return 0;
+}
+
+function hasPotentialOverlap(accumulatedText, fallbackText) {
+  if (!fallbackText || !accumulatedText) return false;
+  for (let i = 0; i < accumulatedText.length; i++) {
+    const suffix = accumulatedText.slice(i);
+    if (suffix.startsWith(fallbackText) || fallbackText.startsWith(suffix)) return true;
+  }
+  return false;
+}
+
+function emitTrimmedLines(lines, accumulatedText, fallbackText, controller) {
+  let overlapRemaining = findPrefixOverlap(accumulatedText, fallbackText);
+  for (const rawLine of lines) {
+    if (overlapRemaining > 0) {
+      const txt = extractTextFromSSELine(rawLine);
+      if (txt.length > 0) {
+        if (txt.length <= overlapRemaining) {
+          overlapRemaining -= txt.length;
+          continue;
+        }
+        const trimmed = txt.slice(overlapRemaining);
+        overlapRemaining = 0;
+        controller.enqueue(encoder.encode(`${rewriteSSELineText(rawLine, trimmed)}\n`));
+        continue;
+      }
+    }
+    if (rawLine.length > 0) {
+      controller.enqueue(encoder.encode(`${rawLine}\n`));
+    } else {
+      controller.enqueue(encoder.encode("\n"));
+    }
+  }
+}
+
+async function readWithOptionalTimeout(reader, timeoutMs) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return reader.read();
+  let timer = null;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Head wait timeout")), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function createStitchingStream(primaryResponse, { onMidStreamDrop, maxHeadWaitMs, signal } = {}) {
+  if (!primaryResponse?.body) return primaryResponse;
+
+  const reader = primaryResponse.body.getReader();
+  const decoder = new TextDecoder();
+  let fbReader = null;
+  let cancelled = false;
+  let accumulatedText = "";
+  let sawTerminal = false;
+  let sawDone = false;
+  let isClaudeStream = false;
+  let chunksEmitted = 0;
+  let textBuf = "";
+
+  const scanLineMeta = (line) => {
+    const trimmed = line.trimStart();
+    const parsed = parseSSELine(trimmed);
+    if (parsed && !parsed.done && typeof parsed.type === "string" && !Array.isArray(parsed.choices)) {
+      if (
+        parsed.type === CLAUDE_EVENT.MESSAGE_START ||
+        parsed.type === CLAUDE_EVENT.CONTENT_BLOCK_START ||
+        parsed.type === CLAUDE_EVENT.CONTENT_BLOCK_DELTA ||
+        parsed.type === CLAUDE_EVENT.MESSAGE_DELTA ||
+        parsed.type === "message_stop"
+      ) {
+        isClaudeStream = true;
+      }
+    }
+    accumulatedText += extractTextFromSSELine(line);
+    if (isTerminalSSELine(line)) sawTerminal = true;
+    if (isDoneSSELine(line)) sawDone = true;
+  };
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      const enqueueSafe = (bytes) => {
+        if (cancelled) return;
+        try { controller.enqueue(bytes); } catch {}
+      };
+      const closeSafe = () => {
+        if (cancelled) return;
+        try { controller.close(); } catch {}
+      };
+      const errorSafe = (err) => {
+        if (cancelled) return;
+        try { controller.error(err); } catch {}
+      };
+      const emitEndMarker = (alreadyDone) => {
+        if (alreadyDone || isClaudeStream) return;
+        enqueueSafe(SSE_DONE_FRAME);
+      };
+
+      let primaryError = null;
+      try {
+        while (!cancelled) {
+          if (signal?.aborted) throw signal.reason || new Error("Aborted");
+          const { done, value } = await readWithOptionalTimeout(
+            reader,
+            chunksEmitted === 0 ? maxHeadWaitMs : 0
+          );
+          if (done) {
+            if (textBuf) scanLineMeta(textBuf);
+            break;
+          }
+          chunksEmitted++;
+          textBuf += decoder.decode(value, { stream: true });
+          const lines = textBuf.split("\n");
+          textBuf = lines.pop();
+          for (const line of lines) scanLineMeta(line);
+          enqueueSafe(value);
+        }
+      } catch (err) {
+        primaryError = err;
+      }
+
+      if (cancelled) return;
+
+      const needsStitch = accumulatedText.length > 0 && (primaryError !== null || !sawTerminal);
+      if (!needsStitch) {
+        if (primaryError && accumulatedText.length === 0) {
+          errorSafe(primaryError);
+          return;
+        }
+        closeSafe();
+        return;
+      }
+
+      if (typeof onMidStreamDrop !== "function") {
+        emitEndMarker(sawDone);
+        closeSafe();
+        return;
+      }
+
+      let fallbackRes;
+      try {
+        fallbackRes = await onMidStreamDrop({ accumulatedText, chunksEmitted, error: primaryError });
+      } catch (err) {
+        const errPayload = `data: ${JSON.stringify({ error: { message: err?.message || "Mid-stream failover failed" } })}\n\n`;
+        enqueueSafe(encoder.encode(errPayload));
+        emitEndMarker(sawDone);
+        closeSafe();
+        return;
+      }
+
+      if (cancelled || !fallbackRes?.body) {
+        emitEndMarker(sawDone);
+        closeSafe();
+        return;
+      }
+
+      const fbCt = (fallbackRes.headers?.get?.("content-type") || "").toLowerCase();
+      if (fbCt && !fbCt.includes("text/event-stream") && !fbCt.includes("octet-stream")) {
+        try { await fallbackRes.body.cancel(); } catch {}
+        emitEndMarker(sawDone);
+        closeSafe();
+        return;
+      }
+
+      fbReader = fallbackRes.body.getReader();
+      const fbDecoder = new TextDecoder();
+      let fbBuf = "";
+      let bufferedLines = [];
+      let fbHeadText = "";
+      let overlapResolved = false;
+      let fbSawDone = sawDone;
+      const emitQueueController = { enqueue: enqueueSafe };
+
+      try {
+        while (!cancelled) {
+          if (signal?.aborted) {
+            try { await fbReader.cancel(signal.reason); } catch {}
+            throw signal.reason || new Error("Aborted");
+          }
+          const { done, value } = await fbReader.read();
+          if (done) {
+            if (fbBuf) {
+              if (isDoneSSELine(fbBuf)) fbSawDone = true;
+              if (!overlapResolved) {
+                bufferedLines.push(fbBuf);
+                fbHeadText += extractTextFromSSELine(fbBuf);
+              } else {
+                enqueueSafe(encoder.encode(`${fbBuf}\n`));
+              }
+              fbBuf = "";
+            }
+            if (!overlapResolved && bufferedLines.length > 0) {
+              emitTrimmedLines(bufferedLines, accumulatedText, fbHeadText, emitQueueController);
+              overlapResolved = true;
+            }
+            break;
+          }
+
+          if (overlapResolved) {
+            const chunkText = fbDecoder.decode(value, { stream: true });
+            for (const line of chunkText.split("\n")) {
+              if (isDoneSSELine(line)) fbSawDone = true;
+            }
+            enqueueSafe(value);
+            continue;
+          }
+
+          fbBuf += fbDecoder.decode(value, { stream: true });
+          const lines = fbBuf.split("\n");
+          fbBuf = lines.pop();
+          for (const line of lines) {
+            if (isDoneSSELine(line)) fbSawDone = true;
+            bufferedLines.push(line);
+            fbHeadText += extractTextFromSSELine(line);
+          }
+
+          if (
+            fbHeadText.length >= accumulatedText.length ||
+            (fbHeadText.length > 0 && !hasPotentialOverlap(accumulatedText, fbHeadText))
+          ) {
+            emitTrimmedLines(bufferedLines, accumulatedText, fbHeadText, emitQueueController);
+            if (fbBuf) {
+              enqueueSafe(encoder.encode(fbBuf));
+              fbBuf = "";
+            }
+            bufferedLines = [];
+            overlapResolved = true;
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          if (!overlapResolved && bufferedLines.length > 0) {
+            emitTrimmedLines(bufferedLines, accumulatedText, fbHeadText, emitQueueController);
+            if (fbBuf) {
+              enqueueSafe(encoder.encode(fbBuf));
+              fbBuf = "";
+            }
+          }
+          const errPayload = `data: ${JSON.stringify({ error: { message: err?.message || "Fallback stream interrupted" } })}\n\n`;
+          enqueueSafe(encoder.encode(errPayload));
+        }
+      } finally {
+        if (!cancelled) {
+          emitEndMarker(fbSawDone);
+          closeSafe();
+        }
+      }
+    },
+    cancel(reason) {
+      cancelled = true;
+      try { reader.cancel(reason).catch(() => {}); } catch {}
+      if (fbReader) {
+        try { fbReader.cancel(reason).catch(() => {}); } catch {}
+      }
+    },
+  });
+
+  return new Response(stream, {
+    status: primaryResponse.status,
+    statusText: primaryResponse.statusText,
+    headers: primaryResponse.headers,
+  });
+}
+
+function linkAbortSignal(controller, externalSignal) {
+  if (!externalSignal) return () => {};
+  if (externalSignal.aborted) {
+    controller.abort(externalSignal.reason);
+    return () => {};
+  }
+  const onAbort = () => controller.abort(externalSignal.reason);
+  externalSignal.addEventListener("abort", onAbort, { once: true });
+  return () => externalSignal.removeEventListener("abort", onAbort);
+}
+
+export async function raceHedgedCandidates({
+  models,
+  dispatchCandidate,
+  hedgeDelayMs = 450,
+  isSuccessResponse = (res) => Boolean(res?.ok),
+  signal,
+} = {}) {
+  if (!Array.isArray(models) || models.length === 0) {
+    return { ok: false, responses: [], errors: [], dispatchedCount: 0 };
+  }
+  if (signal?.aborted) {
+    return { ok: false, responses: [], errors: [signal.reason || new Error("Aborted")], dispatchedCount: 0 };
+  }
+
+  const responses = [];
+  const errors = [];
+  let dispatchedCount = 0;
+
+  if (models.length === 1) {
+    const ac = new AbortController();
+    const unlink = linkAbortSignal(ac, signal);
+    dispatchedCount = 1;
+    try {
+      const res = await dispatchCandidate(models[0], ac.signal);
+      if (isSuccessResponse(res)) {
+        return { ok: true, model: models[0], index: 0, response: res, dispatchedCount };
+      }
+      if (res) responses.push(res);
+    } catch (err) {
+      errors.push(err);
+    } finally {
+      unlink();
+    }
+    return { ok: false, responses, errors, dispatchedCount };
+  }
+
+  return new Promise((resolve) => {
+    const controllers = [new AbortController(), new AbortController()];
+    const unlinks = [
+      linkAbortSignal(controllers[0], signal),
+      linkAbortSignal(controllers[1], signal),
+    ];
+    let settled = false;
+    let backupStarted = false;
+    let hedgeTimer = null;
+    let pendingCount = 0;
+
+    const cleanupAll = () => {
+      if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
+      unlinks[0]();
+      unlinks[1]();
+    };
+
+    const cancelLoser = (loserIdx) => {
+      controllers[loserIdx].abort();
+    };
+
+    const checkAllFailed = () => {
+      if (!settled && backupStarted && pendingCount === 0) {
+        settled = true;
+        cleanupAll();
+        resolve({ ok: false, responses, errors, dispatchedCount });
+      }
+    };
+
+    const launch = (idx) => {
+      if (settled || signal?.aborted) {
+        if (signal?.aborted && !settled) {
+          settled = true;
+          cleanupAll();
+          errors.push(signal.reason || new Error("Aborted"));
+          resolve({ ok: false, responses, errors, dispatchedCount });
+        }
+        return;
+      }
+      dispatchedCount++;
+      pendingCount++;
+      let slotSettled = false;
+      const finishSlot = () => {
+        if (!slotSettled) {
+          slotSettled = true;
+          pendingCount--;
+        }
+      };
+      Promise.resolve()
+        .then(() => dispatchCandidate(models[idx], controllers[idx].signal))
+        .then((res) => {
+          finishSlot();
+          if (settled) {
+            res?.body?.cancel?.().catch(() => {});
+            return;
+          }
+          if (isSuccessResponse(res)) {
+            settled = true;
+            cleanupAll();
+            cancelLoser(idx === 0 ? 1 : 0);
+            resolve({ ok: true, model: models[idx], index: idx, response: res, dispatchedCount });
+            return;
+          }
+          if (res) responses.push(res);
+          if (idx === 0 && !backupStarted && !signal?.aborted) {
+            if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
+            backupStarted = true;
+            launch(1);
+            return;
+          }
+          checkAllFailed();
+        })
+        .catch((err) => {
+          finishSlot();
+          if (settled) return;
+          errors.push(err);
+          if (idx === 0 && !backupStarted && !signal?.aborted) {
+            if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
+            backupStarted = true;
+            launch(1);
+            return;
+          }
+          checkAllFailed();
+        });
+    };
+
+    launch(0);
+    hedgeTimer = setTimeout(() => {
+      hedgeTimer = null;
+      if (!settled && !backupStarted && !signal?.aborted) {
+        backupStarted = true;
+        launch(1);
+      }
+    }, Math.max(0, hedgeDelayMs));
+  });
+}

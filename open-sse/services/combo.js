@@ -7,7 +7,22 @@ import { unavailableResponse } from "../utils/error.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { parseModel } from "./model.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
-import { peekStreamForContent, reconstructStream, isNoRetryFinish } from "./emptyFailover.js";
+import {
+  peekStreamForContent,
+  reconstructStream,
+  isNoRetryFinish,
+  createStitchingStream,
+  buildContinuationBody,
+  raceHedgedCandidates,
+} from "./emptyFailover.js";
+import {
+  classifyTaskGravity,
+  detectSideChannelDownshift,
+  getGearboxUpshiftState,
+  recordGearboxOutcome,
+  selectGearboxModels,
+} from "./gearbox.js";
+import { FORMATS } from "../translator/formats.js";
 import {
   getStickyComboModel,
   setStickyComboModel,
@@ -446,6 +461,39 @@ export function isZeroContentResponse(data) {
  * @param {Function|null} [options.resolveSmartChoice=null] - Smart router resolver callback: (body, models) => Promise<{ choice, probabilities, confidence } | null>
  * @returns {Promise<Response>}
  */
+function detectContinuationFormat(body) {
+  if (Array.isArray(body?.input)) return "responses";
+  if (Array.isArray(body?.contents) || Array.isArray(body?.request?.contents)) return "gemini";
+  return FORMATS.OPENAI;
+}
+
+function attachMidStreamStitching({ response, body, remainingModels, handleSingleModel, streamStitching, clientSignal, log }) {
+  if (streamStitching === false || !Array.isArray(remainingModels) || remainingModels.length === 0) {
+    return response;
+  }
+  const format = detectContinuationFormat(body);
+  return createStitchingStream(response, {
+    signal: clientSignal,
+    onMidStreamDrop: async ({ accumulatedText }) => {
+      const contBody = buildContinuationBody(body, accumulatedText, { format });
+      for (const nextModel of remainingModels) {
+        const gate = peekComboModelCircuit(nextModel);
+        if (gate.skip) continue;
+        try {
+          const nextRes = await handleSingleModel(contBody, nextModel, clientSignal ? { signal: clientSignal } : undefined);
+          if (nextRes?.ok && nextRes.body) {
+            recordComboModelSuccess(nextModel);
+            return nextRes;
+          }
+        } catch (err) {
+          log?.warn?.("COMBO", `Mid-stream stitch candidate ${nextModel} failed: ${err?.message || err}`);
+        }
+      }
+      return null;
+    },
+  });
+}
+
 export async function handleComboChat({
   body,
   models,
@@ -456,6 +504,13 @@ export async function handleComboChat({
   comboStickyLimit = 1,
   autoSwitch = true,
   sessionId = null,
+  headers = null,
+  gearMarker = null,
+  gearboxAuto = false,
+  hedgedRacing = false,
+  hedgeDelayMs = 450,
+  streamStitching = true,
+  clientSignal = null,
   smartPolicy = "smart",
   sessionSticky = true,
   confidenceThreshold = 0.8,
@@ -500,7 +555,7 @@ export async function handleComboChat({
             // Task changed with high confidence: switch model and update session
             rotatedModels = orderModelsByChoice(models, smartResult);
             log.info("COMBO", `smart-router [smart-switch] task changed → switched from ${activeStickyModel} to ${newChoice} (confidence: ${conf} >= ${switchThreshold})`);
-            if (sessionId) {
+            if (sessionId && !smartResult?.downshifted) {
               setStickyComboModel(comboName, sessionId, newChoice);
               activeStickyModel = newChoice;
             }
@@ -529,7 +584,7 @@ export async function handleComboChat({
           } else {
             rotatedModels = orderModelsByChoice(models, smartResult);
             log.info("COMBO", `smart-router selected ${smartResult.choice} (confidence: ${conf ?? "N/A"})`);
-            if (!isPerTurn && sessionId) {
+            if (!isPerTurn && sessionId && !smartResult?.downshifted) {
               setStickyComboModel(comboName, sessionId, smartResult.choice);
               activeStickyModel = smartResult.choice;
             }
@@ -557,10 +612,129 @@ export async function handleComboChat({
       rotatedModels = reordered;
     }
   }
-  
+
+  const upshiftState = sessionId ? getGearboxUpshiftState(sessionId) : null;
+  const sideChannel = detectSideChannelDownshift(body, headers);
+  const explicitGear = gearMarker || headers?.get?.("x-9r-gear") || headers?.["x-9r-gear"] || headers?.["X-9R-Gear"] || null;
+  if (gearboxAuto || explicitGear || sideChannel.downshifted || (upshiftState && upshiftState.upshiftSteps > 0)) {
+    const gravity = classifyTaskGravity({ body, headers, modelMarker: gearMarker, sessionId });
+    rotatedModels = selectGearboxModels({
+      models: rotatedModels,
+      level: gravity.level,
+      stickyModel: activeStickyModel,
+      preferDownshift: gravity.downshifted,
+    });
+    log.info("COMBO", `gearbox [${gravity.level}] (${gravity.reason}) → ${rotatedModels[0]}`);
+  }
+
   const circuitChecks = rotatedModels.map((m) => ({ m, c: peekComboModelCircuit(m) }));
   const activeModels = circuitChecks.filter((x) => !x.c.skip).map((x) => x.m);
-  const candidateModels = activeModels.length > 0 ? activeModels : rotatedModels;
+  let candidateModels = activeModels.length > 0 ? activeModels : rotatedModels;
+
+  if (hedgedRacing && candidateModels.length >= 2) {
+    const hedgedPair = candidateModels.slice(0, 2);
+    const racedModels = [];
+    const race = await raceHedgedCandidates({
+      models: hedgedPair,
+      hedgeDelayMs,
+      signal: clientSignal,
+      dispatchCandidate: (m, sig) => {
+        racedModels.push(m);
+        return handleSingleModel(body, m, { signal: sig });
+      },
+      isSuccessResponse: (res) => Boolean(res?.ok),
+    });
+    const racedSet = new Set(racedModels);
+    const tailModels = candidateModels.filter((m) => !racedSet.has(m));
+    if (race.ok && race.response) {
+      let racePeeked = null;
+      try {
+        racePeeked = await peekComboResponse(race.response, log);
+      } catch {
+        racePeeked = null;
+      }
+      if (!racePeeked) {
+        const contentType = race.response.headers?.get?.("content-type") || "";
+        let raceZeroContent = false;
+        if (candidateModels.length > 1 && contentType.includes("application/json")) {
+          try {
+            const peekBody = await race.response.clone().json();
+            raceZeroContent = isZeroContentResponse(peekBody);
+          } catch {}
+        }
+        if (!raceZeroContent) {
+          recordComboModelSuccess(race.model);
+          if (sessionId) recordGearboxOutcome({ sessionId, success: true });
+          return race.response;
+        }
+        race.response.body?.cancel?.().catch(() => {});
+      } else if (racePeeked.outcome === "content") {
+        recordComboModelSuccess(race.model);
+        if (sessionId) recordGearboxOutcome({ sessionId, success: true });
+        return attachMidStreamStitching({
+          response: racePeeked.response,
+          body,
+          remainingModels: tailModels,
+          handleSingleModel,
+          streamStitching,
+          clientSignal,
+          log,
+        });
+      } else if (isNoRetryFinish(racePeeked.finishReason) || tailModels.length === 0) {
+        if (sessionId && !isNoRetryFinish(racePeeked.finishReason)) {
+          recordGearboxOutcome({ sessionId, success: false, emptyOutput: true, errorType: racePeeked.finishReason || "no-content" });
+        }
+        return racePeeked.response;
+      } else {
+        racePeeked.response.body?.cancel?.().catch(() => {});
+      }
+    } else if (Array.isArray(race.responses) && race.responses.length > 0) {
+      let nonFallbackRes = null;
+      for (let rIdx = 0; rIdx < race.responses.length; rIdx++) {
+        const failRes = race.responses[rIdx];
+        const failModel = racedModels[rIdx] || hedgedPair[rIdx];
+        if (!failRes) continue;
+        let errText = failRes.statusText || "";
+        try {
+          const eb = await failRes.clone().json();
+          errText = eb?.error?.message || eb?.error || eb?.message || errText;
+        } catch {}
+        if (typeof errText !== "string") {
+          try { errText = JSON.stringify(errText); } catch { errText = String(errText); }
+        }
+        const { provider } = parseModel(failModel);
+        const { shouldFallback, requestScoped } = checkFallbackError(failRes.status, errText, 0, provider);
+        if (failRes.status >= 500 || failRes.status === 429 || failRes.status === 408 || failRes.status === 0 || (shouldFallback && failRes.status !== 400 && failRes.status !== 401 && failRes.status !== 403)) {
+          recordComboModelFailure(failModel);
+        }
+        if (!shouldFallback && !requestScoped && !nonFallbackRes) {
+          nonFallbackRes = failRes;
+        } else if (tailModels.length === 0 && !nonFallbackRes) {
+          nonFallbackRes = failRes;
+        } else {
+          failRes.body?.cancel?.().catch(() => {});
+        }
+      }
+      if (nonFallbackRes && (tailModels.length === 0 || !checkFallbackError(nonFallbackRes.status, "", 0, "").shouldFallback)) {
+        if (sessionId) recordGearboxOutcome({ sessionId, success: false, errorType: String(nonFallbackRes.status) });
+        for (const extraRes of race.responses) {
+          if (extraRes && extraRes !== nonFallbackRes) extraRes.body?.cancel?.().catch(() => {});
+        }
+        return nonFallbackRes;
+      }
+    }
+    if (sessionId) {
+      recordGearboxOutcome({ sessionId, success: false, errorType: race.errors?.[0]?.message || "hedged-failed" });
+    }
+    if (tailModels.length === 0) {
+      const msg = race.errors?.[0]?.message || "All combo models unavailable";
+      return new Response(JSON.stringify({ error: { message: msg } }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    candidateModels = tailModels;
+  }
 
   let lastError = null;
   let earliestRetryAfter = null;
@@ -579,7 +753,9 @@ export async function handleComboChat({
     log.info("COMBO", `Trying model ${i + 1}/${candidateModels.length}: ${modelStr}`);
 
     try {
-      const result = await handleSingleModel(body, modelStr);
+      const result = clientSignal
+        ? await handleSingleModel(body, modelStr, { signal: clientSignal })
+        : await handleSingleModel(body, modelStr);
 
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
       // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
@@ -626,6 +802,7 @@ export async function handleComboChat({
           }
 
           recordComboModelSuccess(modelStr);
+          if (sessionId && i === 0) recordGearboxOutcome({ sessionId, success: true });
           circuitSettled = true;
           log.info("COMBO", `Model ${modelStr} succeeded`);
           return result;
@@ -633,9 +810,18 @@ export async function handleComboChat({
 
         if (peeked.outcome === "content") {
           recordComboModelSuccess(modelStr);
+          if (sessionId && i === 0) recordGearboxOutcome({ sessionId, success: true });
           circuitSettled = true;
           log.info("COMBO", `Model ${modelStr} succeeded${peeked.timedOut ? " (peek deadline; committed)" : ""}`);
-          return peeked.response;
+          return attachMidStreamStitching({
+            response: peeked.response,
+            body,
+            remainingModels: candidateModels.slice(i + 1),
+            handleSingleModel,
+            streamStitching,
+            clientSignal,
+            log,
+          });
         }
 
         // Empty generation. Fall through to the next candidate unless this is a legitimately
@@ -644,11 +830,17 @@ export async function handleComboChat({
         const reasonLabel = peeked.finishReason || "no-content";
         const isLast = i === candidateModels.length - 1;
         if (isNoRetryFinish(peeked.finishReason) || isLast) {
+          if (sessionId && !isNoRetryFinish(peeked.finishReason)) {
+            recordGearboxOutcome({ sessionId, success: false, emptyOutput: true, errorType: reasonLabel });
+          }
           log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — ${isNoRetryFinish(peeked.finishReason) ? "no-retry class" : "last candidate"}, returning as-is`);
           return peeked.response;
         }
 
         log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — falling through to next candidate`);
+        if (sessionId && i === 0) {
+          recordGearboxOutcome({ sessionId, success: false, emptyOutput: true, errorType: reasonLabel });
+        }
         if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
           clearStickyComboSession(comboName, sessionId);
         }
@@ -731,6 +923,9 @@ export async function handleComboChat({
       // Fallback to next model
       lastError = errorText || String(result.status);
       if (!lastStatus) lastStatus = result.status;
+      if (sessionId && i === 0) {
+        recordGearboxOutcome({ sessionId, success: false, errorType: String(result.status || lastError) });
+      }
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
     } catch (error) {
       recordComboModelFailure(modelStr);
@@ -740,6 +935,9 @@ export async function handleComboChat({
       }
       lastError = error.message || String(error);
       if (!lastStatus) lastStatus = 500;
+      if (sessionId && i === 0) {
+        recordGearboxOutcome({ sessionId, success: false, errorType: lastError });
+      }
       log.warn("COMBO", `Model ${modelStr} threw error, trying next`, { error: lastError });
     } finally {
       if (probeAcquired && !circuitSettled) {

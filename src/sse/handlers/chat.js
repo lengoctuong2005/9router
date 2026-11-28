@@ -42,10 +42,12 @@ import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity, createChronosTraceContext } from "open-sse/utils/sessionManager.js";
+import { extractTextFromSSELine } from "open-sse/services/emptyFailover.js";
+import { pushRingTokens } from "open-sse/services/runtimeSteering.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
-import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
+import { parseModelMarkers } from "open-sse/utils/modelMarkers.js";
 import { normalizeClaudeCodePayload } from "open-sse/services/claudeAntigravityWrapper.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
@@ -101,8 +103,8 @@ export async function handleChat(request, clientRawRequest = null) {
   // Claude Code marks a 1M-context request as `<model>[1m]`; the marker matches
   // no combo, alias or provider/model pair, so it must not reach resolution.
   // The capability travels in the anthropic-beta header, forwarded as-is.
-  const { model: modelStr, contextMarker } = stripModelContextMarker(body.model);
-  if (contextMarker) body.model = modelStr;
+  const { model: modelStr, contextMarker, gearMarker, smartMarker } = parseModelMarkers(body.model);
+  if (contextMarker || gearMarker || smartMarker) body.model = modelStr;
 
   const session = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
   const sessionId = session?.sessionId || null;
@@ -278,11 +280,56 @@ export async function handleChat(request, clientRawRequest = null) {
       .catch(() => {});
   }
 
+  const tapResponseRingBuffer = (res) => {
+    if (!sessionId || !res?.body || typeof res.body.pipeThrough !== "function") return res;
+    const ct = (res.headers?.get?.("content-type") || "").toLowerCase();
+    if (!ct.includes("text/event-stream")) return res;
+    const decoder = new TextDecoder();
+    let lineBuf = "";
+    let batchText = "";
+    const transform = new TransformStream({
+      transform(chunk, controller) {
+        controller.enqueue(chunk);
+        try {
+          lineBuf += decoder.decode(chunk, { stream: true });
+          const lines = lineBuf.split("\n");
+          lineBuf = lines.pop() || "";
+          for (const line of lines) {
+            const delta = extractTextFromSSELine(line);
+            if (delta) batchText += delta;
+          }
+          if (batchText.length >= 256 || (batchText.length >= 64 && /\s$/.test(batchText))) {
+            pushRingTokens(sessionId, batchText, { role: "assistant" });
+            batchText = "";
+          }
+        } catch {}
+      },
+      flush() {
+        try {
+          if (lineBuf) {
+            const delta = extractTextFromSSELine(lineBuf);
+            if (delta) batchText += delta;
+          }
+          if (batchText) {
+            pushRingTokens(sessionId, batchText, { role: "assistant" });
+            batchText = "";
+          }
+        } catch {}
+      },
+    });
+    return new Response(res.body.pipeThrough(transform), {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    });
+  };
+
   const finalizeBudgetResponse = (res) => {
-    if (!budgetReservationId) return res;
+    const tapped = tapResponseRingBuffer(res);
+    if (!budgetReservationId) return tapped;
     const id = budgetReservationId;
     budgetReservationId = null;
-    return attachSlotToResponse(res, () => reconcileBudgetSlot(id, 0, { recordSpend: false }));
+    return attachSlotToResponse(tapped, () => reconcileBudgetSlot(id, 0, { recordSpend: false }));
   };
 
   try {
@@ -318,28 +365,38 @@ export async function handleChat(request, clientRawRequest = null) {
 
       const comboStickyLimit = settings.comboStickyRoundRobinLimit;
       const comboCfg = comboStrategies[effectiveModelStr] || {};
-      log.info("CHAT", `Combo "${effectiveModelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
+      const activeComboStrategy = smartMarker && comboStrategy !== "fusion" ? "smart" : comboStrategy;
+      log.info("CHAT", `Combo "${effectiveModelStr}" with ${augmentedModels.length} models (strategy: ${activeComboStrategy}, sticky: ${comboStickyLimit})`);
       return finalizeBudgetResponse(await handleComboChat({
         body,
         models: augmentedModels,
         handleSingleModel: withCapacityAdapterStripping(
-          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+          (b, m, opts) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, opts),
           adapterAdded
         ),
         log,
         comboName: effectiveModelStr,
-        comboStrategy,
+        comboStrategy: activeComboStrategy,
         comboStickyLimit,
         sessionId,
+        headers: clientRawRequest?.headers,
+        gearMarker,
+        hedgedRacing: Boolean(comboCfg.hedgedRacing),
+        hedgeDelayMs: Number.isFinite(Number(comboCfg.hedgeDelayMs)) ? Number(comboCfg.hedgeDelayMs) : 450,
+        streamStitching: comboCfg.streamStitching !== false,
+        clientSignal: request?.signal || null,
         smartPolicy: comboCfg.smartPolicy || "smart",
         sessionSticky: comboCfg.sessionSticky !== false,
         confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
-        resolveSmartChoice: comboStrategy === "smart"
+        resolveSmartChoice: activeComboStrategy === "smart"
           ? (b, m) => resolveSmartChoice({
               body: b,
               models: m,
               routerModel: comboCfg.routerModel,
               log,
+              headers: clientRawRequest?.headers,
+              sessionId,
+              gearMarker,
             })
           : null,
       }));
@@ -374,7 +431,7 @@ export async function handleChat(request, clientRawRequest = null) {
 /**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, singleOpts = null) {
   const modelInfo = await getModelInfo(modelStr);
 
   // If provider is null, this might be a combo name - check and handle
@@ -420,7 +477,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         body,
         models: augmentedModels,
         handleSingleModel: withCapacityAdapterStripping(
-          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+          (b, m, opts) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, opts),
           adapterAdded
         ),
         log,
@@ -428,6 +485,11 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         comboStrategy,
         comboStickyLimit,
         sessionId: nestedSessionId,
+        headers: clientRawRequest?.headers,
+        hedgedRacing: Boolean(comboCfg.hedgedRacing),
+        hedgeDelayMs: Number.isFinite(Number(comboCfg.hedgeDelayMs)) ? Number(comboCfg.hedgeDelayMs) : 450,
+        streamStitching: comboCfg.streamStitching !== false,
+        clientSignal: request?.signal || null,
         smartPolicy: comboCfg.smartPolicy || "smart",
         sessionSticky: comboCfg.sessionSticky !== false,
         confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
@@ -437,6 +499,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
               models: m,
               routerModel: comboCfg.routerModel,
               log,
+              headers: clientRawRequest?.headers,
+              sessionId: nestedSessionId,
             })
           : null,
       });
@@ -574,6 +638,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         onPxpipeEvent: appendPxpipeEvent,
         providerThinking,
         providerOverrides: (chatSettings.providerOverrides || {})[provider] || null,
+        settings: chatSettings,
+        signal: singleOpts?.signal || request?.signal || null,
         sourceFormatOverride: request?.url ? detectFormatByEndpoint(new URL(request.url).pathname, body) : null,
         onCredentialsRefreshed: async (newCreds) => {
           await updateProviderCredentials(credentials.connectionId, {
