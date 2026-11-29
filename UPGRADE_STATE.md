@@ -1,6 +1,6 @@
 # UPGRADE_STATE.md - 9Router vNext (feat/9router-vnext)
 
-Overall status: **HARD FREEZE VERIFIED, DEPLOYING**. The 5-item Hard Freeze checklist (`requestDetailsRepo` singleton shutdown registry, `v3` `commandHash + cwd` shell 2FA + retention pruning, atomic retry/settlement/stream-error/dead-PID budget lifecycle, `release-snapshot.mjs` `busy_timeout`, and positive prompt catalog retention) is verified across isolated JS/Rust suites, standalone build, staging `--3proc` smoke, and online pre-deploy snapshot `/tmp/9router-release-snapshots/pre-deploy-20261129T1018Z`. See [UPGRADE_REPORT.md](UPGRADE_REPORT.md) for verified results and accepted operational limits.
+Overall status: **DEPLOYED & VERIFIED (HARD FREEZE COMPLETE)**. Commit `a6f4297` resolved all 5 Hard Freeze blockers (`requestDetailsRepo` singleton shutdown registry, `v3` `commandHash + cwd` shell 2FA + retention pruning, atomic retry/settlement/stream-error/dead-PID budget lifecycle, `release-snapshot.mjs` `busy_timeout`, and positive prompt catalog retention). Pre-deploy online snapshot `/tmp/9router-release-snapshots/pre-deploy-20261129T1018Z` passed synthetic restore (`4,721` files, `quick_check=ok`, `86` `providerConnections`, `5` `combos`), and live `9router.service` restarted with verified artifact parity, `doctor` 12/0/0, and `chaos` 5/5. See [UPGRADE_REPORT.md](UPGRADE_REPORT.md) for verified results and accepted operational limits.
 
 | Current gate | Status | Evidence |
 |---|---|---|
@@ -9,7 +9,7 @@ Overall status: **HARD FREEZE VERIFIED, DEPLOYING**. The 5-item Hard Freeze chec
 | Cross-process budget & settlement lifecycle | Verified | `hard-budget-enforcement.test.js` + `p1-atomic-budget.test.js` PASS (retry renewal, `$0` release, cross-day guard, stream cancel/error, TTL/dead-PID reap, 7d prune). |
 | Standalone build & staging smoke | Verified | 80 MB `cli/app` (`cli-build-artifacts.test.js` 8/8 PASS); staging `--3proc` `health` 200, `models` 200, unauth 401; `doctor` 11/1/0, `chaos` 5/5. |
 | Pre-deploy online snapshot & restore | Verified | `/tmp/9router-release-snapshots/pre-deploy-20261129T1018Z` (`4,721` entries, `quick_check=ok`, `0600`, `86` `providerConnections`, `5` `combos`). |
-| Live production deploy | Pending | Executing clean commit, atomic artifact deploy, `systemctl --user restart 9router.service`, and post-deploy verification. |
+| Live production deploy | Verified | `9router.service` active (`163.7M` RSS), `BUILD_ID` `2zIWwI7qFGExUyiWX4Wtc` + hooks parity confirmed, `/api/health` `200`, `/v1/models` `200` (`188`), `/dashboard/prompts` `200`, `data.sqlite` `quick_check=ok` (`86`/`5`), `doctor` `12/0/0`, `chaos` `5/5`. |
 
 | ID | Hạng mục | Trạng thái | Commit Hash | Bằng chứng Test |
 |---|---|---|---|---|

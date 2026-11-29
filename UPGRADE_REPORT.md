@@ -1,10 +1,10 @@
 # UPGRADE_REPORT.md - 9Router vNext (`feat/9router-vnext`)
 
-## Current status: pre-deploy verified, ready to deploy
+## Current status: deployed and post-deploy verified (`feat/9router-vnext`)
 
 The worktree prompt catalog contains 145 imported prompt bodies from four sources, seven operator prompts and nine curated entries. The remaining sources are references or exclusions, and the catalog records that the corpus is incomplete. Tests verify import counts, dispositions and safety boundaries; they do not prove all prompt content is safe. The Grok Bot Wallpaper prompt requests a local-only display without automatic collection or external transmission of bot activity and routines. The Homecloud prompt requires review and explicit approval before acting on external instructions or transferring private data. The catalog remains untrusted content, and prompt text does not enforce OS-level network restrictions on an executing agent.
 
-### Hard Freeze Verification (Pre-Deploy)
+### Hard Freeze Verification and Live Deployment (`2026-11-29`, commit `a6f4297`)
 
 - **Shutdown Listener Lifecycle (`requestDetailsRepo.js`):** Replaced unbounded `process.on` accumulation with a `globalThis[Symbol.for("9router.requestDetailsRepo.shutdownRegistry")]` singleton and `process.prependListener` (`beforeExit`, `SIGINT`, `SIGTERM`, `exit`) paired with synchronous and asynchronous drain guards so Vitest module reloads emit zero `MaxListenersExceededWarning` while still flushing pending SQLite batches before adapter teardown. Verified across 6 consecutive dynamic reloads in [tests/unit/p2-causal-ledger.test.js](tests/unit/p2-causal-ledger.test.js).
 - **Shell 2FA Command + Cwd Binding (`taintGuard.js`, `shellGuard.js`, routes, hooks):** Upgraded OOB approval signatures to `"9router-oob-approval-v3"` binding `commandHash` and ancestor-resolved canonical `cwd`, while keeping `v2` compatibility for target-only non-shell approvals and rejecting `v2` downgrades, modified commands, wrong or relative `cwd`, and symlink repointing. Extended `command` wire limit to 16 KB across [src/app/api/security/taint/route.js](src/app/api/security/taint/route.js), [src/app/api/native-agents/route.js](src/app/api/native-agents/route.js), [scripts/agent-board-hook.py](scripts/agent-board-hook.py), and [rust/agent-board-hook/src/bin/9router-agent-hook.rs](rust/agent-board-hook/src/bin/9router-agent-hook.rs). Added `pruneClosedSecurityRecords` to clear expired or consumed challenges and aged non-tainted rows while preserving active taint and canary records.
@@ -16,6 +16,13 @@ The worktree prompt catalog contains 145 imported prompt bodies from four source
   - Static checks: `eslint` `0` errors/warnings on changed JS, `git diff --check` clean, `safety_guard.py --scan-file` exit `0` across changed targets.
   - Standalone build (`node cli/scripts/build-cli.js`): **80 MB** `cli/app` built cleanly; `cli-build-artifacts.test.js` **8/8 PASS**.
   - Isolated staging (`HOME`/`DATA_DIR` in `/tmp`, `--3proc` on `127.0.0.1:20299` + control `20399`): `/api/health` `200`, `/v1/models` `200`, unauthenticated `/v1/chat/completions`, `/api/native-prompts/catalog`, and `/api/security/taint` all `401`; staging `doctor --json` **11 pass / 1 warn / 0 fail**; staging `chaos --json` **5/5 PASS**.
+- **Live Deploy & Post-Deploy Verification (`9router.service`, `127.0.0.1:20128`):**
+  - Atomically deployed `cli/app`, `cli/src`, `cli/cli.js`, `cli/scripts/build-cli.js`, `cli/package.json` into `/home/tuong/.nvm/versions/node/v24.19.0/lib/node_modules/9router` (previous install preserved as `*.bak-predeploy-20261129-101933`) and deployed `agent-board-hook.py` + `9router-agent-hook` into `~/.local/share/9router/agent-board/` and `~/.local/bin/9router-agent-hook`.
+  - Binary/manifest parity confirmed via `cmp -s`: `.next-cli-build/BUILD_ID` (`2zIWwI7qFGExUyiWX4Wtc`), `routes-manifest.json`, `server.js`, `cli.js`, `agent-board-hook.py`, and both installed `9router-agent-hook` copies match the repo build.
+  - `systemctl --user restart 9router.service` active (running, `163.7M` RSS), `/api/health` `200` (`{"ok":true}`), `/v1/models` `200` (`188` models), `/dashboard/prompts` `200`, `/api/native-prompts/catalog?view=presets` `200` (`5` presets), `POST /api/security/taint` without Origin `403`, unauthenticated `/v1/chat/completions` (`{}`) `400` (`requireLogin: false`, `requireApiKey: false` on local loopback config).
+  - Live `~/.9router/db/data.sqlite`: `PRAGMA quick_check = ok`, mode `0600`, `86` `providerConnections`, `5` `combos`.
+  - Live `9router doctor --json`: **12 pass, 0 warn, 0 fail** (`node:sqlite`, `4/4` DBs `quick_check=ok`, `145` encrypted / `0` plaintext credentials, `8/8` sensitive paths restricted, `2/2` ContextForge endpoints healthy, `5/5` CLI configs aligned on `20128`).
+  - Isolated `9router chaos --json` (temp `HOME`/`DATA_DIR`): **5/5 PASS** (`empty-sse`, `429-cooldown`, `mid-stream-drop`, `taint-guard`, `sqlite-check`).
 
 ### Accepted Threat Model / Operational Limits
 
