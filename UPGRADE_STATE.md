@@ -1,6 +1,6 @@
 # UPGRADE_STATE.md - 9Router vNext (feat/9router-vnext)
 
-Overall status: **DEPLOYED & VERIFIED (HARD FREEZE COMPLETE)**. Commit `a6f4297` resolved all 5 Hard Freeze blockers (`requestDetailsRepo` singleton shutdown registry, `v3` `commandHash + cwd` shell 2FA + retention pruning, atomic retry/settlement/stream-error/dead-PID budget lifecycle, `release-snapshot.mjs` `busy_timeout`, and positive prompt catalog retention). Pre-deploy online snapshot `/tmp/9router-release-snapshots/pre-deploy-20261129T1018Z` passed synthetic restore (`4,721` files, `quick_check=ok`, `86` `providerConnections`, `5` `combos`), and live `9router.service` restarted with verified artifact parity, `doctor` 12/0/0, and `chaos` 5/5. See [UPGRADE_REPORT.md](UPGRADE_REPORT.md) for verified results and accepted operational limits.
+Overall status: **DEPLOYED & VERIFIED (HARD FREEZE COMPLETE)**. Commit `a6f4297` resolved all 5 Hard Freeze blockers (`requestDetailsRepo` singleton shutdown registry, `v3` `commandHash + cwd` shell 2FA + retention pruning, atomic retry/settlement/stream-error/dead-PID budget lifecycle, `release-snapshot.mjs` `busy_timeout`, and positive prompt catalog retention). Durable pre-deploy online snapshot `/home/tuong/.9router/backups/release-snapshots/pre-deploy-20261129T1018Z` passed verification and synthetic restore (`4,721` files, `0700`/`0600`, `quick_check=ok`, `86` `providerConnections`, `5` `combos`), and live `9router.service` restarted on loopback `127.0.0.1:20128` with verified artifact parity, `doctor` 12/0/0, and `chaos` 5/5. See [UPGRADE_REPORT.md](UPGRADE_REPORT.md) for verified results and accepted operational limits.
 
 | Current gate | Status | Evidence |
 |---|---|---|
@@ -8,8 +8,8 @@ Overall status: **DEPLOYED & VERIFIED (HARD FREEZE COMPLETE)**. Commit `a6f4297`
 | Python and Rust hook enforcement + v3 OOB | Verified in isolation | Real hook subprocesses + `oob-approval.test.js` + `p4-taint-canary-2fa.test.js` 43/43 PASS; 70/70 Rust tests PASS. Same-UID isolation remains an accepted operational limit. |
 | Cross-process budget & settlement lifecycle | Verified | `hard-budget-enforcement.test.js` + `p1-atomic-budget.test.js` PASS (retry renewal, `$0` release, cross-day guard, stream cancel/error, TTL/dead-PID reap, 7d prune). |
 | Standalone build & staging smoke | Verified | 80 MB `cli/app` (`cli-build-artifacts.test.js` 8/8 PASS); staging `--3proc` `health` 200, `models` 200, unauth 401; `doctor` 11/1/0, `chaos` 5/5. |
-| Pre-deploy online snapshot & restore | Verified | `/tmp/9router-release-snapshots/pre-deploy-20261129T1018Z` (`4,721` entries, `quick_check=ok`, `0600`, `86` `providerConnections`, `5` `combos`). |
-| Live production deploy | Verified | `9router.service` active (`163.7M` RSS), `BUILD_ID` `2zIWwI7qFGExUyiWX4Wtc` + hooks parity confirmed, `/api/health` `200`, `/v1/models` `200` (`188`), `/dashboard/prompts` `200`, `data.sqlite` `quick_check=ok` (`86`/`5`), `doctor` `12/0/0`, `chaos` `5/5`. |
+| Pre-deploy online snapshot & restore | Verified | `/home/tuong/.9router/backups/release-snapshots/pre-deploy-20261129T1018Z` (`4,721` entries, `0700`/`0600`, `quick_check=ok`, `86` `providerConnections`, `5` `combos`). |
+| Live production deploy | Verified | `9router.service` active on `127.0.0.1:20128` (no Tailscale Serve/Funnel, 7/7 `POST` spoof probes `403`), `BUILD_ID` `2zIWwI7qFGExUyiWX4Wtc` + hooks parity confirmed, `/api/health` `200`, `/v1/models` `200` (`188`), `data.sqlite` `quick_check=ok` (`86`/`5`), `doctor` `12/0/0`, `chaos` `5/5`. |
 
 | ID | Hạng mục | Trạng thái | Commit Hash | Bằng chứng Test |
 |---|---|---|---|---|

@@ -325,7 +325,7 @@ export async function createReleaseSnapshot(options = {}) {
   assertSafeVersion(version);
 
   const snapshotRoot = path.resolve(
-    options.snapshotRoot || path.join(os.tmpdir(), "9router-release-snapshots")
+    options.snapshotRoot || path.join(homeDir, ".local", "share", "9router", "release-snapshots")
   );
   const bundleDir = path.join(snapshotRoot, version);
 
