@@ -672,11 +672,13 @@ export async function handleComboChat({
     const racedSet = new Set(racedModels);
     const tailModels = candidateModels.filter((m) => !racedSet.has(m));
     if (race.ok && race.response) {
-      let racePeeked = null;
-      try {
-        racePeeked = await peekComboResponse(race.response, log);
-      } catch {
-        racePeeked = null;
+      let racePeeked = race.peeked ? { ...race.peeked, response: race.response } : null;
+      if (!racePeeked) {
+        try {
+          racePeeked = await peekComboResponse(race.response, log);
+        } catch {
+          racePeeked = null;
+        }
       }
       if (!racePeeked) {
         const contentType = race.response.headers?.get?.("content-type") || "";
@@ -727,9 +729,16 @@ export async function handleComboChat({
         if (typeof errText !== "string") {
           try { errText = JSON.stringify(errText); } catch { errText = String(errText); }
         }
+        const isBudgetDenied = failRes.headers?.get?.("x-9r-budget-denied") === "1";
+        if (isBudgetDenied && failRes.status === 503) {
+          for (const extraRes of race.responses) {
+            if (extraRes && extraRes !== failRes) extraRes.body?.cancel?.().catch(() => {});
+          }
+          return failRes;
+        }
         const { provider } = parseModel(failModel);
         const { shouldFallback, requestScoped } = checkFallbackError(failRes.status, errText, 0, provider);
-        if (failRes.status >= 500 || failRes.status === 429 || failRes.status === 408 || failRes.status === 0 || (shouldFallback && failRes.status !== 400 && failRes.status !== 401 && failRes.status !== 403)) {
+        if (!isBudgetDenied && (failRes.status >= 500 || failRes.status === 429 || failRes.status === 408 || failRes.status === 0 || (shouldFallback && failRes.status !== 400 && failRes.status !== 401 && failRes.status !== 403))) {
           recordComboModelFailure(failModel);
         }
         if (!shouldFallback && !requestScoped && !nonFallbackRes) {
@@ -746,6 +755,9 @@ export async function handleComboChat({
           if (extraRes && extraRes !== nonFallbackRes) extraRes.body?.cancel?.().catch(() => {});
         }
         return nonFallbackRes;
+      }
+      for (const extraRes of race.responses) {
+        extraRes?.body?.cancel?.().catch(() => {});
       }
     }
     if (sessionId) {
@@ -902,12 +914,16 @@ export async function handleComboChat({
         try { errorText = JSON.stringify(errorText); } catch { errorText = String(errorText); }
       }
 
-      // Check if should fallback to next model
+      const isBudgetDenied = result.headers?.get?.("x-9r-budget-denied") === "1";
+      if (isBudgetDenied && result.status === 503) {
+        return result;
+      }
+
       const { provider } = parseModel(modelStr);
       const { shouldFallback, cooldownMs, requestScoped } = checkFallbackError(result.status, errorText, 0, provider);
 
       const isClientAuthOrBadRequest = result.status === 400 || result.status === 401 || result.status === 403;
-      const isUpstreamOutage = result.status >= 500 || result.status === 429 || result.status === 408 || result.status === 0 || (!isClientAuthOrBadRequest && shouldFallback);
+      const isUpstreamOutage = !isBudgetDenied && (result.status >= 500 || result.status === 429 || result.status === 408 || result.status === 0 || (!isClientAuthOrBadRequest && shouldFallback));
       if (isUpstreamOutage) {
         recordComboModelFailure(modelStr);
         circuitSettled = true;

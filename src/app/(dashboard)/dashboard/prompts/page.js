@@ -4,6 +4,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { useRouter, useSearchParams } from "next/navigation";
 import { Badge, Button, Card } from "@/shared/components";
 import { cn } from "@/shared/utils/cn";
+import WebPromptLibrary from "./WebPromptLibrary";
 
 const ENDPOINT = "/api/native-prompts";
 const DEFAULT_CLIENTS = ["claude-code", "hermes", "gemini-cli", "api"];
@@ -495,6 +496,8 @@ function PromptVaultContent() {
           </div>
         )}
       </Card>
+
+      <WebPromptLibrary />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         <Card padding="md" className="lg:col-span-4 space-y-3 min-w-0">

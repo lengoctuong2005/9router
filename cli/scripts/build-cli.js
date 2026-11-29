@@ -6,7 +6,6 @@ const { execSync } = require("child_process");
 
 const cliDir = path.resolve(__dirname, "..");
 const appDir = path.resolve(cliDir, "..");
-const rootDir = path.resolve(appDir, "..");
 const cliAppDir = process.env.NINEROUTER_CLI_APP_DIR || path.join(cliDir, "app");
 const buildHomeDir = path.join(cliDir, ".build-home");
 const buildDistDirName = ".next-cli-build";
@@ -182,6 +181,29 @@ function assertDeepSeekPowFiles(cliAppDir) {
   }
 }
 
+function ensureModuleInBundle(pkg, { appDir, cliAppDir, requiredFile } = {}) {
+  const dest = path.join(cliAppDir, "node_modules", pkg);
+  if (fs.existsSync(requiredFile ? path.join(dest, requiredFile) : dest)) {
+    console.log(`✅ ${pkg} already bundled`);
+    return;
+  }
+  const candidates = [path.join(appDir, "node_modules", pkg), path.join(path.dirname(appDir), "node_modules", pkg)];
+  const src = candidates.find((p) => fs.existsSync(requiredFile ? path.join(p, requiredFile) : p));
+  if (requiredFile) {
+    if (!src) throw new Error(`Required ${pkg} runtime file not found: ${requiredFile}`);
+    if (!fs.existsSync(dest)) copyRecursive(src, dest);
+    const target = path.join(dest, requiredFile);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(path.join(src, requiredFile), target);
+  } else if (src) {
+    copyRecursive(src, dest);
+  } else {
+    console.warn(`⚠️  ${pkg} not found locally`);
+    return;
+  }
+  console.log(`✅ Bundled ${pkg}`);
+}
+
 function buildCliPackage() {
   console.log("📦 Building 9Router CLI package with Next.js...\n");
 
@@ -266,30 +288,11 @@ function buildCliPackage() {
   // Windows EBUSY during global CLI updates. node:sqlite (Node ≥22.5) is also
   // available as a no-install middle tier.
   console.log("3️⃣ c Configuring SQLite drivers...");
-  function ensureModuleInBundle(pkg) {
-    const dest = path.join(cliAppDir, "node_modules", pkg);
-    if (fs.existsSync(dest)) {
-      console.log(`✅ ${pkg} already bundled`);
-      return;
-    }
-    const candidates = [
-      path.join(appDir, "node_modules", pkg),
-      path.join(rootDir, "node_modules", pkg),
-    ];
-    const src = candidates.find((p) => fs.existsSync(p));
-    if (!src) {
-      console.warn(`⚠️  ${pkg} not found locally — bundle will rely on node:sqlite or runtime install`);
-      return;
-    }
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    copyRecursive(src, dest);
-    console.log(`✅ Bundled ${pkg}`);
-  }
-  ensureModuleInBundle("sql.js");
+  ensureModuleInBundle("sql.js", { appDir, cliAppDir, requiredFile: "dist/sql-wasm.wasm" });
   // `open` is external (see serverExternalPackages in next.config.mjs), so it must exist in
   // the bundle's node_modules or every importer throws MODULE_NOT_FOUND at runtime. Output
   // tracing normally copies it; this is the same belt-and-braces guard used for sql.js.
-  ensureModuleInBundle("open");
+  ensureModuleInBundle("open", { appDir, cliAppDir });
   const betterDir = path.join(cliAppDir, "node_modules", "better-sqlite3");
   if (fs.existsSync(betterDir)) {
     fs.rmSync(betterDir, { recursive: true, force: true });
@@ -437,6 +440,7 @@ module.exports = {
   assertRequiredApiArtifacts,
   copyDeepSeekPowFiles,
   copyStandaloneBuild,
+  ensureModuleInBundle,
   mergeServerArtifacts,
 };
 

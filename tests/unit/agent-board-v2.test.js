@@ -291,10 +291,12 @@ describe("agentBoard v2", () => {
     await registerAgent({ sessionId: "s-audit", harness: "claude", cwd: repoDir, projectRoot: repoDir, now: 1000 });
     await addClaims("s-audit", [path.join(repoDir, "x.js")], { now: 1000 });
     await forceReleaseClaims("s-audit", "moderator", { now: 2000 });
-    await recordAudit({ action: "override", actor: "human", sessionId: "s-audit", projectRoot: repoDir, details: { cmd: "rm x.js" }, ts: 3000 });
+    await recordAudit({ action: "override", actor: "human", sessionId: "s-audit", projectRoot: repoDir, details: { cmd: "rm x.js", cookie: "synthetic-cookie-value", nested: { authorization: "synthetic-auth-value" } }, ts: 3000 });
 
     const audits = await listAudit({ projectRoot: repoDir });
     expect(audits.map((a) => a.action)).toEqual(["override", "force_release", "settings_change"]);
+    expect(audits[0].details_json).not.toContain("synthetic-cookie-value");
+    expect(audits[0].details_json).not.toContain("synthetic-auth-value");
     const exportedAudit = await exportAudit({ projectRoot: repoDir });
     expect(exportedAudit.count).toBe(3);
   });

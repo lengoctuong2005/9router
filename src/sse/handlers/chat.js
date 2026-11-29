@@ -25,10 +25,17 @@ import {
 import { getSettings } from "@/lib/localDb";
 import {
   reserveBudgetSlot,
+  renewBudgetReservation,
   reconcileBudgetSlot,
   checkRunawayGuard,
   parseSessionBudgetHeader,
+  hasAnyBudgetCap,
+  estimateWorstCaseCostUsd,
 } from "@/lib/budget/atomicBudget.js";
+import { getPricingForModel } from "@/lib/db/repos/pricingRepo.js";
+import { calculateCostFromTokens } from "open-sse/providers/pricing.js";
+import { canonicalizeUsage } from "open-sse/utils/usageTracking.js";
+import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
@@ -41,7 +48,7 @@ import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActi
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
-import { resolveSessionIdentity, createChronosTraceContext } from "open-sse/utils/sessionManager.js";
+import { resolveSessionIdentity, createChronosTraceContext, extractClientSessionId } from "open-sse/utils/sessionManager.js";
 import { extractTextFromSSELine } from "open-sse/services/emptyFailover.js";
 import { pushRingTokens, estimateTokens } from "open-sse/services/runtimeSteering.js";
 import { getRuntimeDriftOverride, probeModelCapabilityDrift } from "@/lib/modelCatalog/driftProbe.js";
@@ -64,6 +71,167 @@ import {
   releaseCircuitProbe,
   resolveAccountConcurrencyLimit,
 } from "../services/accountConcurrency.js";
+
+function extractUsageFromPayload(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const u = payload.usage || payload.response?.usage || payload.message?.usage;
+  if (u && typeof u === "object") {
+    if (u.input_tokens !== undefined || u.output_tokens !== undefined) {
+      return {
+        prompt_tokens: u.input_tokens || 0,
+        completion_tokens: u.output_tokens || 0,
+        cached_tokens: u.cached_tokens ?? u.input_tokens_details?.cached_tokens,
+        cache_read_input_tokens: u.cache_read_input_tokens,
+        cache_creation_input_tokens: u.cache_creation_input_tokens,
+        reasoning_tokens: u.reasoning_tokens ?? u.output_tokens_details?.reasoning_tokens,
+      };
+    }
+    if (u.prompt_tokens !== undefined || u.completion_tokens !== undefined) {
+      return {
+        prompt_tokens: u.prompt_tokens || 0,
+        completion_tokens: u.completion_tokens || 0,
+        cached_tokens: u.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens,
+        reasoning_tokens: u.reasoning_tokens ?? u.completion_tokens_details?.reasoning_tokens,
+      };
+    }
+  }
+  const um = payload.usageMetadata || payload.response?.usageMetadata;
+  if (um) {
+    return {
+      prompt_tokens: um.promptTokenCount || 0,
+      completion_tokens: um.candidatesTokenCount || 0,
+      cached_tokens: um.cachedContentTokenCount || 0,
+      reasoning_tokens: um.thoughtsTokenCount || 0,
+    };
+  }
+  return null;
+}
+
+function mergeUsageSnapshots(prev, next) {
+  if (!next) return prev;
+  if (!prev) return { ...next };
+  const merged = { ...prev };
+  for (const key of [
+    "prompt_tokens",
+    "completion_tokens",
+    "cached_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "reasoning_tokens",
+  ]) {
+    if (next[key] !== undefined && next[key] !== null) {
+      merged[key] = Math.max(Number(merged[key] || 0), Number(next[key] || 0));
+    }
+  }
+  return merged;
+}
+
+function budgetDeniedResponse(status, message) {
+  return errorResponse(status, message, { "x-9r-budget-denied": "1" });
+}
+
+async function attachBudgetSettlementToResponse(response, reservationId, pricing) {
+  if (!reservationId || !response) return response;
+  const ct = (response.headers?.get?.("content-type") || "").toLowerCase();
+  if (ct.includes("text/event-stream") && response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let lineBuf = "";
+    let lastUsage = null;
+    let settled = false;
+    const settleOnce = () => {
+      if (settled) return;
+      settled = true;
+      if (!lastUsage) return;
+      try {
+        const normalized = canonicalizeUsage(lastUsage) || lastUsage;
+        const actualCost = calculateCostFromTokens(normalized, pricing);
+        reconcileBudgetSlot(reservationId, actualCost, { recordSpend: true });
+      } catch (e) {
+        log.warn("BUDGET", `Budget settlement failed; retaining hold ${reservationId}: ${e.message}`);
+      }
+    };
+    const scanText = (text) => {
+      lineBuf += text;
+      const lines = lineBuf.split("\n");
+      lineBuf = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const raw = line.slice(5).trim();
+        if (!raw || raw === "[DONE]") continue;
+        try {
+          const parsed = JSON.parse(raw);
+          const u = extractUsageFromPayload(parsed);
+          if (u) lastUsage = mergeUsageSnapshots(lastUsage, u);
+        } catch {}
+      }
+    };
+    const wrappedBody = new ReadableStream({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            if (lineBuf) scanText("\n");
+            settleOnce();
+            controller.close();
+            return;
+          }
+          scanText(decoder.decode(value, { stream: true }));
+          controller.enqueue(value);
+        } catch (err) {
+          if (!settled) {
+            settled = true;
+            if (lastUsage) {
+              try {
+                const normalized = canonicalizeUsage(lastUsage) || lastUsage;
+                const actualCost = calculateCostFromTokens(normalized, pricing);
+                reconcileBudgetSlot(reservationId, actualCost, { recordSpend: true });
+              } catch {
+                try { reconcileBudgetSlot(reservationId, 0, { recordSpend: false }); } catch {}
+              }
+            } else {
+              try { reconcileBudgetSlot(reservationId, 0, { recordSpend: false }); } catch {}
+            }
+          }
+          controller.error(err);
+        }
+      },
+      async cancel(reason) {
+        if (!settled) {
+          settled = true;
+          if (lastUsage) {
+            try {
+              const normalized = canonicalizeUsage(lastUsage) || lastUsage;
+              const actualCost = calculateCostFromTokens(normalized, pricing);
+              reconcileBudgetSlot(reservationId, actualCost, { recordSpend: true });
+            } catch {}
+          }
+        }
+        await reader.cancel(reason);
+      },
+    });
+    return new Response(wrappedBody, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  }
+
+  if (typeof response.clone === "function") {
+    try {
+      const data = await response.clone().json();
+      const usage = extractUsageFromPayload(data);
+      if (usage) {
+        const normalized = canonicalizeUsage(usage) || usage;
+        const actualCost = calculateCostFromTokens(normalized, pricing);
+        reconcileBudgetSlot(reservationId, actualCost, { recordSpend: true });
+      }
+    } catch (e) {
+      log.warn("BUDGET", `Budget settlement failed or unresolved; retaining hold ${reservationId}: ${e.message}`);
+    }
+  }
+  return response;
+}
 
 function computeSessionStickyKey(request, body, apiKey) {
   const h = request?.headers;
@@ -163,7 +331,6 @@ export async function handleChat(request, clientRawRequest = null) {
   if (bypassResponse) return bypassResponse.response || bypassResponse;
 
   let effectiveModelStr = modelStr;
-  let budgetReservationId = null;
 
   async function resolveGuardFallback(fallbackRaw, reasonLabel) {
     const fallbackCombo = typeof fallbackRaw === "string" ? fallbackRaw.trim() : "";
@@ -175,7 +342,7 @@ export async function handleChat(request, clientRawRequest = null) {
       const isValidFallback = fallbackCombo.includes("/") || Boolean(await getComboModels(fallbackCombo));
       if (!isValidFallback) {
         log.warn("BUDGET", `${reasonLabel}, invalid fallback "${fallbackCombo}", rejecting "${effectiveModelStr}"`);
-        return errorResponse(HTTP_STATUS.RATE_LIMITED, reasonLabel);
+        return budgetDeniedResponse(HTTP_STATUS.RATE_LIMITED, reasonLabel);
       }
       const fallbackDenied = await enforceKeyAccess(keyAccess, fallbackCombo);
       if (fallbackDenied) return fallbackDenied;
@@ -185,7 +352,7 @@ export async function handleChat(request, clientRawRequest = null) {
       return null;
     }
     log.warn("BUDGET", `${reasonLabel}, rejecting "${effectiveModelStr}"`);
-    return errorResponse(HTTP_STATUS.RATE_LIMITED, reasonLabel);
+    return budgetDeniedResponse(HTTP_STATUS.RATE_LIMITED, reasonLabel);
   }
 
   const runaway = checkRunawayGuard({ settings, apiKey, sessionId, body });
@@ -198,48 +365,41 @@ export async function handleChat(request, clientRawRequest = null) {
     if (blocked) return blocked;
   }
 
-  try {
-    const reqHeaders = request?.headers || clientRawRequest?.headers;
-    const hasBudgetCap =
-      Number(settings.dailyBudgetUsd) > 0 ||
-      Number(settings.perKeyDailyBudgetUsd ?? settings.perKeyBudgetUsd) > 0 ||
-      Number(settings.sessionBudgetUsd) > 0 ||
-      parseSessionBudgetHeader(reqHeaders) > 0;
-    const estimatedCostUsd = hasBudgetCap
-      ? (Number(settings.budgetSlotEstUsd) > 0 ? Number(settings.budgetSlotEstUsd) : 0.002)
-      : 0;
-    const reservation = await reserveBudgetSlot({
-      settings,
-      apiKey,
-      sessionId,
-      headers: reqHeaders,
-      estimatedCostUsd,
-    });
-    if (!reservation.allowed) {
-      const budgetReason = `${reservation.layer} budget limit exceeded ($${reservation.spent.toFixed(4)} / $${reservation.effectiveCap.toFixed(4)})`;
+  const reqHeaders = request?.headers || clientRawRequest?.headers;
+  const hasBudgetCap = hasAnyBudgetCap(settings, reqHeaders);
+  if (hasBudgetCap) {
+    let preCheck;
+    try {
+      preCheck = await reserveBudgetSlot({
+        settings,
+        apiKey,
+        sessionId,
+        headers: reqHeaders,
+        estimatedCostUsd: 0,
+      });
+    } catch (e) {
+      log.warn("BUDGET", `Atomic budget check failed: ${e.message}`);
+      return budgetDeniedResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, `Budget reservation failed: ${e.message}`);
+    }
+    if (!preCheck.allowed) {
+      const budgetReason = `${preCheck.layer} budget limit exceeded ($${preCheck.spent.toFixed(4)} / $${preCheck.effectiveCap.toFixed(4)})`;
       const blocked = await resolveGuardFallback(settings.dailyBudgetFallbackCombo, budgetReason);
       if (blocked) return blocked;
-    } else {
-      budgetReservationId = reservation.reservationId;
+    } else if (preCheck.reservationId) {
+      try {
+        reconcileBudgetSlot(preCheck.reservationId, 0, { recordSpend: false });
+      } catch (e) {
+        log.warn("BUDGET", `Failed to release budget pre-check: ${e.message}`);
+      }
     }
-  } catch (e) {
-    log.warn("BUDGET", `Atomic budget check failed: ${e.message}`);
   }
-
-  const releaseBudgetReservation = () => {
-    if (!budgetReservationId) return;
-    const id = budgetReservationId;
-    budgetReservationId = null;
-    reconcileBudgetSlot(id, 0, { recordSpend: false });
-  };
 
   const requiredCapabilities = detectRequiredCapabilities(body);
 
   const hasUserMsg = Array.isArray(body?.messages)
     ? body.messages.some((m) => m?.role === "user")
     : Array.isArray(body?.input) && body.input.some((m) => m?.role === "user");
-  const legacyVaultTurn = hasUserMsg && Array.isArray(body?.messages);
-  if (chronosTrace || legacyVaultTurn) {
+  if (chronosTrace) {
     const uaLower = userAgent.toLowerCase();
     const isHookCapturedClient = uaLower.includes("claude-cli") || uaLower.includes("claude-code") || uaLower.includes("gemini-cli");
     const clientSource = isHookCapturedClient
@@ -247,11 +407,9 @@ export async function handleChat(request, clientRawRequest = null) {
       : (uaLower.includes("hermes")
         ? "hermes"
         : (request?.headers?.get("x-title") || userAgent || "api").slice(0, 64));
-    const rawSession = session?.source === "header" || session?.source === "body"
-      ? String(sessionId || "").replace(/^(?:claude|antigravity):/, "")
-      : "";
+    const rawSession = (extractClientSessionId(clientRawRequest?.headers, body) || "").replace(/^(?:claude|antigravity):/, "");
     const lookupSessionId = rawSession || (!isHookCapturedClient ? computeSessionStickyKey(request, body, apiKey) : "");
-    const allowContentCapture = legacyVaultTurn || (chronosTrace && process.env.CHRONOS_CAPTURE_PROMPTS === "1");
+    const allowContentCapture = process.env.CHRONOS_CAPTURE_PROMPTS === "1";
 
     import("@/lib/prompts/promptVault.js")
       .then((m) => {
@@ -265,10 +423,9 @@ export async function handleChat(request, clientRawRequest = null) {
             traceId: chronosTrace?.traceId || null,
             causalParentId: chronosTrace?.causalParentId || null,
           });
-        } else if (chronosTrace && hasUserMsg && lookupSessionId) {
+        } else if (hasUserMsg && lookupSessionId) {
           turnMeta = m.findExistingPromptTurn?.({ sessionId: lookupSessionId, body });
         }
-        if (!chronosTrace) return;
         m.recordChronosCorrelation?.({
           traceId: chronosTrace.traceId,
           sessionId: turnMeta?.sessionId || lookupSessionId || sessionId || null,
@@ -284,14 +441,27 @@ export async function handleChat(request, clientRawRequest = null) {
   }
 
   const tapResponseRingBuffer = (res) => {
-    if (!sessionId || !res?.body || typeof res.body.pipeThrough !== "function") return res;
+    if (!sessionId || !res?.body || typeof res.body.getReader !== "function") return res;
     const ct = (res.headers?.get?.("content-type") || "").toLowerCase();
     if (!ct.includes("text/event-stream")) return res;
     const decoder = new TextDecoder();
     let lineBuf = "";
     let batchText = "";
-    const transform = new TransformStream({
-      transform(chunk, controller) {
+    const reader = res.body.getReader();
+    const tappedBody = new ReadableStream({
+      async pull(controller) {
+        const { done, value: chunk } = await reader.read();
+        if (done) {
+          try {
+            if (lineBuf) {
+              const delta = extractTextFromSSELine(lineBuf);
+              if (delta) batchText += delta;
+            }
+            if (batchText) pushRingTokens(sessionId, batchText, { role: "assistant" });
+          } catch {}
+          controller.close();
+          return;
+        }
         controller.enqueue(chunk);
         try {
           lineBuf += decoder.decode(chunk, { stream: true });
@@ -307,153 +477,133 @@ export async function handleChat(request, clientRawRequest = null) {
           }
         } catch {}
       },
-      flush() {
-        try {
-          if (lineBuf) {
-            const delta = extractTextFromSSELine(lineBuf);
-            if (delta) batchText += delta;
-          }
-          if (batchText) {
-            pushRingTokens(sessionId, batchText, { role: "assistant" });
-            batchText = "";
-          }
-        } catch {}
+      async cancel(reason) {
+        await reader.cancel(reason);
       },
     });
-    return new Response(res.body.pipeThrough(transform), {
+    return new Response(tappedBody, {
       status: res.status,
       statusText: res.statusText,
       headers: res.headers,
     });
   };
 
-  const finalizeBudgetResponse = (res) => {
-    const tapped = tapResponseRingBuffer(res);
-    if (!budgetReservationId) return tapped;
-    const id = budgetReservationId;
-    budgetReservationId = null;
-    return attachSlotToResponse(tapped, () => reconcileBudgetSlot(id, 0, { recordSpend: false }));
-  };
+  // Check if model is a combo (has multiple models with fallback)
+  const comboModels = await getComboModels(effectiveModelStr);
+  if (comboModels) {
+    const weightedComboModels = await applyChronosComboWeights(comboModels);
+    const comboStrategies = settings.comboStrategies || {};
+    const comboSpecificStrategy = comboStrategies[effectiveModelStr]?.fallbackStrategy;
+    const comboStrategy = comboSpecificStrategy || settings.comboStrategy || "fallback";
+    const augmentedModels = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter(weightedComboModels, requiredCapabilities, settings), weightedComboModels);
+    const adapterAdded = augmentedModels.filter((m) => !weightedComboModels.includes(m));
 
-  try {
-    // Check if model is a combo (has multiple models with fallback)
-    const comboModels = await getComboModels(effectiveModelStr);
-    if (comboModels) {
-      const weightedComboModels = await applyChronosComboWeights(comboModels);
-      const comboStrategies = settings.comboStrategies || {};
-      const comboSpecificStrategy = comboStrategies[effectiveModelStr]?.fallbackStrategy;
-      const comboStrategy = comboSpecificStrategy || settings.comboStrategy || "fallback";
-      const augmentedModels = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter(weightedComboModels, requiredCapabilities, settings), weightedComboModels);
-      const adapterAdded = augmentedModels.filter((m) => !weightedComboModels.includes(m));
-
-      if (comboStrategy === "fusion-agentic") {
-        const comboCfg = comboStrategies[effectiveModelStr] || {};
-        log.info("CHAT", `Combo "${effectiveModelStr}" with ${weightedComboModels.length} models (strategy: fusion-agentic)`);
-        return finalizeBudgetResponse(await handleFusionAgenticChat({
-          body,
-          models: weightedComboModels,
-          handleSingleModel: (b, m, isPanel, meta) => {
-            let cleanRawReq = clientRawRequest;
-            if (isPanel && clientRawRequest) {
-              const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-              cleanRawReq = { ...clientRawRequest, body: cleanBody };
-            }
-            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, meta);
-          },
-          log,
-          comboName: effectiveModelStr,
-          judgeModel: comboCfg.judgeModel,
-          repoRoot: comboCfg.repoRoot || null,
-          worktreeBaseDir: comboCfg.worktreeBaseDir || null,
-          tuning: comboCfg.fusionTuning,
-        }));
-      }
-
-      if (comboStrategy === "fusion") {
-        log.info("CHAT", `Combo "${effectiveModelStr}" with ${weightedComboModels.length} models (strategy: fusion)`);
-        return finalizeBudgetResponse(await handleFusionChat({
-          body,
-          models: weightedComboModels,
-          handleSingleModel: (b, m, isPanel) => {
-            let cleanRawReq = clientRawRequest;
-            if (isPanel && clientRawRequest) {
-              const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-              cleanRawReq = { ...clientRawRequest, body: cleanBody };
-            }
-            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
-          },
-          log,
-          comboName: effectiveModelStr,
-          judgeModel: comboStrategies[effectiveModelStr]?.judgeModel,
-          tuning: comboStrategies[effectiveModelStr]?.fusionTuning,
-        }));
-      }
-
-      const comboStickyLimit = settings.comboStickyRoundRobinLimit;
+    if (comboStrategy === "fusion-agentic") {
       const comboCfg = comboStrategies[effectiveModelStr] || {};
-      const activeComboStrategy = smartMarker && comboStrategy !== "fusion" ? "smart" : comboStrategy;
-      log.info("CHAT", `Combo "${effectiveModelStr}" with ${augmentedModels.length} models (strategy: ${activeComboStrategy}, sticky: ${comboStickyLimit})`);
-      return finalizeBudgetResponse(await handleComboChat({
+      log.info("CHAT", `Combo "${effectiveModelStr}" with ${weightedComboModels.length} models (strategy: fusion-agentic)`);
+      return tapResponseRingBuffer(await handleFusionAgenticChat({
         body,
-        models: augmentedModels,
-        handleSingleModel: withCapacityAdapterStripping(
-          (b, m, opts) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, opts),
-          adapterAdded
-        ),
+        models: weightedComboModels,
+        handleSingleModel: (b, m, isPanel, meta) => {
+          let cleanRawReq = clientRawRequest;
+          if (isPanel && clientRawRequest) {
+            const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
+            cleanRawReq = { ...clientRawRequest, body: cleanBody };
+          }
+          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, meta);
+        },
         log,
         comboName: effectiveModelStr,
-        comboStrategy: activeComboStrategy,
-        comboStickyLimit,
-        sessionId,
-        headers: clientRawRequest?.headers,
-        gearMarker,
-        hedgedRacing: Boolean(comboCfg.hedgedRacing),
-        hedgeDelayMs: Number.isFinite(Number(comboCfg.hedgeDelayMs)) ? Number(comboCfg.hedgeDelayMs) : 450,
-        streamStitching: comboCfg.streamStitching !== false,
-        clientSignal: request?.signal || null,
-        smartPolicy: comboCfg.smartPolicy || "smart",
-        sessionSticky: comboCfg.sessionSticky !== false,
-        confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
-        enableDedupCache: Boolean(comboCfg.enableDedupCache),
-        cacheScope: apiKey || sessionId || "local",
-        resolveSmartChoice: activeComboStrategy === "smart"
-          ? (b, m) => resolveSmartChoice({
-              body: b,
-              models: m,
-              routerModel: comboCfg.routerModel,
-              log,
-              headers: clientRawRequest?.headers,
-              sessionId,
-              gearMarker,
-            })
-          : null,
+        judgeModel: comboCfg.judgeModel,
+        repoRoot: comboCfg.repoRoot || null,
+        worktreeBaseDir: comboCfg.worktreeBaseDir || null,
+        tuning: comboCfg.fusionTuning,
       }));
     }
 
-    // Single model request — may still switch to a capacity-adapter model if the
-    // target lacks a capability the request needs (e.g. no vision, request has an image).
-    const soloAugmented = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter([effectiveModelStr], requiredCapabilities, settings), [effectiveModelStr]);
-    if (soloAugmented.length > 1) {
-      const adapterAdded = soloAugmented.filter((m) => m !== effectiveModelStr);
-      log.info("CHAT", `Capacity adapter for [${[...requiredCapabilities].join(",")}] on "${effectiveModelStr}" → trying ${soloAugmented.join(", ")}`);
-      return finalizeBudgetResponse(await handleComboChat({
+    if (comboStrategy === "fusion") {
+      log.info("CHAT", `Combo "${effectiveModelStr}" with ${weightedComboModels.length} models (strategy: fusion)`);
+      return tapResponseRingBuffer(await handleFusionChat({
         body,
-        models: soloAugmented,
-        handleSingleModel: withCapacityAdapterStripping(
-          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
-          adapterAdded
-        ),
+        models: weightedComboModels,
+        handleSingleModel: (b, m, isPanel) => {
+          let cleanRawReq = clientRawRequest;
+          if (isPanel && clientRawRequest) {
+            const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
+            cleanRawReq = { ...clientRawRequest, body: cleanBody };
+          }
+          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
+        },
         log,
         comboName: effectiveModelStr,
-        comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings)
+        judgeModel: comboStrategies[effectiveModelStr]?.judgeModel,
+        tuning: comboStrategies[effectiveModelStr]?.fusionTuning,
       }));
     }
 
-    return finalizeBudgetResponse(await handleSingleModelChat(body, effectiveModelStr, clientRawRequest, request, apiKey, effectiveModelStr === modelStr && contextMarker ? `${effectiveModelStr.slice(effectiveModelStr.indexOf("/") + 1)}[${contextMarker}]` : null));
-  } catch (err) {
-    releaseBudgetReservation();
-    throw err;
+    const comboStickyLimit = settings.comboStickyRoundRobinLimit;
+    const comboCfg = comboStrategies[effectiveModelStr] || {};
+    const activeComboStrategy = smartMarker && comboStrategy !== "fusion" ? "smart" : comboStrategy;
+    log.info("CHAT", `Combo "${effectiveModelStr}" with ${augmentedModels.length} models (strategy: ${activeComboStrategy}, sticky: ${comboStickyLimit})`);
+    return tapResponseRingBuffer(await handleComboChat({
+      body,
+      models: augmentedModels,
+      handleSingleModel: withCapacityAdapterStripping(
+        (b, m, opts) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, opts),
+        adapterAdded
+      ),
+      log,
+      comboName: effectiveModelStr,
+      comboStrategy: activeComboStrategy,
+      comboStickyLimit,
+      sessionId,
+      headers: clientRawRequest?.headers,
+      gearMarker,
+      hedgedRacing: Boolean(comboCfg.hedgedRacing),
+      hedgeDelayMs: Number.isFinite(Number(comboCfg.hedgeDelayMs)) ? Number(comboCfg.hedgeDelayMs) : 450,
+      streamStitching: comboCfg.streamStitching !== false,
+      clientSignal: request?.signal || null,
+      smartPolicy: comboCfg.smartPolicy || "smart",
+      sessionSticky: comboCfg.sessionSticky !== false,
+      confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
+      enableDedupCache: Boolean(comboCfg.enableDedupCache),
+      cacheScope: apiKey || sessionId || "local",
+      resolveSmartChoice: activeComboStrategy === "smart"
+        ? (b, m) => resolveSmartChoice({
+            body: b,
+            models: m,
+            routerModel: comboCfg.routerModel,
+            log,
+            headers: clientRawRequest?.headers,
+            sessionId,
+            gearMarker,
+            settings,
+            apiKey,
+          })
+        : null,
+    }));
   }
+
+  // Single model request — may still switch to a capacity-adapter model if the
+  // target lacks a capability the request needs (e.g. no vision, request has an image).
+  const soloAugmented = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter([effectiveModelStr], requiredCapabilities, settings), [effectiveModelStr]);
+  if (soloAugmented.length > 1) {
+    const adapterAdded = soloAugmented.filter((m) => m !== effectiveModelStr);
+    log.info("CHAT", `Capacity adapter for [${[...requiredCapabilities].join(",")}] on "${effectiveModelStr}" → trying ${soloAugmented.join(", ")}`);
+    return tapResponseRingBuffer(await handleComboChat({
+      body,
+      models: soloAugmented,
+      handleSingleModel: withCapacityAdapterStripping(
+        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        adapterAdded
+      ),
+      log,
+      comboName: effectiveModelStr,
+      comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings)
+    }));
+  }
+
+  return tapResponseRingBuffer(await handleSingleModelChat(body, effectiveModelStr, clientRawRequest, request, apiKey, effectiveModelStr === modelStr && contextMarker ? `${effectiveModelStr.slice(effectiveModelStr.indexOf("/") + 1)}[${contextMarker}]` : null));
 }
 
 /**
@@ -554,6 +704,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
               log,
               headers: clientRawRequest?.headers,
               sessionId: nestedSessionId,
+              settings: chatSettings,
+              apiKey,
             })
           : null,
       });
@@ -601,8 +753,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       estimatedTokens,
     });
 
-    // All accounts unavailable
-    if (!credentials || credentials.allRateLimited) {
+    const alreadyExcluded = Boolean(
+      credentials?.connectionId && excludeConnectionIds.has(credentials.connectionId)
+    );
+    if (!credentials || credentials.allRateLimited || alreadyExcluded) {
       if (credentials?.allRateLimited) {
         const errorMsg = lastError || credentials.lastError || "Unavailable";
         const status = HTTP_STATUS.SERVICE_UNAVAILABLE;
@@ -632,9 +786,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       continue;
     }
 
+    const effectiveAccountLimit = chatSettings?.adaptiveAccountConcurrency
+      ? getEffectiveAccountLimit(credentials.connectionId, chatSettings)
+      : resolveAccountConcurrencyLimit(chatSettings);
     const accountSlot = acquireAccountSlot(
       credentials.connectionId,
-      getEffectiveAccountLimit(credentials.connectionId, chatSettings)
+      effectiveAccountLimit
     );
     if (!accountSlot.acquired) {
       if (circuit.halfOpen) releaseCircuitProbe(circuitKey);
@@ -648,10 +805,63 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     let slotHandedOff = false;
     let circuitSettled = false;
+    let attemptReservationId = null;
+    let attemptPricing = null;
+    let budgetHandedOff = false;
     let refreshedCredentials;
     let result;
     const attemptStart = Date.now();
     try {
+      const reqHeaders = clientRawRequest?.headers || request?.headers;
+      const resolvedSessionId = clientRawRequest?.sessionId
+        || resolveSessionIdentity({ headers: reqHeaders, body })?.sessionId
+        || null;
+      const hasBudgetCap = hasAnyBudgetCap(chatSettings, reqHeaders);
+      let attemptCostEst = 0;
+      if (hasBudgetCap) {
+        let capabilities;
+        try {
+          attemptPricing = await getPricingForModel(provider, model);
+          capabilities = getCapabilitiesForModel(provider, model);
+        } catch (err) {
+          log.warn("BUDGET", `Cost source lookup failed for ${provider}/${model}: ${err.message}`);
+          return budgetDeniedResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, `Unable to verify cost bounds for ${provider}/${model}`);
+        }
+        const costBound = estimateWorstCaseCostUsd({
+          provider,
+          model,
+          body,
+          pricing: attemptPricing,
+          capabilities,
+          settings: chatSettings,
+        });
+        if (!costBound.ok) {
+          log.warn("BUDGET", `Refusing capped request for ${provider}/${model}: ${costBound.reason}`);
+          return budgetDeniedResponse(HTTP_STATUS.BAD_REQUEST, costBound.reason);
+        }
+        attemptCostEst = costBound.estimatedCostUsd;
+        let reservation;
+        try {
+          reservation = await reserveBudgetSlot({
+            settings: chatSettings,
+            apiKey,
+            sessionId: resolvedSessionId,
+            headers: reqHeaders,
+            estimatedCostUsd: attemptCostEst,
+          });
+        } catch (err) {
+          log.warn("BUDGET", `Budget reservation failed for ${provider}/${model}: ${err.message}`);
+          return budgetDeniedResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, `Budget reservation failed: ${err.message}`);
+        }
+        if (!reservation?.allowed || !reservation.reservationId) {
+          const budgetReason = reservation?.layer
+            ? `${reservation.layer} budget limit exceeded ($${reservation.spent.toFixed(4)} / $${reservation.effectiveCap.toFixed(4)})`
+            : "Budget reservation denied";
+          return budgetDeniedResponse(HTTP_STATUS.RATE_LIMITED, budgetReason);
+        }
+        attemptReservationId = reservation.reservationId;
+      }
+
       refreshedCredentials = await checkAndRefreshToken(provider, credentials);
 
       if ((provider === "antigravity" || provider === "agy" || provider === "gemini-cli") && !refreshedCredentials.projectId) {
@@ -662,16 +872,36 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         }
       }
 
+      const attemptRawRequest = attemptReservationId
+        ? { ...(clientRawRequest || {}), budgetReservationId: attemptReservationId }
+        : clientRawRequest;
+      const onBeforeRetry = hasBudgetCap && attemptReservationId
+        ? async () => {
+            try {
+              const retryRes = await renewBudgetReservation(attemptReservationId, {
+                settings: chatSettings,
+                apiKey,
+                sessionId: resolvedSessionId,
+                headers: reqHeaders,
+                estimatedCostUsd: attemptCostEst,
+              });
+              if (!retryRes?.allowed || !retryRes.reservationId) {
+                return { allowed: false };
+              }
+              return { allowed: true, reservationId: retryRes.reservationId };
+            } catch {
+              return { allowed: false };
+            }
+          }
+        : null;
+
       const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
-      const resolvedSessionId = clientRawRequest?.sessionId
-        || resolveSessionIdentity({ headers: clientRawRequest?.headers || request?.headers, body })?.sessionId
-        || null;
       result = await handleChatCore({
         body: { ...body, model: `${provider}/${model}` },
         modelInfo: { provider, model },
         credentials: refreshedCredentials,
         log,
-        clientRawRequest,
+        clientRawRequest: attemptRawRequest,
         sessionId: resolvedSessionId,
         connectionId: credentials.connectionId,
         userAgent,
@@ -700,6 +930,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         settings: chatSettings,
         signal: singleOpts?.signal || request?.signal || null,
         sourceFormatOverride: request?.url ? detectFormatByEndpoint(new URL(request.url).pathname, body) : null,
+        onBeforeRetry,
         onCredentialsRefreshed: async (newCreds) => {
           await updateProviderCredentials(credentials.connectionId, {
             ...newCreds,
@@ -724,7 +955,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         });
         recordCircuitSuccess(circuitKey);
         circuitSettled = true;
-        const wrappedResponse = attachSlotToResponse(result.response, accountSlot.release);
+        const settledResponse = await attachBudgetSettlementToResponse(result.response, attemptReservationId, attemptPricing);
+        budgetHandedOff = true;
+        const wrappedResponse = attachSlotToResponse(settledResponse, accountSlot.release);
         slotHandedOff = true;
         return wrappedResponse;
       }
@@ -765,6 +998,13 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       circuitSettled = true;
       throw err;
     } finally {
+      if (!budgetHandedOff && attemptReservationId) {
+        try {
+          reconcileBudgetSlot(attemptReservationId, 0, { recordSpend: false });
+        } catch (e) {
+          log.warn("BUDGET", `Failed to release unused reservation ${attemptReservationId}: ${e.message}`);
+        }
+      }
       if (!slotHandedOff) accountSlot.release();
       if (circuit.halfOpen && !circuitSettled) {
         if (result && !result.success && result.status > 0 && result.status < 500) {

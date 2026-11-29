@@ -15,6 +15,15 @@ import { handleChatCore } from "open-sse/handlers/chatCore.js";
 import { getDisabledModels } from "@/lib/disabledModelsDb";
 import { redactSecrets } from "@/lib/knowledge/knowledgeBroker.js";
 import { getProviderAlias, resolveProviderId } from "@/shared/constants/providers";
+import { getPricingForModel } from "@/lib/db/repos/pricingRepo.js";
+import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
+import { calculateCostFromTokens } from "open-sse/providers/pricing.js";
+import {
+  hasAnyBudgetCap,
+  estimateWorstCaseCostUsd,
+  reserveBudgetSlot,
+  reconcileBudgetSlot,
+} from "@/lib/budget/atomicBudget.js";
 import {
   DEFAULT_SYSTEMONE_ROUTER_MODEL,
   DEFAULT_SYSTEMONE_TIMEOUT_MS,
@@ -54,6 +63,8 @@ export async function resolveSmartChoice({
   headers,
   sessionId,
   gearMarker = null,
+  settings = null,
+  apiKey = null,
 }) {
   if (!Array.isArray(models) || models.length <= 1) return null;
 
@@ -109,6 +120,37 @@ export async function resolveSmartChoice({
       },
     };
 
+    let routerReservationId = null;
+    let routerPricing = null;
+    if (hasAnyBudgetCap(settings || {}, headers)) {
+      routerPricing = await getPricingForModel(provider, model);
+      const routerCaps = getCapabilitiesForModel(provider, model);
+      const bound = estimateWorstCaseCostUsd({
+        provider,
+        model,
+        body: systemoneBody,
+        pricing: routerPricing,
+        capabilities: routerCaps,
+        settings: settings || {},
+      });
+      if (!bound.ok) {
+        log?.warn?.("COMBO", `smart-router: skipping under budget cap (${bound.reason})`);
+        return null;
+      }
+      const reservation = await reserveBudgetSlot({
+        settings: settings || {},
+        apiKey,
+        sessionId,
+        headers,
+        estimatedCostUsd: bound.estimatedCostUsd,
+      });
+      if (!reservation?.allowed || !reservation.reservationId) {
+        log?.warn?.("COMBO", "smart-router: budget reservation denied, skipping router call");
+        return null;
+      }
+      routerReservationId = reservation.reservationId;
+    }
+
     let timeoutId;
     const timeoutPromise = new Promise((_, reject) => {
       timeoutId = setTimeout(() => reject(new Error(`System One router timed out after ${timeoutMs}ms`)), timeoutMs);
@@ -125,16 +167,50 @@ export async function resolveSmartChoice({
     let result;
     try {
       result = await Promise.race([corePromise, timeoutPromise]);
+    } catch (err) {
+      if (routerReservationId) {
+        try {
+          reconcileBudgetSlot(routerReservationId, 0, { recordSpend: false });
+          routerReservationId = null;
+        } catch {}
+      }
+      throw err;
     } finally {
       clearTimeout(timeoutId);
     }
 
     if (!result?.success || !result.response) {
+      if (routerReservationId) {
+        try {
+          reconcileBudgetSlot(routerReservationId, 0, { recordSpend: false });
+        } catch {}
+      }
       log?.warn?.("COMBO", `smart-router: evaluation failed (${result?.status || "error"})`);
       return null;
     }
 
-    const json = await result.response.json();
+    let json = null;
+    let settledRouter = false;
+    try {
+      json = await result.response.json();
+      if (routerReservationId && json?.usage && routerPricing) {
+        const u = json.usage;
+        const tokens = {
+          prompt_tokens: u.prompt_tokens ?? u.input_tokens ?? 0,
+          completion_tokens: u.completion_tokens ?? u.output_tokens ?? 0,
+          cached_tokens: u.cached_tokens ?? u.cache_read_input_tokens ?? 0,
+          reasoning_tokens: u.reasoning_tokens ?? u.completion_tokens_details?.reasoning_tokens ?? u.output_tokens_details?.reasoning_tokens ?? 0,
+        };
+        reconcileBudgetSlot(routerReservationId, calculateCostFromTokens(tokens, routerPricing), { recordSpend: true });
+        settledRouter = true;
+      }
+    } finally {
+      if (routerReservationId && !settledRouter) {
+        try {
+          reconcileBudgetSlot(routerReservationId, 0, { recordSpend: false });
+        } catch {}
+      }
+    }
     const route = parseSystemOneRouteAnswer(json);
     if (!route || !route.choice) {
       log?.warn?.("COMBO", "smart-router: response missing valid route choice");

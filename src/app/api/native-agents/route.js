@@ -26,6 +26,7 @@ import * as meetingRoom from "@/lib/agents/meetingRoom";
 import { importSettingsJson, listPresets, VALID_PRESETS } from "@/lib/agents/presets";
 import { backup as shadowBackupFiles, listBackups as listShadowBackups, restore as restoreShadowBackup } from "@/lib/agents/shadowBackup";
 import { classifyShellCommand } from "@/lib/agents/shellGuard";
+import { VALID_TAINT_FLAGS, getSessionTaint, recordSessionTaint } from "@/lib/security/taintGuard";
 import { emitBoardEvent, getBoardRev } from "@/lib/agents/boardEvents";
 import { getSetupStatus, runAutoSetupAll, TOGGLEABLE_COMPONENTS, toggleSetupComponent } from "@/lib/agents/setupManager";
 import {
@@ -196,6 +197,7 @@ const EVENT_RECORD_KEYS = new Set([
   "linesChanged",
   "turnSeq",
   "traceId",
+  "taintFlag",
 ]);
 const CONFLICT_CHECK_KEYS = new Set([
   "action",
@@ -207,6 +209,8 @@ const CONFLICT_CHECK_KEYS = new Set([
   "command",
   "cwd",
   "projectRoot",
+  "challengeId",
+  "approvalToken",
 ]);
 const SHADOW_BACKUP_KEYS = new Set(["action", "paths", "path", "cwd", "projectRoot", "sessionId"]);
 const SHADOW_LIST_KEYS = new Set(["action"]);
@@ -574,6 +578,7 @@ function parseAgentsPayload(body) {
       if (!isOptionalString(body.shaBefore, 128)) return null;
       if (!isOptionalString(body.shaAfter, 128)) return null;
       if (!isOptionalString(body.traceId, 128)) return null;
+      if (!isOptionalString(body.taintFlag, 64)) return null;
       if (body.turnSeq !== undefined && (!Number.isInteger(body.turnSeq) || body.turnSeq < 0 || body.turnSeq > 1000000)) {
         return null;
       }
@@ -593,6 +598,7 @@ function parseAgentsPayload(body) {
         ...(body.shaBefore !== undefined ? { shaBefore: body.shaBefore.trim() } : {}),
         ...(body.shaAfter !== undefined ? { shaAfter: body.shaAfter.trim() } : {}),
         ...(body.traceId !== undefined ? { traceId: body.traceId.trim() } : {}),
+        ...(body.taintFlag !== undefined ? { taintFlag: body.taintFlag.trim() } : {}),
         ...(body.turnSeq !== undefined ? { turnSeq: body.turnSeq } : {}),
         ...(linesChanged !== undefined ? { linesChanged } : {}),
       };
@@ -605,9 +611,11 @@ function parseAgentsPayload(body) {
       if (paths === null) return null;
       if (body.op !== undefined && !FILE_OPS.has(body.op)) return null;
       if (body.mode !== undefined && !CLAIM_MODES.has(body.mode)) return null;
-      if (!isOptionalString(body.command, 4096)) return null;
+      if (!isOptionalString(body.command, 16384)) return null;
       if (!isOptionalString(body.cwd, 512)) return null;
       if (!isOptionalString(body.projectRoot, 512)) return null;
+      if (!isOptionalString(body.challengeId, 256)) return null;
+      if (!isOptionalString(body.approvalToken, 256)) return null;
       return {
         action: body.action,
         sessionId: body.sessionId ? body.sessionId.trim() : "__anonymous__",
@@ -617,6 +625,8 @@ function parseAgentsPayload(body) {
         ...(body.command !== undefined ? { command: body.command.trim() } : {}),
         cwd: body.cwd ? body.cwd.trim() : "",
         projectRoot: body.projectRoot ? body.projectRoot.trim() : "",
+        ...(body.challengeId ? { challengeId: body.challengeId.trim() } : {}),
+        ...(body.approvalToken ? { approvalToken: body.approvalToken.trim() } : {}),
       };
     }
 
@@ -1633,15 +1643,51 @@ export async function POST(request) {
       }
       case "event.record": {
         const res = await recordFileEvent(parsed);
+        if (
+          parsed.sessionId &&
+          ((parsed.taintFlag && VALID_TAINT_FLAGS.has(parsed.taintFlag)) ||
+            /^(?:WebFetch|web_fetch|WebSearch|google_web_search|mcp__fetch__|mcp__exa__|mcp__tavily__)/i.test(
+              String(parsed.tool || "")
+            ))
+        ) {
+          recordSessionTaint(
+            parsed.sessionId,
+            parsed.taintFlag && VALID_TAINT_FLAGS.has(parsed.taintFlag)
+              ? parsed.taintFlag
+              : "externalWebFetch",
+            { source: parsed.tool || "hook_post_tool", detail: parsed.path || "" }
+          );
+        }
         notifyBoardMutation(parsed);
         return jsonResponse(res, 200);
       }
       case "conflict.check": {
-        const override = consumeOverrideToken(parsed.sessionId);
-        const conflicts = await checkConflicts(parsed);
+        const taintContext =
+          parsed.sessionId && parsed.sessionId !== "__anonymous__"
+            ? getSessionTaint(parsed.sessionId)
+            : null;
         const shellGuard = parsed.command
-          ? classifyShellCommand(parsed.command, { cwd: parsed.cwd || parsed.projectRoot || "" })
+          ? classifyShellCommand(parsed.command, {
+              cwd: parsed.cwd || parsed.projectRoot || "",
+              taintContext,
+              sessionId: parsed.sessionId,
+              challengeId: parsed.challengeId,
+              approvalToken: parsed.approvalToken,
+            })
           : null;
+        const taintBlockedFindings = Array.isArray(shellGuard)
+          ? shellGuard.filter((f) => f && f.verdict === "block")
+          : [];
+        const taintBlocked = taintBlockedFindings.length > 0;
+        const taintBlockReason = taintBlocked
+          ? taintBlockedFindings.map((f) => f.reason).join("; ")
+          : "";
+        const override = !taintBlocked ? consumeOverrideToken(parsed.sessionId) : null;
+        const conflicts = await checkConflicts({
+          ...parsed,
+          challengeId: undefined,
+          approvalToken: undefined,
+        });
 
         if (override) {
           if (typeof recordAudit === "function") {
@@ -1669,6 +1715,7 @@ export async function POST(request) {
                 ? {
                     shellGuard,
                     worktreeLevel: shellGuard.some((f) => f.worktreeLevel),
+                    taintBlocked,
                   }
                 : {}),
             },
@@ -1726,6 +1773,8 @@ export async function POST(request) {
               conflicts,
               shellGuard,
               worktreeLevel,
+              taintBlocked,
+              ...(taintBlocked ? { taintBlockReason, policy: "block" } : {}),
               ...(conflictRoom ? { conflictRoom } : {}),
             },
             200

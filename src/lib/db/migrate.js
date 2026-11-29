@@ -6,7 +6,8 @@ import { MIGRATIONS, latestVersion } from "./migrations/index.js";
 import { getMetaSync, setMetaSync } from "./helpers/metaStore.js";
 import { makeBackupDir, backupFile, backupDbLite, pruneOldBackups } from "./backup.js";
 import { getAppVersion } from "./version.js";
-import { stringifyJson } from "./helpers/jsonCol.js";
+import { parseJson, stringifyJson } from "./helpers/jsonCol.js";
+import { encryptConnectionSecrets, isEncryptedSecret } from "../security/credentialVault.js";
 
 // Marker file: prevents re-importing legacy JSON when user wipes data.sqlite.
 const MIGRATED_MARKER = path.join(DB_DIR, ".migrated-from-json");
@@ -213,6 +214,44 @@ function importLegacyDetails(adapter, data) {
 }
 
 // ─── Main entry ──────────────────────────────────────────────────────────
+const TOP_LEVEL_SECRET_FIELDS = ["accessToken", "refreshToken", "apiKey", "idToken"];
+const PROVIDER_DATA_SECRET_FIELDS = [
+  "cookie", "cookies", "sessionCookie", "token", "secret",
+  "accessToken", "refreshToken", "apiKey", "sessionToken", "password",
+];
+
+function hasPlaintextSecret(conn) {
+  if (!conn || typeof conn !== "object") return false;
+  for (const f of TOP_LEVEL_SECRET_FIELDS) {
+    if (typeof conn[f] === "string" && conn[f].length > 0 && !isEncryptedSecret(conn[f])) return true;
+  }
+  const psd = conn.providerSpecificData;
+  if (psd && typeof psd === "object" && !Array.isArray(psd)) {
+    for (const f of PROVIDER_DATA_SECRET_FIELDS) {
+      if (typeof psd[f] === "string" && psd[f].length > 0 && !isEncryptedSecret(psd[f])) return true;
+    }
+  }
+  return false;
+}
+
+function encryptPlaintextConnectionSecrets(adapter) {
+  const rows = adapter.all("SELECT id, data FROM providerConnections");
+  const updates = [];
+  for (const row of rows) {
+    const parsed = parseJson(row.data);
+    if (!parsed || !hasPlaintextSecret(parsed)) continue;
+    const encrypted = encryptConnectionSecrets(parsed);
+    updates.push([stringifyJson(encrypted), row.id]);
+  }
+  if (updates.length > 0) {
+    adapter.transaction(() => {
+      for (const [data, id] of updates) {
+        adapter.run("UPDATE providerConnections SET data = ? WHERE id = ?", [data, id]);
+      }
+    });
+  }
+}
+
 export async function runMigrationOnce(adapter) {
   if (_migratedAdapters.has(adapter)) return;
   _migratedAdapters.add(adapter);
@@ -285,6 +324,7 @@ export async function runMigrationOnce(adapter) {
 
     try { fs.writeFileSync(MIGRATED_MARKER, new Date().toISOString()); } catch {}
     pruneOldBackups();
+    encryptPlaintextConnectionSecrets(adapter);
     console.log(`[DB][migrate] JSON → SQLite in ${Date.now() - t0}ms | legacy JSON kept at DATA_DIR | backup: ${backupDir}`);
     return;
   }
@@ -294,4 +334,6 @@ export async function runMigrationOnce(adapter) {
   const newVer = getAppVersion();
   const oldVer = getMetaSync(adapter, "appVersion", null);
   if (oldVer !== newVer) setMetaSync(adapter, "appVersion", newVer);
+
+  encryptPlaintextConnectionSecrets(adapter);
 }

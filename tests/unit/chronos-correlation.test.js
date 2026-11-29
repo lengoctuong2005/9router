@@ -18,6 +18,7 @@ describe("Chronos correlation", () => {
   let disabledPath;
 
   const origChronos = process.env.CHRONOS_ENABLED;
+  const origCapturePrompts = process.env.CHRONOS_CAPTURE_PROMPTS;
   const origDb = process.env.NINEROUTER_PROMPT_DB_PATH;
   const origSpool = process.env.NINEROUTER_PROMPT_SPOOL_PATH;
   const origDisabled = process.env.NINEROUTER_PROMPT_DISABLED_PATH;
@@ -31,6 +32,7 @@ describe("Chronos correlation", () => {
     process.env.NINEROUTER_PROMPT_SPOOL_PATH = spoolPath;
     process.env.NINEROUTER_PROMPT_DISABLED_PATH = disabledPath;
     delete process.env.CHRONOS_ENABLED;
+    delete process.env.CHRONOS_CAPTURE_PROMPTS;
     sessionManager.clearSessionStore();
   });
 
@@ -38,6 +40,8 @@ describe("Chronos correlation", () => {
     vault.closePromptVaultDb();
     if (origChronos === undefined) delete process.env.CHRONOS_ENABLED;
     else process.env.CHRONOS_ENABLED = origChronos;
+    if (origCapturePrompts === undefined) delete process.env.CHRONOS_CAPTURE_PROMPTS;
+    else process.env.CHRONOS_CAPTURE_PROMPTS = origCapturePrompts;
     if (origDb === undefined) delete process.env.NINEROUTER_PROMPT_DB_PATH;
     else process.env.NINEROUTER_PROMPT_DB_PATH = origDb;
     if (origSpool === undefined) delete process.env.NINEROUTER_PROMPT_SPOOL_PATH;
@@ -89,6 +93,7 @@ describe("Chronos correlation", () => {
 
   it("correlates multiple requests and retries from one user turn to existing session/seq across restarts", () => {
     process.env.CHRONOS_ENABLED = "1";
+    process.env.CHRONOS_CAPTURE_PROMPTS = "1";
     const sessionId = "sess-turn-1";
 
     const t1 = sessionManager.createChronosTraceContext({ sessionId });
@@ -229,6 +234,7 @@ describe("Chronos correlation", () => {
     const sanitized = repoTest.sanitizeChronosMeta({
       chronos: {
         traceId: "tr-safe-1",
+        causalParentId: "tr-parent-1",
         sessionId: "sess-1",
         turnSeq: 2,
         turnKnown: true,
@@ -241,6 +247,7 @@ describe("Chronos correlation", () => {
     });
     expect(sanitized).toEqual({
       traceId: "tr-safe-1",
+      causalParentId: "tr-parent-1",
       sessionId: "sess-1",
       turnSeq: 2,
       turnKnown: true,

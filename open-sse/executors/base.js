@@ -140,9 +140,8 @@ export class BaseExecutor {
       if (!retryAttemptsByUrl[urlIndex]) retryAttemptsByUrl[urlIndex] = 0;
 
       const connectCtrl = new AbortController();
-      const baseTimeoutMs = this.config?.timeoutMs || FETCH_CONNECT_TIMEOUT_MS;
-      const effectiveTimeoutMs = stream === false ? Math.max(baseTimeoutMs, 120000) : baseTimeoutMs;
-      const timeoutMs = Math.max(effectiveTimeoutMs, resolveUpstreamConnectTimeoutMs() + 5000);
+      const defaultTimeoutMs = Math.max(FETCH_CONNECT_TIMEOUT_MS, resolveUpstreamConnectTimeoutMs() + 5000);
+      const timeoutMs = this.config?.timeoutMs || (stream === false ? Math.max(defaultTimeoutMs, 120000) : defaultTimeoutMs);
       const connectTimer = setTimeout(() => connectCtrl.abort(new Error("fetch connect timeout")), timeoutMs);
       const mergedSignal = signal ? AbortSignal.any([signal, connectCtrl.signal]) : connectCtrl.signal;
 

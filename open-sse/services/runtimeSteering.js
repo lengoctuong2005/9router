@@ -166,11 +166,9 @@ export function consumeSteeringDirectives(sessionId, now = Date.now()) {
   return active;
 }
 
-export function formatOperatorSteeringBlock(directives, { ringSnapshot } = {}) {
+export function formatOperatorSteeringBlock(directives) {
   const list = Array.isArray(directives) ? directives : [];
-  const rawRing = ringSnapshot && typeof ringSnapshot.text === "string" ? sanitizeSteeringText(ringSnapshot.text) : "";
-  const hasRing = Boolean(rawRing);
-  if (list.length === 0 && !hasRing) return "";
+  if (list.length === 0) return "";
   const lines = [];
   for (const item of list) {
     if (typeof item === "string") {
@@ -180,11 +178,6 @@ export function formatOperatorSteeringBlock(directives, { ringSnapshot } = {}) {
       const clean = sanitizeSteeringText(item.directive).trim();
       if (clean) lines.push(`- [${item.source || "operator"}] ${clean}`);
     }
-  }
-  if (hasRing) {
-    lines.push(`<runtime_tail_context tokens="${Number(ringSnapshot.tokens || 0)}">`);
-    lines.push(rawRing);
-    lines.push("</runtime_tail_context>");
   }
   if (lines.length === 0) return "";
   return `<operator_steering>\n${lines.join("\n")}\n</operator_steering>`;

@@ -41,7 +41,7 @@ import { recordStageCompression, recordCacheRoiOutcome, shouldBypassStageForProv
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { detectUnsupportedMediaBlocks, runCrossModalCoprocessor } from "../services/capacityAdapter.js";
 import { injectDynamicTailSystemPrompt } from "../rtk/systemInject.js";
-import { consumeSteeringDirectives, formatOperatorSteeringBlock, getRingSnapshot, peekSteeringDirectives } from "../services/runtimeSteering.js";
+import { consumeSteeringDirectives, formatOperatorSteeringBlock, peekSteeringDirectives } from "../services/runtimeSteering.js";
 import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
 import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
 import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translator/concerns/toolCall.js";
@@ -74,7 +74,7 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, sessionId, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, antigravityFilterBypassEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, settings = {}, signal: externalSignal }) {
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, onBeforeRetry, clientRawRequest, sessionId, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, antigravityFilterBypassEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, settings = {}, signal: externalSignal }) {
   const { provider, model } = modelInfo;
   if (provider === "agy-cli") {
     const peerIp = clientRawRequest?.headers?.["x-9r-real-ip"];
@@ -394,8 +394,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const steeringSessionId = sessionId || sessionSeed;
   const pendingSteering = steeringSessionId ? peekSteeringDirectives(steeringSessionId) : [];
   if (pendingSteering.length > 0) {
-    const ringSnap = getRingSnapshot(steeringSessionId);
-    const steeringBlock = formatOperatorSteeringBlock(pendingSteering, { ringSnapshot: ringSnap });
+    const steeringBlock = formatOperatorSteeringBlock(pendingSteering);
     if (steeringBlock) {
       injectDynamicTailSystemPrompt(translatedBody, finalFormat, steeringBlock);
       xf.push(`STEER:${pendingSteering.length}`);
@@ -591,6 +590,16 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   let filterBypassRetried = false;
   const executeFilterBypassRetry = async (signal) => {
     if (!antigravityFilterBypassEnabled || filterBypassRetried) return null;
+    let retryReservationId = null;
+    if (typeof onBeforeRetry === "function") {
+      try {
+        const gate = await onBeforeRetry();
+        if (!gate?.allowed) return null;
+        retryReservationId = gate.reservationId || null;
+      } catch {
+        return null;
+      }
+    }
     filterBypassRetried = true;
     const retryBody = applyFilterBypassDirective(translatedBody, finalFormat);
     if (passthrough && clientTool === "claude") anchorClaudeCache(retryBody);
@@ -621,17 +630,23 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         }
         reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
       }
-      return retryResult;
+      return retryResult && typeof retryResult === "object"
+        ? { ...retryResult, reservationId: retryReservationId }
+        : retryResult;
     } catch (retryErr) {
       log?.warn?.("FILTER-BYPASS", `${provider.toUpperCase()} | recovery retry failed: ${retryErr?.message || retryErr}`);
       return null;
     }
   };
 
+  let effectiveClientRawRequest = clientRawRequest;
   if (!providerResponse.ok) {
     let parsedErr = await parseUpstreamError(providerResponse, executor);
     if (antigravityFilterBypassEnabled && !filterBypassRetried && isFilterInterruptionText(parsedErr.message)) {
       const retryExec = await executeFilterBypassRetry(streamController.signal);
+      if (retryExec?.response?.ok && retryExec.reservationId) {
+        effectiveClientRawRequest = { ...(clientRawRequest || {}), budgetReservationId: retryExec.reservationId };
+      }
       if (retryExec?.response && !retryExec.response.ok) {
         providerResponse = retryExec.response;
         providerUrl = retryExec.url || providerUrl;
@@ -689,7 +704,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       });
     }
   };
-  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, sessionId: resolvedSessionId, onRequestSuccess, onUsageRecorded: recordRoiFromUsage, pxpipe: pxpipeSummary, reqTag, log };
+  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest: effectiveClientRawRequest, sessionId: resolvedSessionId, onRequestSuccess, onUsageRecorded: recordRoiFromUsage, pxpipe: pxpipeSummary, reqTag, log };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   const trackDone = () => {
     if (pendingDone) return;
@@ -707,12 +722,15 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     if (!shouldRetry) return result;
     const retryExec = await executeFilterBypassRetry(streamController.signal);
     if (!retryExec?.response?.ok) return result;
-    const recovered = await renderFn(retryExec.response, retryExec.responseFormat || targetFormat, retryExec.transformedBody || finalBody);
+    const retryRawReq = retryExec.reservationId
+      ? { ...(sharedCtx.clientRawRequest || {}), budgetReservationId: retryExec.reservationId }
+      : sharedCtx.clientRawRequest;
+    const recovered = await renderFn(retryExec.response, retryExec.responseFormat || targetFormat, retryExec.transformedBody || finalBody, retryRawReq);
     return recovered || result;
   };
 
   if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
-    const renderForced = (res, fmt, nextFinalBody) => handleForcedSSEToJson({ ...sharedCtx, finalBody: nextFinalBody, providerResponse: res, sourceFormat, targetFormat: fmt, customToolNames, toolNameMap, trackDone, appendLog });
+    const renderForced = (res, fmt, nextFinalBody, nextRawReq = sharedCtx.clientRawRequest) => handleForcedSSEToJson({ ...sharedCtx, clientRawRequest: nextRawReq, finalBody: nextFinalBody, providerResponse: res, sourceFormat, targetFormat: fmt, customToolNames, toolNameMap, trackDone, appendLog });
     const result = await renderForced(providerResponse, providerResponseFormat, finalBody);
     if (result) {
       const finalResult = await maybeRetryJsonResult(result, renderForced);
@@ -722,7 +740,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   }
 
   if (!stream) {
-    const renderNonStream = (res, fmt, nextFinalBody) => handleNonStreamingResponse({ ...sharedCtx, finalBody: nextFinalBody, providerResponse: res, sourceFormat, targetFormat: fmt, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });
+    const renderNonStream = (res, fmt, nextFinalBody, nextRawReq = sharedCtx.clientRawRequest) => handleNonStreamingResponse({ ...sharedCtx, clientRawRequest: nextRawReq, finalBody: nextFinalBody, providerResponse: res, sourceFormat, targetFormat: fmt, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });
     const result = await renderNonStream(providerResponse, providerResponseFormat, finalBody);
     const finalResult = await maybeRetryJsonResult(result, renderNonStream);
     streamController.handleComplete();
@@ -761,7 +779,13 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const retryExec = await executeFilterBypassRetry(retryStreamController.signal);
   if (retryExec?.response?.ok) {
     peeked.reader.cancel().catch(() => {});
-    const retryCtx = { ...sharedCtx, finalBody: retryExec.transformedBody || finalBody };
+    const retryCtx = {
+      ...sharedCtx,
+      finalBody: retryExec.transformedBody || finalBody,
+      ...(retryExec.reservationId
+        ? { clientRawRequest: { ...(sharedCtx.clientRawRequest || {}), budgetReservationId: retryExec.reservationId } }
+        : {}),
+    };
     const { onStreamComplete: baseRetryComplete, streamDetailId: retryDetailId } = buildOnStreamComplete(retryCtx);
     const retryComplete = (contentObj, usage, ttftAt) => {
       recordRoiFromUsage(usage);

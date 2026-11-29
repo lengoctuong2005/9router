@@ -14,8 +14,10 @@ import {
   resolveSettings,
 } from "@/lib/agents/presets.js";
 import { classifyShellCommand } from "@/lib/agents/shellGuard.js";
+import { getSessionTaint } from "@/lib/security/taintGuard.js";
 import { parseModel } from "open-sse/services/model.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
+import { redactSecretsInValue } from "open-sse/utils/secretRedactor.js";
 
 const require = createRequire(import.meta.url);
 
@@ -599,7 +601,7 @@ export async function recordAudit(input = {}, options = {}) {
   const sessionId = input.sessionId ? validateSessionId(input.sessionId) : null;
   const projectRoot = normalizeOptionalRoot(input.projectRoot, "");
   const ts = Number.isFinite(input.ts ?? options.now) ? (input.ts ?? options.now) : Date.now();
-  const detailsJson = redactSecrets(JSON.stringify(input.details ?? {}));
+  const detailsJson = JSON.stringify(redactSecretsInValue(input.details ?? {}));
   const { traceId, turnSeq, causalParentId } = extractOptionalCausalFields(input);
 
   const res = db.run(
@@ -1471,7 +1473,13 @@ export async function checkConflicts(params = {}, options = {}) {
   const conflicts = [];
 
   if (typeof params.command === "string" && params.command.trim()) {
-    const shellFindings = classifyShellCommand(params.command, { cwd: baseDir || cwdFallback });
+    const shellFindings = classifyShellCommand(params.command, {
+      cwd: cwdFallback || baseDir,
+      taintContext: sessionId ? getSessionTaint(sessionId) : null,
+      sessionId,
+      challengeId: params.challengeId,
+      approvalToken: params.approvalToken,
+    });
     for (const f of shellFindings) {
       if (f.worktreeLevel) {
         const wtSql = sessionId

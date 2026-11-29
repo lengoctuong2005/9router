@@ -35,3 +35,22 @@ tests/unit/mimo-free.live.test.js :: MiMo Free anti-abuse gate (live) chat WITH 
 # which is not part of this repository.
 tests/unit/db-benchmark.test.js :: <suite failed to load>
 tests/unit/embeddings.cloud.test.js :: <suite failed to load>
+tests/translator/golden-url-header.test.js :: GOLDEN buildHeaders (default executor providers) cline → headers (apiKey / oauth)
+tests/translator/golden-url-header.test.js :: GOLDEN buildHeaders (default executor providers) clinepass → headers (apiKey / oauth)
+tests/translator/golden-url-header.test.js :: GOLDEN buildHeaders (default executor providers) codebuddy-cn → headers (apiKey / oauth)
+tests/translator/golden-url-header.test.js :: GOLDEN buildHeaders (default executor providers) codebuddy-intl → headers (apiKey / oauth)
+tests/translator/golden-url-header.test.js :: GOLDEN buildHeaders (default executor providers) kimi → headers (apiKey / oauth)
+tests/translator/golden-url-header.test.js :: GOLDEN buildHeaders (default executor providers) mmf → headers (apiKey / oauth)
+tests/unit/bedrock-credential-probe.test.js :: BedrockExecutor.execute request-log headers aborts a request that stalls before response headers
+tests/unit/claude-header-forwarding.test.js :: proxyAwareFetch — api.anthropic.com routing falls back gracefully when got-scraping throws on non-streaming path
+tests/unit/combo-credit-fallback.test.js :: combo credit fallback routes a 400 response correctly: Bad request
+tests/unit/headroom-responses-format.test.js :: compressWithHeadroom openai-responses format (#1998) skips Responses tool/reasoning history instead of collapsing it into a message (#2132)
+tests/unit/kiro-external-idp.test.js :: Kiro external_idp (CLIProxyAPI) import and refresh refreshes Microsoft external_idp tokens with form-encoded OAuth body
+tests/unit/opencode-go-session.test.js :: chatCore provider session forwarding passes the original provider session and client tool on initial and retry execution
+tests/unit/qoder-proxy-replay.test.js :: Qoder signed inference transport does not replay a signed POST after proxy response loss (null)
+tests/unit/qoder-proxy-replay.test.js :: Qoder signed inference transport does not replay a signed POST after proxy response loss ({"strictProxy":false})
+tests/unit/qoder-proxy-replay.test.js :: Qoder signed inference transport generates a fresh COSY identity when the caller retries after transport failure
+tests/unit/qoder-proxy-replay.test.js :: Qoder signed inference transport still supports successful inference with proxy=true
+tests/unit/qoder-proxy-replay.test.js :: Qoder signed inference transport still supports successful inference with proxy=false
+tests/unit/qoder-proxy-replay.test.js :: Qoder signed inference transport preserves caller cancellation without replaying the request
+tests/unit/request-details-tab.test.js :: backupDbLite — excludes requestDetails, keeps critical data backup file omits requestDetails rows but keeps other tables

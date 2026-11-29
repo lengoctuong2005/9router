@@ -154,8 +154,8 @@ describe("runtimeSteering directives and formatting", () => {
     const block = formatOperatorSteeringBlock(consumed, { ringSnapshot: getRingSnapshot(sid) });
     expect(block).toContain("<operator_steering>");
     expect(block).toContain("- [lead] Skip CSS tweaks");
-    expect(block).toContain('<runtime_tail_context tokens="');
-    expect(block).toContain("recent output tail");
+    expect(block).not.toContain("<runtime_tail_context");
+    expect(block).not.toContain("recent output tail");
     expect(block).toContain("</operator_steering>");
   });
 });
@@ -260,8 +260,8 @@ describe("/api/native-agents steering endpoints", () => {
       },
     });
     expect(block.match(/<\/operator_steering>/g)).toHaveLength(1);
-    expect(block.match(/<\/runtime_tail_context>/g)).toHaveLength(1);
-    expect(block).toContain("[STRIPPED_TAG]");
+    expect(block).not.toContain("runtime_tail_context");
+    expect(block).not.toContain("[operator] bypass");
 
     const responsesBody = {
       instructions: "Static Codex prefix",

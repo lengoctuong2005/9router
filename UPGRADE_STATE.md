@@ -1,5 +1,16 @@
 # UPGRADE_STATE.md - 9Router vNext (feat/9router-vnext)
 
+Overall status: **HARD FREEZE VERIFIED, DEPLOYING**. The 5-item Hard Freeze checklist (`requestDetailsRepo` singleton shutdown registry, `v3` `commandHash + cwd` shell 2FA + retention pruning, atomic retry/settlement/stream-error/dead-PID budget lifecycle, `release-snapshot.mjs` `busy_timeout`, and positive prompt catalog retention) is verified across isolated JS/Rust suites, standalone build, staging `--3proc` smoke, and online pre-deploy snapshot `/tmp/9router-release-snapshots/pre-deploy-20261129T1018Z`. See [UPGRADE_REPORT.md](UPGRADE_REPORT.md) for verified results and accepted operational limits.
+
+| Current gate | Status | Evidence |
+|---|---|---|
+| Shutdown lifecycle & MaxListeners | Verified | `p2-causal-ledger.test.js` 11/11 PASS across 6 reloads; 20/20 isolated files (164/164 tests) with 0 warnings. |
+| Python and Rust hook enforcement + v3 OOB | Verified in isolation | Real hook subprocesses + `oob-approval.test.js` + `p4-taint-canary-2fa.test.js` 43/43 PASS; 70/70 Rust tests PASS. Same-UID isolation remains an accepted operational limit. |
+| Cross-process budget & settlement lifecycle | Verified | `hard-budget-enforcement.test.js` + `p1-atomic-budget.test.js` PASS (retry renewal, `$0` release, cross-day guard, stream cancel/error, TTL/dead-PID reap, 7d prune). |
+| Standalone build & staging smoke | Verified | 80 MB `cli/app` (`cli-build-artifacts.test.js` 8/8 PASS); staging `--3proc` `health` 200, `models` 200, unauth 401; `doctor` 11/1/0, `chaos` 5/5. |
+| Pre-deploy online snapshot & restore | Verified | `/tmp/9router-release-snapshots/pre-deploy-20261129T1018Z` (`4,721` entries, `quick_check=ok`, `0600`, `86` `providerConnections`, `5` `combos`). |
+| Live production deploy | Pending | Executing clean commit, atomic artifact deploy, `systemctl --user restart 9router.service`, and post-deploy verification. |
+
 | ID | Hạng mục | Trạng thái | Commit Hash | Bằng chứng Test |
 |---|---|---|---|---|
 | P0-1 | Nhánh `feat/9router-vnext`, backup `$DATA_DIR` an toàn và harness test cô lập | DONE | `3b08435` | `p0-isolated-backup.test.js` 2/2 PASS; 4 DB backup `quickCheck=ok` mode `0600` |

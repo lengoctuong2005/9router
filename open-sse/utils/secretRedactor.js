@@ -66,13 +66,13 @@ function isSensitiveHeaderKey(key) {
   return SENSITIVE_HEADER_EXACT.has(lower) || SENSITIVE_HEADER_SUBSTRINGS.some((s) => lower.includes(s));
 }
 
-export function sanitizeSensitiveHeaders(headers) {
+export function sanitizeSensitiveHeaders(headers, { omit = false } = {}) {
   if (!headers || typeof headers !== "object") return {};
   const entries = typeof headers.entries === "function" ? Array.from(headers.entries()) : Object.entries(headers);
   const out = {};
   for (const [k, v] of entries) {
     if (isSensitiveHeaderKey(k)) {
-      out[k] = "[REDACTED]";
+      if (!omit) out[k] = "[REDACTED]";
     } else if (typeof v === "string") {
       out[k] = redactSecretText(v);
     } else {

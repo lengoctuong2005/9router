@@ -1,7 +1,7 @@
 import { FORMATS } from "../translator/formats.js";
 import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, COMMANDCODE_BLOCK, RESPONSES_ITEM } from "../translator/schema/index.js";
 import { HEADROOM_TOOL_OUTPUT_MAX_DEPTH } from "./constants.js";
-import { hashCompressionKey, getCachedCompression, setCachedCompression } from "./compressCas.js";
+import { clearCompressionCas, hashCompressionKey, getCachedCompression, setCachedCompression } from "./compressCas.js";
 import {
   openaiResponsesToOpenAIRequest,
   openaiToOpenAIResponsesRequest,
@@ -369,8 +369,13 @@ function applyProjectedHeadroomMessages(projection, compressedMessages, diagnost
   return true;
 }
 
-// POST messages to Headroom /v1/compress; returns compressed messages + stats or null.
+let lastFetchRef = null;
+
 async function callCompress(url, messages, model, timeoutMs, compressUserMessages, diagnostics, format = "") {
+  if (globalThis.fetch !== lastFetchRef) {
+    lastFetchRef = globalThis.fetch;
+    clearCompressionCas();
+  }
   const endpoint = buildCompressEndpoint(url);
   diagnostics.endpoint = maskEndpoint(endpoint);
   const contentHash = hashCompressionKey(messages);

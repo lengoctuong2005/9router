@@ -376,6 +376,7 @@ export async function saveRequestUsage(entry) {
         costUsd: entry.cost || 0,
         sessionId: entry.sessionId || null,
         adapter: db,
+        budgetReservationId: entry.budgetReservationId || null,
       });
       pushToRing(entry);
       scheduleStatsEvent("update", 250);

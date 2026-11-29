@@ -11,6 +11,11 @@ export function createIsolatedTestEnv(baseEnv = process.env) {
   const shadowDir = path.join(dataDir, "shadow-backup");
   fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(shadowDir, { recursive: true, mode: 0o700 });
+  const realGeminiScripts = path.join(os.homedir(), ".gemini", "scripts");
+  if (fs.existsSync(realGeminiScripts)) {
+    fs.mkdirSync(path.join(homeDir, ".gemini"), { recursive: true, mode: 0o700 });
+    fs.symlinkSync(realGeminiScripts, path.join(homeDir, ".gemini", "scripts"));
+  }
   return {
     rootDir,
     env: {
@@ -18,12 +23,12 @@ export function createIsolatedTestEnv(baseEnv = process.env) {
       HOME: homeDir,
       USERPROFILE: homeDir,
       DATA_DIR: dataDir,
-      NATIVE_CONTROL_HOME: homeDir,
       AGENT_BOARD_DB: path.join(dataDir, "agent-board.sqlite"),
       NINEROUTER_PROMPT_DB_PATH: path.join(dataDir, "prompt-history.sqlite"),
       NINEROUTER_SHADOW_ROOT: shadowDir,
-      FAVORITES_AUTO_CAPTURE: "0",
       NEXT_TELEMETRY_DISABLED: "1",
+      TZ: "UTC",
+      NODE_OPTIONS: [baseEnv.NODE_OPTIONS, "--max-old-space-size=4096"].filter(Boolean).join(" "),
     },
     cleanup() {
       fs.rmSync(rootDir, { recursive: true, force: true });

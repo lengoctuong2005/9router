@@ -76,7 +76,16 @@ export function openaiToClaudeRequest(model, body, stream) {
         flushCurrentMessage();
 
         if (toolResultBlocks.length > 0) {
-          result.messages.push({ role: ROLE.USER, content: toolResultBlocks });
+          const prev = result.messages[result.messages.length - 1];
+          if (
+            prev?.role === ROLE.USER
+            && Array.isArray(prev.content)
+            && prev.content.every(b => b?.type === CLAUDE_BLOCK.TOOL_RESULT)
+          ) {
+            prev.content.push(...toolResultBlocks);
+          } else {
+            result.messages.push({ role: ROLE.USER, content: toolResultBlocks });
+          }
         }
 
         if (otherBlocks.length > 0) {

@@ -23,48 +23,119 @@ function sanitizeToolId(id) {
   return sanitized.length > 0 ? sanitized : null;
 }
 
-// Ensure all tool_calls have valid id field and arguments is string (some providers require it)
+function allocateUniqueToolId(rawId, fallbackId, usedIds) {
+  const sanitized = sanitizeToolId(rawId);
+  let candidate = sanitized && !usedIds.has(sanitized) ? sanitized : fallbackId;
+  if (usedIds.has(candidate)) {
+    let suffix = 1;
+    while (usedIds.has(`${candidate}_${suffix}`)) suffix++;
+    candidate = `${candidate}_${suffix}`;
+  }
+  usedIds.add(candidate);
+  return candidate;
+}
+
 export function ensureToolCallIds(body) {
   if (!body.messages || !Array.isArray(body.messages)) return body;
 
+  let activeRemap = new Map();
+  let activeOrderedIds = [];
+  let answeredInTurn = new Set();
+
   for (let i = 0; i < body.messages.length; i++) {
     const msg = body.messages[i];
-    if (msg.role === "assistant" && msg.tool_calls && Array.isArray(msg.tool_calls)) {
-      for (let j = 0; j < msg.tool_calls.length; j++) {
-        const tc = msg.tool_calls[j];
-        // Validate or regenerate ID for Anthropic compatibility
-        if (!tc.id || !TOOL_ID_PATTERN.test(tc.id)) {
-          const sanitized = sanitizeToolId(tc.id);
-          tc.id = sanitized || generateToolCallId(i, j, tc.function?.name);
+
+    if (msg.role === "assistant") {
+      const usedIds = new Set();
+      activeRemap = new Map();
+      activeOrderedIds = [];
+      answeredInTurn = new Set();
+
+      if (msg.tool_calls && Array.isArray(msg.tool_calls)) {
+        for (let j = 0; j < msg.tool_calls.length; j++) {
+          const tc = msg.tool_calls[j];
+          const rawId = tc.id;
+          const needsRegen = !rawId || !TOOL_ID_PATTERN.test(rawId) || usedIds.has(rawId);
+          if (needsRegen) {
+            const fallback = generateToolCallId(i, j, tc.function?.name);
+            const finalId = allocateUniqueToolId(rawId, fallback, usedIds);
+            if (typeof rawId === "string" && rawId.length > 0 && finalId !== rawId && !activeRemap.has(rawId) && !usedIds.has(rawId)) {
+              activeRemap.set(rawId, finalId);
+            }
+            tc.id = finalId;
+          } else {
+            usedIds.add(rawId);
+          }
+          activeOrderedIds.push(tc.id);
+          if (!tc.type) {
+            tc.type = "function";
+          }
+          if (tc.function?.arguments && typeof tc.function.arguments !== "string") {
+            tc.function.arguments = JSON.stringify(tc.function.arguments);
+          }
         }
-        if (!tc.type) {
-          tc.type = "function";
+      }
+
+      if (Array.isArray(msg.content)) {
+        for (let k = 0; k < msg.content.length; k++) {
+          const block = msg.content[k];
+          if (block?.type === "tool_use") {
+            const rawId = block.id;
+            const needsRegen = !rawId || !TOOL_ID_PATTERN.test(rawId) || usedIds.has(rawId);
+            if (needsRegen) {
+              const fallback = generateToolCallId(i, k, block.name);
+              const finalId = allocateUniqueToolId(rawId, fallback, usedIds);
+              if (typeof rawId === "string" && rawId.length > 0 && finalId !== rawId && !activeRemap.has(rawId) && !usedIds.has(rawId)) {
+                activeRemap.set(rawId, finalId);
+              }
+              block.id = finalId;
+            } else {
+              usedIds.add(rawId);
+            }
+            activeOrderedIds.push(block.id);
+          }
         }
-        // Ensure arguments is JSON string, not object
-        if (tc.function?.arguments && typeof tc.function.arguments !== "string") {
-          tc.function.arguments = JSON.stringify(tc.function.arguments);
+      }
+      continue;
+    }
+
+    if (msg.role === "tool") {
+      const rawId = msg.tool_call_id;
+      if (typeof rawId === "string" && activeRemap.has(rawId) && !answeredInTurn.has(activeRemap.get(rawId))) {
+        msg.tool_call_id = activeRemap.get(rawId);
+        answeredInTurn.add(msg.tool_call_id);
+      } else if (!rawId || !TOOL_ID_PATTERN.test(rawId) || answeredInTurn.has(rawId)) {
+        const nextUnanswered = activeOrderedIds.find(id => !answeredInTurn.has(id));
+        if (nextUnanswered) {
+          msg.tool_call_id = nextUnanswered;
+          answeredInTurn.add(nextUnanswered);
+        } else if (!rawId || !TOOL_ID_PATTERN.test(rawId)) {
+          msg.tool_call_id = sanitizeToolId(rawId) || generateToolCallId(i, 0);
         }
+      } else {
+        answeredInTurn.add(rawId);
       }
     }
 
-    // Validate tool_call_id in tool messages (role: "tool")
-    if (msg.role === "tool" && msg.tool_call_id && !TOOL_ID_PATTERN.test(msg.tool_call_id)) {
-      const sanitized = sanitizeToolId(msg.tool_call_id);
-      msg.tool_call_id = sanitized || generateToolCallId(i, 0);
-    }
-
-    // Also validate tool_use blocks in content (Claude format)
     if (Array.isArray(msg.content)) {
       for (let k = 0; k < msg.content.length; k++) {
         const block = msg.content[k];
-        if (block.type === "tool_use" && block.id && !TOOL_ID_PATTERN.test(block.id)) {
-          const sanitized = sanitizeToolId(block.id);
-          block.id = sanitized || generateToolCallId(i, k, block.name);
-        }
-        // Validate tool_use_id in tool_result blocks
-        if (block.type === "tool_result" && block.tool_use_id && !TOOL_ID_PATTERN.test(block.tool_use_id)) {
-          const sanitized = sanitizeToolId(block.tool_use_id);
-          block.tool_use_id = sanitized || generateToolCallId(i, k);
+        if (block?.type === "tool_result") {
+          const rawId = block.tool_use_id;
+          if (typeof rawId === "string" && activeRemap.has(rawId) && !answeredInTurn.has(activeRemap.get(rawId))) {
+            block.tool_use_id = activeRemap.get(rawId);
+            answeredInTurn.add(block.tool_use_id);
+          } else if (!rawId || !TOOL_ID_PATTERN.test(rawId) || answeredInTurn.has(rawId)) {
+            const nextUnanswered = activeOrderedIds.find(id => !answeredInTurn.has(id));
+            if (nextUnanswered) {
+              block.tool_use_id = nextUnanswered;
+              answeredInTurn.add(nextUnanswered);
+            } else if (!rawId || !TOOL_ID_PATTERN.test(rawId)) {
+              block.tool_use_id = sanitizeToolId(rawId) || generateToolCallId(i, k);
+            }
+          } else {
+            answeredInTurn.add(rawId);
+          }
         }
       }
     }
@@ -118,9 +189,13 @@ export function hasToolResults(msg, toolCallIds, nextMessagesSlice) {
   if (Array.isArray(nextMessagesSlice) && nextMessagesSlice.length > 0) {
     const first = nextMessagesSlice[0];
     if (first?.role === "user" && Array.isArray(first.content)) {
-      for (const block of first.content) {
-        if (block?.type === "tool_result" && block.tool_use_id) {
-          foundIds.add(block.tool_use_id);
+      for (const m of nextMessagesSlice) {
+        if (!m || m.role !== "user" || !Array.isArray(m.content)) break;
+        if (!m.content.some(b => b?.type === "tool_result")) break;
+        for (const block of m.content) {
+          if (block?.type === "tool_result" && block.tool_use_id) {
+            foundIds.add(block.tool_use_id);
+          }
         }
       }
     } else {
@@ -132,6 +207,14 @@ export function hasToolResults(msg, toolCallIds, nextMessagesSlice) {
   }
 
   return toolCallIds.every(id => foundIds.has(id));
+}
+
+function isMeaningfulToolResult(block) {
+  if (!block || typeof block !== "object") return false;
+  if (block.is_error === true) return true;
+  if (typeof block.content === "string") return block.content.length > 0;
+  if (Array.isArray(block.content)) return block.content.length > 0;
+  return block.content != null;
 }
 
 export function fixMissingToolResponses(body) {
@@ -153,61 +236,110 @@ export function fixMissingToolResponses(body) {
 
     const answeredIds = new Set();
 
-    if (hasAdjacentClaudeToolResult) {
-      for (const block of nextMsg.content) {
-        if (block?.type === "tool_result" && block.tool_use_id) {
-          answeredIds.add(block.tool_use_id);
-        }
-      }
-    } else if (!isClaude) {
+    if (isClaude) {
       let k = i + 1;
-      while (k < body.messages.length && body.messages[k]?.role === "tool") {
-        const toolMsg = body.messages[k];
-        newMessages.push(toolMsg);
-        if (toolMsg.tool_call_id) answeredIds.add(toolMsg.tool_call_id);
+      while (
+        k < body.messages.length
+        && body.messages[k]?.role === "user"
+        && Array.isArray(body.messages[k].content)
+        && body.messages[k].content.some(b => b?.type === "tool_result")
+      ) {
         k++;
       }
-      i = k - 1;
-    }
 
-    const missingIds = [];
-    for (const id of toolCallIds) {
-      if (!answeredIds.has(id)) {
-        answeredIds.add(id);
-        missingIds.push(id);
+      const seenIndex = new Map();
+      const dedupedToolResults = [];
+      const otherBlocks = [];
+      let hadDuplicates = false;
+
+      for (let mIdx = i + 1; mIdx < k; mIdx++) {
+        for (const block of body.messages[mIdx].content) {
+          if (block?.type === "tool_result") {
+            const id = block.tool_use_id;
+            if (id && seenIndex.has(id)) {
+              hadDuplicates = true;
+              const prevIdx = seenIndex.get(id);
+              if (!isMeaningfulToolResult(dedupedToolResults[prevIdx]) && isMeaningfulToolResult(block)) {
+                dedupedToolResults[prevIdx] = block;
+              }
+            } else {
+              if (id) {
+                seenIndex.set(id, dedupedToolResults.length);
+                answeredIds.add(id);
+              }
+              dedupedToolResults.push(block);
+            }
+          } else {
+            otherBlocks.push(block);
+          }
+        }
       }
-    }
 
-    if (missingIds.length === 0) continue;
+      const missingIds = [];
+      for (const id of toolCallIds) {
+        if (!answeredIds.has(id)) {
+          answeredIds.add(id);
+          missingIds.push(id);
+        }
+      }
 
-    if (isClaude) {
       const injectedBlocks = missingIds.map(id => ({
         type: "tool_result",
         tool_use_id: id,
         content: ""
       }));
-      if (hasAdjacentClaudeToolResult) {
-        let lastResultIdx = -1;
-        for (let b = 0; b < nextMsg.content.length; b++) {
-          if (nextMsg.content[b]?.type === "tool_result") lastResultIdx = b;
+
+      if (k > i + 1) {
+        if (k - (i + 1) > 1 || missingIds.length > 0 || hadDuplicates) {
+          newMessages.push({
+            ...nextMsg,
+            content: [...dedupedToolResults, ...injectedBlocks, ...otherBlocks]
+          });
+        } else {
+          newMessages.push(nextMsg);
         }
-        const clonedContent = [...nextMsg.content];
-        clonedContent.splice(lastResultIdx + 1, 0, ...injectedBlocks);
-        newMessages.push({ ...nextMsg, content: clonedContent });
-        i++;
-      } else {
+        i = k - 1;
+      } else if (missingIds.length > 0) {
         newMessages.push({
           role: "user",
           content: injectedBlocks
         });
       }
     } else {
-      for (const id of missingIds) {
-        newMessages.push({
-          role: "tool",
-          tool_call_id: id,
-          content: ""
-        });
+      let k = i + 1;
+      while (k < body.messages.length && body.messages[k]?.role === "tool") k++;
+
+      const seenToolIdx = new Map();
+      const dedupedToolMsgs = [];
+      for (let mIdx = i + 1; mIdx < k; mIdx++) {
+        const toolMsg = body.messages[mIdx];
+        const id = toolMsg.tool_call_id;
+        if (id) answeredIds.add(id);
+        if (id && seenToolIdx.has(id)) {
+          const prevIdx = seenToolIdx.get(id);
+          const prev = dedupedToolMsgs[prevIdx];
+          const prevHasContent = typeof prev.content === "string" ? prev.content.length > 0 : Boolean(prev.content);
+          const currHasContent = typeof toolMsg.content === "string" ? toolMsg.content.length > 0 : Boolean(toolMsg.content);
+          if (!prevHasContent && currHasContent) {
+            dedupedToolMsgs[prevIdx] = toolMsg;
+          }
+        } else {
+          if (id) seenToolIdx.set(id, dedupedToolMsgs.length);
+          dedupedToolMsgs.push(toolMsg);
+        }
+      }
+      newMessages.push(...dedupedToolMsgs);
+      i = k - 1;
+
+      for (const id of toolCallIds) {
+        if (!answeredIds.has(id)) {
+          answeredIds.add(id);
+          newMessages.push({
+            role: "tool",
+            tool_call_id: id,
+            content: ""
+          });
+        }
       }
     }
   }

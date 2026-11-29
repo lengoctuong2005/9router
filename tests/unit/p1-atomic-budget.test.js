@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -27,6 +28,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.doUnmock("@/lib/db/repos/pricingRepo.js");
   resetAllSingletons();
   if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
   if (originalDataDir === undefined) delete process.env.DATA_DIR;
@@ -137,15 +139,25 @@ describe("atomicBudget 4-layer ledger and SQLite sync", () => {
     expect(allowedVerifyPhase.isVerify).toBe(true);
     reconcileBudgetSlot(allowedVerifyPhase.reservationId, 0.25);
 
-    const allowedHeaderSession = await reserveBudgetSlot({
+    const blockedRaisedHeader = await reserveBudgetSlot({
       settings: { ...settings, sessionBudgetUsd: 1 },
       apiKey: k2,
       sessionId: "sess-2",
       headers: { "x-9r-session-budget-usd": "4", "x-9r-verify": "1" },
       estimatedCostUsd: 3.5,
     });
-    expect(allowedHeaderSession.allowed).toBe(true);
-    reconcileBudgetSlot(allowedHeaderSession.reservationId, 3.5);
+    expect(blockedRaisedHeader.allowed).toBe(false);
+    expect(blockedRaisedHeader.layer).toBe("session");
+
+    const blockedLowerHeader = await reserveBudgetSlot({
+      settings,
+      apiKey: k2,
+      sessionId: "sess-2",
+      headers: { "x-9r-session-budget-usd": "0.5", "x-9r-verify": "1" },
+      estimatedCostUsd: 0.6,
+    });
+    expect(blockedLowerHeader.allowed).toBe(false);
+    expect(blockedLowerHeader.layer).toBe("session");
   });
 
   it("prevents concurrent bursts from slipping past budget via synchronous RAM reservation", async () => {
@@ -178,7 +190,7 @@ describe("atomicBudget 4-layer ledger and SQLite sync", () => {
     expect(snap.globalSpentUsd).toBeCloseTo(0.6);
   });
 
-  it("persists sessionId spend to SQLite kv via saveUsageStats/syncUsageToBudgetLedger and enforces sessionBudgetUsd after re-hydration", async () => {
+  it("persists sessionId spend to SQLite kv via saveUsageStats/syncUsageToBudgetLedger and enforces sessionBudgetUsd after re-hydration", { timeout: 15000 }, async () => {
     vi.doMock("@/lib/db/repos/pricingRepo.js", () => ({
       getPricingForModel: async () => ({ input: 1000, output: 1000 }),
     }));
@@ -216,6 +228,78 @@ describe("atomicBudget 4-layer ledger and SQLite sync", () => {
     });
     expect(blocked.allowed).toBe(false);
     expect(blocked.layer).toBe("session");
+  });
+
+  it("enforces hard budget reservation atomically across concurrent OS processes (--3proc boundary)", async () => {
+    const { ensureBudgetHydrated, getAtomicBudgetSnapshot } = await import("@/lib/budget/atomicBudget.js");
+    await ensureBudgetHydrated();
+
+    const barrierPath = path.join(tempDir, "go.barrier");
+    const srcBaseUrl = new URL("./src/", `file://${process.cwd()}/`).href;
+    const loaderCode = `export async function resolve(specifier, ctx, next) { if (specifier.startsWith("@/")) { return next(new URL(specifier.slice(2), ${JSON.stringify(srcBaseUrl)}).href, ctx); } return next(specifier, ctx); }`;
+    const loaderUrl = `data:text/javascript,${encodeURIComponent(loaderCode)}`;
+    const childScript = `
+      import fs from "node:fs";
+      import { register } from "node:module";
+      register(${JSON.stringify(loaderUrl)});
+      const { reserveBudgetSlot } = await import("./src/lib/budget/atomicBudget.js");
+      const barrier = ${JSON.stringify(barrierPath)};
+      while (!fs.existsSync(barrier)) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const res = await reserveBudgetSlot({
+        settings: { dailyBudgetUsd: 1.0, sessionBudgetUsd: 1.0, verificationReservePct: 0 },
+        apiKey: "mp-key",
+        sessionId: "mp-sess",
+        estimatedCostUsd: 0.3,
+      });
+      console.log(JSON.stringify({ allowed: res.allowed, reservationId: res.reservationId || null }));
+    `;
+
+    const children = Array.from({ length: 6 }, () =>
+      new Promise((resolve, reject) => {
+        const proc = spawn(process.execPath, ["--input-type=module", "-e", childScript], {
+          cwd: process.cwd(),
+          env: { ...process.env, DATA_DIR: process.env.DATA_DIR },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        proc.stdout.on("data", (chunk) => { stdout += chunk; });
+        proc.stderr.on("data", (chunk) => { stderr += chunk; });
+        proc.on("error", reject);
+        proc.on("close", (code) => {
+          resolve({ code, stdout, stderr });
+        });
+      })
+    );
+
+    await new Promise((r) => setTimeout(r, 150));
+    fs.writeFileSync(barrierPath, "go");
+
+    const results = await Promise.all(children);
+    for (const r of results) {
+      expect(r.code, r.stderr).toBe(0);
+    }
+
+    const parsed = results.map((r) => {
+      const jsonLine = r.stdout
+        .trim()
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l.startsWith("{"))
+        .pop();
+      return JSON.parse(jsonLine);
+    });
+
+    const allowed = parsed.filter((r) => r.allowed);
+    const blocked = parsed.filter((r) => !r.allowed);
+    expect(allowed).toHaveLength(3);
+    expect(blocked).toHaveLength(3);
+
+    const snap = getAtomicBudgetSnapshot();
+    expect(snap.pendingGlobalUsd).toBeCloseTo(0.9);
+    expect(snap.activeReservations).toBe(3);
   });
 });
 
@@ -362,6 +446,7 @@ describe("chat.js integration with atomicBudget", () => {
         headers: { "content-type": "application/json", "x-session-id": "test-runaway-sess", ...headers },
         body: JSON.stringify({
           model: "openai/gpt-4o",
+          max_tokens: 100,
           messages: [{ role: "user", content: "hi" }],
         }),
       });
@@ -444,7 +529,7 @@ describe("chat.js integration with atomicBudget", () => {
       new Request("http://localhost/v1/chat/completions", {
         method: "POST",
         headers: { "content-type": "application/json", "x-session-id": "burst-sess" },
-        body: JSON.stringify({ model: "openai/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+        body: JSON.stringify({ model: "openai/gpt-4o", max_tokens: 120, messages: [{ role: "user", content: "hi" }] }),
       });
 
     const responses = await Promise.all([

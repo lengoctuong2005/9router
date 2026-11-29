@@ -183,9 +183,18 @@ export function attachSlotToResponse(response, release) {
     release();
     return response;
   }
+  let started = false;
+  const idleTimer = setImmediate(() => {
+    if (!started) release();
+  });
+  idleTimer.unref?.();
   const reader = response.body.getReader();
   const wrappedBody = new ReadableStream({
     async pull(controller) {
+      if (!started) {
+        started = true;
+        clearImmediate(idleTimer);
+      }
       try {
         const { done, value } = await reader.read();
         if (done) {
@@ -200,6 +209,8 @@ export function attachSlotToResponse(response, release) {
       }
     },
     async cancel(reason) {
+      started = true;
+      clearImmediate(idleTimer);
       try {
         await reader.cancel(reason);
       } finally {

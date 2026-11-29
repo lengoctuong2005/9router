@@ -51,6 +51,21 @@ function hasOpenssl() {
   return res.status === 0;
 }
 
+function createStaleUnixSocket(sockPath) {
+  const res = spawnSync(
+    process.execPath,
+    [
+      "-e",
+      'const net=require("net");net.createServer().listen(process.argv[1],()=>{process.kill(process.pid,"SIGKILL")});',
+      sockPath,
+    ],
+    { encoding: "utf8" }
+  );
+  if (!fs.existsSync(sockPath)) {
+    throw new Error(`Failed to create stale unix socket at ${sockPath}: ${res.stderr || res.status}`);
+  }
+}
+
 describe("P2-3 9router doctor", () => {
   it("reports all 12 checks passing on a healthy isolated fixture", async () => {
     const fx = createTempFixture();
@@ -102,7 +117,7 @@ describe("P2-3 9router doctor", () => {
 
       const runDir = path.join(fx.dataDir, "run");
       fs.mkdirSync(runDir, { recursive: true });
-      fs.writeFileSync(path.join(runDir, "worker.sock"), "");
+      createStaleUnixSocket(path.join(runDir, "worker.sock"));
 
       const claudeDir = path.join(fx.homeDir, ".claude");
       fs.mkdirSync(claudeDir, { recursive: true, mode: 0o700 });
@@ -191,7 +206,7 @@ describe("P2-3 9router doctor", () => {
       const runDir = path.join(fx.dataDir, "run");
       fs.mkdirSync(runDir, { recursive: true });
       const staleSock = path.join(runDir, "worker.sock");
-      fs.writeFileSync(staleSock, "");
+      createStaleUnixSocket(staleSock);
 
       const report = await runDoctor({
         dataDir: fx.dataDir,
@@ -329,5 +344,297 @@ describe("P2-3 9router doctor", () => {
       port: 20128,
       dataDir: "/tmp/x",
     });
+  });
+
+  it("fails closed on --fix when backup creation fails", async () => {
+    const fx = createTempFixture();
+    const backupsDir = path.join(fx.dbDir, "backups");
+    try {
+      const dbPath = path.join(fx.dbDir, "data.sqlite");
+      createValidDb(dbPath);
+      fs.chmodSync(dbPath, 0o644);
+
+      const vaultKey = path.join(fx.dataDir, ".vault-key");
+      fs.writeFileSync(vaultKey, "test-vault-key", { mode: 0o644 });
+      fs.chmodSync(vaultKey, 0o644);
+
+      const headroomDir = path.join(fx.dataDir, "headroom");
+      fs.mkdirSync(headroomDir, { recursive: true });
+      const stalePid = path.join(headroomDir, "proxy.pid");
+      fs.writeFileSync(stalePid, "999999\n");
+
+      fs.mkdirSync(backupsDir, { recursive: true, mode: 0o500 });
+      fs.chmodSync(backupsDir, 0o500);
+
+      await expect(
+        runDoctor({
+          dataDir: fx.dataDir,
+          homeDir: fx.homeDir,
+          port: 20128,
+          probeNetwork: false,
+          fix: true,
+          hostsPath: path.join(fx.root, "hosts"),
+        })
+      ).rejects.toThrow();
+
+      expect(fs.statSync(vaultKey).mode & 0o777).toBe(0o644);
+      expect(fs.statSync(dbPath).mode & 0o777).toBe(0o644);
+      expect(fs.existsSync(stalePid)).toBe(true);
+    } finally {
+      try {
+        fs.chmodSync(backupsDir, 0o700);
+      } catch {}
+      fs.rmSync(fx.root, { recursive: true, force: true });
+    }
+  });
+
+  it("creates a consistent SQLite backup including uncheckpointed WAL frames before wal_checkpoint", async () => {
+    const fx = createTempFixture();
+    let writer = null;
+    try {
+      const dbPath = path.join(fx.dbDir, "data.sqlite");
+      writer = new DatabaseSync(dbPath);
+      writer.exec(
+        "PRAGMA journal_mode=WAL;" +
+          "PRAGMA wal_autocheckpoint=0;" +
+          "CREATE TABLE providerConnections (id TEXT PRIMARY KEY, data TEXT);" +
+          "INSERT INTO providerConnections (id, data) VALUES ('c1', '{\"apiKey\":\"enc:v1:abc\"}');" +
+          "INSERT INTO providerConnections (id, data) VALUES ('c2', '{\"apiKey\":\"enc:v1:wal-only\"}');"
+      );
+      fs.chmodSync(dbPath, 0o600);
+      expect(fs.existsSync(`${dbPath}-wal`)).toBe(true);
+      expect(fs.statSync(`${dbPath}-wal`).size).toBeGreaterThan(0);
+
+      const vaultKey = path.join(fx.dataDir, ".vault-key");
+      fs.writeFileSync(vaultKey, "test-vault-key", { mode: 0o600 });
+      fs.chmodSync(vaultKey, 0o600);
+
+      const report = await runDoctor({
+        dataDir: fx.dataDir,
+        homeDir: fx.homeDir,
+        port: 20128,
+        probeNetwork: false,
+        fix: true,
+        hostsPath: path.join(fx.root, "hosts"),
+      });
+
+      const walFix = report.fixesApplied.find((f) => f.action === "wal_checkpoint");
+      expect(walFix).toBeTruthy();
+
+      const backupDbPath = path.join(report.backupDir, "db", "data.sqlite");
+      expect(fs.existsSync(backupDbPath)).toBe(true);
+      const backupDb = new DatabaseSync(backupDbPath, { readOnly: true });
+      try {
+        const rows = backupDb
+          .prepare("SELECT id FROM providerConnections ORDER BY id")
+          .all()
+          .map((r) => r.id);
+        expect(rows).toEqual(["c1", "c2"]);
+      } finally {
+        backupDb.close();
+      }
+    } finally {
+      try {
+        if (writer) writer.close();
+      } catch {}
+      fs.rmSync(fx.root, { recursive: true, force: true });
+    }
+  });
+
+  it("backs up distinct external same-basename configs without collision", async () => {
+    const fx = createTempFixture();
+    try {
+      const claudeDir = path.join(fx.homeDir, ".claude");
+      const geminiDir = path.join(fx.homeDir, ".gemini");
+      fs.mkdirSync(claudeDir, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(geminiDir, { recursive: true, mode: 0o700 });
+
+      const claudeCfg = path.join(claudeDir, "settings.json");
+      const geminiCfg = path.join(geminiDir, "settings.json");
+      fs.writeFileSync(claudeCfg, '{"agent":"claude"}', { mode: 0o644 });
+      fs.writeFileSync(geminiCfg, '{"agent":"gemini"}', { mode: 0o644 });
+      fs.chmodSync(claudeCfg, 0o644);
+      fs.chmodSync(geminiCfg, 0o644);
+
+      const report = await runDoctor({
+        dataDir: fx.dataDir,
+        homeDir: fx.homeDir,
+        port: 20128,
+        probeNetwork: false,
+        fix: true,
+        hostsPath: path.join(fx.root, "hosts"),
+      });
+
+      expect(fs.statSync(claudeCfg).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(geminiCfg).mode & 0o777).toBe(0o600);
+
+      const extRoot = path.join(report.backupDir, "__external__");
+      const claudeBackup = path.join(
+        extRoot,
+        "root",
+        path.resolve(claudeCfg).slice(path.parse(path.resolve(claudeCfg)).root.length)
+      );
+      const geminiBackup = path.join(
+        extRoot,
+        "root",
+        path.resolve(geminiCfg).slice(path.parse(path.resolve(geminiCfg)).root.length)
+      );
+      expect(claudeBackup).not.toBe(geminiBackup);
+      expect(fs.readFileSync(claudeBackup, "utf8")).toBe('{"agent":"claude"}');
+      expect(fs.readFileSync(geminiBackup, "utf8")).toBe('{"agent":"gemini"}');
+    } finally {
+      fs.rmSync(fx.root, { recursive: true, force: true });
+    }
+  });
+
+  it("retains regular .sock files and symlinks while removing only real stale sockets", async () => {
+    const fx = createTempFixture();
+    try {
+      const runDir = path.join(fx.dataDir, "run");
+      fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+
+      const regularSock = path.join(runDir, "regular.sock");
+      fs.writeFileSync(regularSock, "keep-me", { mode: 0o600 });
+
+      const outsideTarget = path.join(fx.root, "outside.sock");
+      fs.writeFileSync(outsideTarget, "outside", { mode: 0o600 });
+      const symlinkSock = path.join(runDir, "link.sock");
+      fs.symlinkSync(outsideTarget, symlinkSock);
+
+      const staleSock = path.join(runDir, "stale.sock");
+      createStaleUnixSocket(staleSock);
+
+      const report = await runDoctor({
+        dataDir: fx.dataDir,
+        homeDir: fx.homeDir,
+        port: 20128,
+        probeNetwork: false,
+        fix: true,
+        hostsPath: path.join(fx.root, "hosts"),
+      });
+
+      expect(fs.existsSync(regularSock)).toBe(true);
+      expect(fs.readFileSync(regularSock, "utf8")).toBe("keep-me");
+      expect(fs.lstatSync(symlinkSock).isSymbolicLink()).toBe(true);
+      expect(fs.readFileSync(outsideTarget, "utf8")).toBe("outside");
+      expect(fs.existsSync(staleSock)).toBe(false);
+      expect(report.fixesApplied.filter((f) => f.action === "remove_stale_socket").map((f) => f.path)).toEqual([
+        staleSock,
+      ]);
+    } finally {
+      fs.rmSync(fx.root, { recursive: true, force: true });
+    }
+  });
+
+  it("uses consistent SQLite backup for permission repair and reuses it for wal_checkpoint", async () => {
+    const fx = createTempFixture();
+    let writer = null;
+    try {
+      const dbPath = path.join(fx.dbDir, "data.sqlite");
+      writer = new DatabaseSync(dbPath);
+      writer.exec(
+        "PRAGMA journal_mode=WAL;" +
+          "PRAGMA wal_autocheckpoint=0;" +
+          "CREATE TABLE providerConnections (id TEXT PRIMARY KEY, data TEXT);" +
+          "INSERT INTO providerConnections (id, data) VALUES ('c1', '{\"apiKey\":\"enc:v1:abc\"}');" +
+          "INSERT INTO providerConnections (id, data) VALUES ('c2', '{\"apiKey\":\"enc:v1:wal-only\"}');"
+      );
+      fs.chmodSync(dbPath, 0o644);
+
+      const vaultKey = path.join(fx.dataDir, ".vault-key");
+      fs.writeFileSync(vaultKey, "test-vault-key", { mode: 0o600 });
+      fs.chmodSync(vaultKey, 0o600);
+
+      const report = await runDoctor({
+        dataDir: fx.dataDir,
+        homeDir: fx.homeDir,
+        port: 20128,
+        probeNetwork: false,
+        fix: true,
+        hostsPath: path.join(fx.root, "hosts"),
+      });
+
+      expect(fs.statSync(dbPath).mode & 0o777).toBe(0o600);
+      expect(report.fixesApplied.some((f) => f.action === "chmod" && f.path === dbPath)).toBe(true);
+      expect(report.fixesApplied.some((f) => f.action === "wal_checkpoint" && f.path === dbPath)).toBe(true);
+
+      const backupDbPath = path.join(report.backupDir, "db", "data.sqlite");
+      const backupDb = new DatabaseSync(backupDbPath, { readOnly: true });
+      try {
+        const rows = backupDb
+          .prepare("SELECT id FROM providerConnections ORDER BY id")
+          .all()
+          .map((r) => r.id);
+        expect(rows).toEqual(["c1", "c2"]);
+      } finally {
+        backupDb.close();
+      }
+    } finally {
+      try {
+        if (writer) writer.close();
+      } catch {}
+      fs.rmSync(fx.root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails deterministically before mutations when backup root is blocked or SQLite is corrupt", async () => {
+    const fx = createTempFixture();
+    try {
+      const dbPath = path.join(fx.dbDir, "data.sqlite");
+      createValidDb(dbPath);
+      fs.chmodSync(dbPath, 0o644);
+
+      const vaultKey = path.join(fx.dataDir, ".vault-key");
+      fs.writeFileSync(vaultKey, "test-vault-key", { mode: 0o644 });
+      fs.chmodSync(vaultKey, 0o644);
+
+      const headroomDir = path.join(fx.dataDir, "headroom");
+      fs.mkdirSync(headroomDir, { recursive: true });
+      const stalePid = path.join(headroomDir, "proxy.pid");
+      fs.writeFileSync(stalePid, "999999\n");
+
+      const runDir = path.join(fx.dataDir, "run");
+      fs.mkdirSync(runDir, { recursive: true });
+      const staleSock = path.join(runDir, "worker.sock");
+      createStaleUnixSocket(staleSock);
+
+      const backupsBlocker = path.join(fx.dbDir, "backups");
+      fs.writeFileSync(backupsBlocker, "not-a-directory");
+
+      await expect(
+        runDoctor({
+          dataDir: fx.dataDir,
+          homeDir: fx.homeDir,
+          port: 20128,
+          probeNetwork: false,
+          fix: true,
+          hostsPath: path.join(fx.root, "hosts"),
+        })
+      ).rejects.toThrow();
+
+      expect(fs.statSync(vaultKey).mode & 0o777).toBe(0o644);
+      expect(fs.statSync(dbPath).mode & 0o777).toBe(0o644);
+      expect(fs.existsSync(stalePid)).toBe(true);
+      expect(fs.existsSync(staleSock)).toBe(true);
+
+      fs.rmSync(backupsBlocker, { force: true });
+      fs.writeFileSync(dbPath, "corrupt-sqlite-data");
+      fs.chmodSync(dbPath, 0o644);
+
+      const report2 = await runDoctor({
+        dataDir: fx.dataDir,
+        homeDir: fx.homeDir,
+        port: 20128,
+        probeNetwork: false,
+        fix: true,
+        hostsPath: path.join(fx.root, "hosts"),
+      });
+
+      expect(fs.statSync(dbPath).mode & 0o777).toBe(0o644);
+      expect(fs.existsSync(path.join(report2.backupDir, "db", "data.sqlite"))).toBe(false);
+      expect(report2.fixesApplied.some((f) => f.path === dbPath)).toBe(false);
+    } finally {
+      fs.rmSync(fx.root, { recursive: true, force: true });
+    }
   });
 });

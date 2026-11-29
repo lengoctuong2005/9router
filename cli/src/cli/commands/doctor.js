@@ -682,7 +682,15 @@ async function checkIpcTopology(ctx) {
   }
   let entries = [];
   try {
-    entries = fs.readdirSync(runDir).filter((e) => e.endsWith(".sock"));
+    entries = fs.readdirSync(runDir).filter((e) => {
+      if (!e.endsWith(".sock")) return false;
+      try {
+        const st = fs.lstatSync(path.join(runDir, e));
+        return !st.isSymbolicLink() && st.isSocket();
+      } catch {
+        return false;
+      }
+    });
   } catch {}
   const results = await Promise.all(entries.map((e) => testUnixSocket(path.join(runDir, e))));
   const stale = results.filter((r) => !r.alive);
@@ -821,27 +829,92 @@ function checkRuntimeBloat(ctx) {
   };
 }
 
+function pathExists(targetPath) {
+  try {
+    fs.lstatSync(targetPath);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code !== "ENOENT");
+  }
+}
+
+function resolveBackupDest(src, backupDir, rootRef) {
+  const resolvedSrc = path.resolve(src);
+  const resolvedRoot = path.resolve(rootRef);
+  const rawRel = path.relative(resolvedRoot, resolvedSrc);
+  let safeRel;
+  if (path.isAbsolute(rawRel) || rawRel.startsWith("..")) {
+    const parsed = path.parse(resolvedSrc);
+    const withoutRoot = resolvedSrc.slice(parsed.root.length);
+    const driveTag = parsed.root.replace(/[^a-zA-Z0-9_-]/g, "");
+    safeRel = path.join("__external__", driveTag || "root", withoutRoot);
+  } else {
+    safeRel = rawRel.replace(/\.\./g, "__");
+  }
+  const resolvedBackupDir = path.resolve(backupDir);
+  const resolvedDest = path.resolve(resolvedBackupDir, safeRel);
+  if (!resolvedDest.startsWith(resolvedBackupDir + path.sep)) return null;
+  return resolvedDest;
+}
+
 function safeCopyBackup(src, backupDir, rootRef) {
   try {
     const stat = fs.lstatSync(src);
-    if (stat.isSymbolicLink() || !stat.isFile()) return;
-    const rawRel = path.relative(rootRef, src);
-    const safeRel = path.isAbsolute(rawRel) || rawRel.startsWith("..")
-      ? path.join("__external__", path.basename(src))
-      : rawRel.replace(/\.\./g, "__");
-    const resolvedBackupDir = path.resolve(backupDir);
-    const resolvedDest = path.resolve(resolvedBackupDir, safeRel);
-    if (!resolvedDest.startsWith(resolvedBackupDir + path.sep)) return;
+    if (stat.isSymbolicLink() || !stat.isFile()) return false;
+    const resolvedDest = resolveBackupDest(src, backupDir, rootRef);
+    if (!resolvedDest || pathExists(resolvedDest)) return false;
     fs.mkdirSync(path.dirname(resolvedDest), { recursive: true, mode: 0o700 });
-    fs.copyFileSync(src, resolvedDest);
+    fs.copyFileSync(src, resolvedDest, fs.constants.COPYFILE_EXCL);
     if (process.platform !== "win32") fs.chmodSync(resolvedDest, 0o600);
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function backupSqliteFile(src, backupDir, rootRef, nodeSqlite) {
+  if (!nodeSqlite || !nodeSqlite.DatabaseSync || typeof nodeSqlite.backup !== "function") {
+    return false;
+  }
+  let db = null;
+  let tmpDest = null;
+  try {
+    const stat = fs.lstatSync(src);
+    if (stat.isSymbolicLink() || !stat.isFile()) return false;
+    const resolvedDest = resolveBackupDest(src, backupDir, rootRef);
+    if (!resolvedDest || pathExists(resolvedDest)) return false;
+    fs.mkdirSync(path.dirname(resolvedDest), { recursive: true, mode: 0o700 });
+    tmpDest = `${resolvedDest}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
+    db = new nodeSqlite.DatabaseSync(src, { readOnly: true });
+    await nodeSqlite.backup(db, tmpDest);
+    if (process.platform !== "win32") fs.chmodSync(tmpDest, 0o600);
+    fs.linkSync(tmpDest, resolvedDest);
+    fs.unlinkSync(tmpDest);
+    tmpDest = null;
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      if (db) db.close();
+    } catch {}
+    if (tmpDest) {
+      try {
+        fs.rmSync(tmpDest, { force: true });
+      } catch {}
+    }
+  }
 }
 
 async function applySafeFixes(ctx, initialChecks) {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const backupDir = path.join(ctx.dataDir, "db", "backups", `doctor-fix-${stamp}`);
-  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  const backupsRoot = path.join(ctx.dataDir, "db", "backups");
+  fs.mkdirSync(backupsRoot, { recursive: true, mode: 0o700 });
+  const backupDir = path.join(
+    backupsRoot,
+    `doctor-fix-${stamp}-${crypto.randomBytes(2).toString("hex")}`
+  );
+  fs.mkdirSync(backupDir, { mode: 0o700 });
   if (process.platform !== "win32") {
     try {
       fs.chmodSync(backupDir, 0o700);
@@ -859,6 +932,10 @@ async function applySafeFixes(ctx, initialChecks) {
     path.join(ctx.dataDir, "tunnel", "cloudflared.pid"),
   ];
 
+  const nodeSqlite = getNodeSqlite();
+  const dataDb = path.resolve(path.join(ctx.dataDir, "db", "data.sqlite"));
+  let dataDbBackupReady = false;
+
   if (process.platform !== "win32") {
     for (const t of targets) {
       try {
@@ -866,7 +943,17 @@ async function applySafeFixes(ctx, initialChecks) {
         if (stat.isSymbolicLink()) continue;
         const mode = stat.mode & 0o777;
         if ((mode & 0o077) !== 0) {
-          if (stat.isFile()) safeCopyBackup(t.path, backupDir, ctx.dataDir);
+          if (stat.isFile()) {
+            if (path.resolve(t.path) === dataDb) {
+              const pre = checkSqliteFile(dataDb, nodeSqlite);
+              if (!pre.ok) continue;
+              const backedUp = await backupSqliteFile(dataDb, backupDir, ctx.dataDir, nodeSqlite);
+              if (!backedUp) continue;
+              dataDbBackupReady = true;
+            } else if (!safeCopyBackup(t.path, backupDir, ctx.dataDir)) {
+              continue;
+            }
+          }
           fs.chmodSync(t.path, t.expectedMode);
           fixesApplied.push({ action: "chmod", path: t.path, mode: `0${t.expectedMode.toString(8)}` });
         }
@@ -884,7 +971,7 @@ async function applySafeFixes(ctx, initialChecks) {
     const pid = readPidFile(pf);
     if (pid === null) continue;
     if (!isPidAlive(pid)) {
-      safeCopyBackup(pf, backupDir, ctx.dataDir);
+      if (!safeCopyBackup(pf, backupDir, ctx.dataDir)) continue;
       try {
         fs.unlinkSync(pf);
         fixesApplied.push({ action: "remove_stale_pid", path: pf });
@@ -897,35 +984,34 @@ async function applySafeFixes(ctx, initialChecks) {
     for (const sock of ipcCheck.details.stale) {
       try {
         const stat = fs.lstatSync(sock);
-        if (stat.isSymbolicLink()) continue;
+        if (stat.isSymbolicLink() || !stat.isSocket()) continue;
         fs.unlinkSync(sock);
         fixesApplied.push({ action: "remove_stale_socket", path: sock });
       } catch {}
     }
   }
 
-  const nodeSqlite = getNodeSqlite();
-  if (nodeSqlite && nodeSqlite.DatabaseSync) {
-    const dataDb = path.join(ctx.dataDir, "db", "data.sqlite");
-    if (fs.existsSync(dataDb)) {
-      let isSymlink = false;
-      try {
-        isSymlink = fs.lstatSync(dataDb).isSymbolicLink();
-      } catch {}
-      if (!isSymlink) {
-        const pre = checkSqliteFile(dataDb, nodeSqlite);
-        if (pre.ok) {
-          safeCopyBackup(dataDb, backupDir, ctx.dataDir);
-          let db = null;
+  if (nodeSqlite && nodeSqlite.DatabaseSync && fs.existsSync(dataDb)) {
+    let isRegularFile = false;
+    try {
+      const st = fs.lstatSync(dataDb);
+      isRegularFile = !st.isSymbolicLink() && st.isFile();
+    } catch {}
+    if (isRegularFile) {
+      const pre = checkSqliteFile(dataDb, nodeSqlite);
+      if (
+        pre.ok &&
+        (dataDbBackupReady || (await backupSqliteFile(dataDb, backupDir, ctx.dataDir, nodeSqlite)))
+      ) {
+        let db = null;
+        try {
+          db = new nodeSqlite.DatabaseSync(dataDb);
+          db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+          fixesApplied.push({ action: "wal_checkpoint", path: dataDb });
+        } catch {} finally {
           try {
-            db = new nodeSqlite.DatabaseSync(dataDb);
-            db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-            fixesApplied.push({ action: "wal_checkpoint", path: dataDb });
-          } catch {} finally {
-            try {
-              if (db) db.close();
-            } catch {}
-          }
+            if (db) db.close();
+          } catch {}
         }
       }
     }

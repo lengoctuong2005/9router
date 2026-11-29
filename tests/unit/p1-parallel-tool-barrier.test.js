@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fixMissingToolResponses, hasToolResults } from "../../open-sse/translator/concerns/toolCall.js";
+import { ensureToolCallIds, fixMissingToolResponses, hasToolResults } from "../../open-sse/translator/concerns/toolCall.js";
 
 describe("P1-1: 100% Parallel Tool Integrity Barrier", () => {
   describe("hasToolResults", () => {
@@ -220,6 +220,75 @@ describe("P1-1: 100% Parallel Tool Integrity Barrier", () => {
         content: [{ type: "tool_result", tool_use_id: "tu_z", content: "" }],
       });
       expect(interruptedBody.messages[2]).toEqual({ role: "user", content: "never mind" });
+    });
+
+    it("consolidates parallel Claude tool_result blocks split across consecutive user messages and deduplicates empty stubs", () => {
+      const body = {
+        messages: [
+          {
+            role: "assistant",
+            content: [
+              { type: "tool_use", id: "tu_1", name: "t1", input: {} },
+              { type: "tool_use", id: "tu_2", name: "t2", input: {} },
+              { type: "tool_use", id: "tu_3", name: "t3", input: {} },
+            ],
+          },
+          {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "tu_1", content: "" },
+              { type: "tool_result", tool_use_id: "tu_2", content: "actual-2" },
+            ],
+          },
+          {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "tu_1", content: "actual-1" },
+              { type: "tool_result", tool_use_id: "tu_3", content: "actual-3" },
+            ],
+          },
+        ],
+      };
+
+      expect(hasToolResults(null, ["tu_1", "tu_2", "tu_3"], body.messages.slice(1))).toBe(true);
+      fixMissingToolResponses(body);
+      expect(body.messages).toHaveLength(2);
+      expect(body.messages[1].content).toEqual([
+        { type: "tool_result", tool_use_id: "tu_1", content: "actual-1" },
+        { type: "tool_result", tool_use_id: "tu_2", content: "actual-2" },
+        { type: "tool_result", tool_use_id: "tu_3", content: "actual-3" },
+      ]);
+    });
+  });
+
+  describe("ensureToolCallIds linkage", () => {
+    it("preserves tool-result linkage when parallel tool calls have invalid or colliding IDs", () => {
+      const body = {
+        messages: [
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              { id: "call:1", type: "function", function: { name: "f1", arguments: "{}" } },
+              { id: "call.1", type: "function", function: { name: "f2", arguments: "{}" } },
+              { id: ":::", type: "function", function: { name: "f3", arguments: "{}" } },
+            ],
+          },
+          { role: "tool", tool_call_id: "call:1", content: "out_1" },
+          { role: "tool", tool_call_id: "call.1", content: "out_2" },
+          { role: "tool", tool_call_id: ":::", content: "out_3" },
+        ],
+      };
+
+      ensureToolCallIds(body);
+      const ids = body.messages[0].tool_calls.map((tc) => tc.id);
+      expect(new Set(ids).size).toBe(3);
+      expect(ids.every((id) => /^[a-zA-Z0-9_-]+$/.test(id))).toBe(true);
+      expect(body.messages.slice(1).map((m) => m.tool_call_id)).toEqual(ids);
+
+      fixMissingToolResponses(body);
+      expect(body.messages).toHaveLength(4);
+      expect(body.messages.slice(1).map((m) => m.content)).toEqual(["out_1", "out_2", "out_3"]);
     });
   });
 });

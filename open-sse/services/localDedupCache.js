@@ -11,17 +11,83 @@ const stats = {
   coalesced: 0,
 };
 
-function readCacheHeader(headers) {
+function readHeader(headers, targetName) {
   if (!headers) return null;
+  const lowerTarget = targetName.toLowerCase();
   if (typeof headers.get === "function") {
-    return headers.get("x-9r-cache");
+    return headers.get(targetName);
   }
   if (typeof headers === "object") {
     for (const [k, v] of Object.entries(headers)) {
-      if (k.toLowerCase() === "x-9r-cache") return v;
+      if (k.toLowerCase() === lowerTarget) return v;
     }
   }
   return null;
+}
+
+function isEventStreamResponse(response) {
+  const ct = readHeader(response?.headers, "content-type");
+  return typeof ct === "string" && ct.toLowerCase().includes("text/event-stream");
+}
+
+function hasToolSignals(body) {
+  if (!body || typeof body !== "object") return false;
+  if (Array.isArray(body.tools) && body.tools.length > 0) return true;
+  if (Array.isArray(body.functions) && body.functions.length > 0) return true;
+  if (body.tool_choice != null || body.function_call != null) return true;
+  if (body.toolConfig != null || body.tool_config != null) return true;
+
+  if (Array.isArray(body.messages)) {
+    for (const msg of body.messages) {
+      if (!msg || typeof msg !== "object") continue;
+      if (msg.role === "tool" || msg.role === "function") return true;
+      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) return true;
+      if (msg.function_call != null) return true;
+      if (Array.isArray(msg.content)) {
+        for (const block of msg.content) {
+          if (
+            block &&
+            typeof block === "object" &&
+            (block.type === "tool_use" ||
+              block.type === "tool_result" ||
+              block.type === "server_tool_use" ||
+              block.type === "mcp_tool_use" ||
+              block.type === "mcp_tool_result")
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(body.contents)) {
+    for (const item of body.contents) {
+      if (!item || !Array.isArray(item.parts)) continue;
+      for (const part of item.parts) {
+        if (part && typeof part === "object" && (part.functionCall != null || part.functionResponse != null)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(body.input)) {
+    for (const item of body.input) {
+      if (!item || typeof item !== "object") continue;
+      if (
+        item.role === "tool" ||
+        item.type === "function_call" ||
+        item.type === "function_call_output" ||
+        item.type === "tool_call" ||
+        item.type === "tool_result"
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 function stableStringify(value) {
@@ -57,16 +123,14 @@ export function buildRequestDedupKey({ model, body, scope } = {}) {
 function isCacheEligible({ body, cacheable }) {
   if (cacheable === false) return false;
   if (body?.stream === true) return false;
-  const optIn = cacheable === true;
-  const temp = body?.temperature;
-  if (typeof temp === "number" && temp > 0.1 && !optIn) {
-    return false;
-  }
-  return true;
+  if (hasToolSignals(body)) return false;
+  if (cacheable === true) return true;
+  return body?.temperature === 0;
 }
 
 function setLruEntry(key, response, ttlMs) {
   if (typeof response?.clone !== "function") return;
+  if (isEventStreamResponse(response)) return;
   if (cacheStore.has(key)) {
     cacheStore.delete(key);
   } else if (cacheStore.size >= MAX_CACHE_ENTRIES) {
@@ -108,8 +172,11 @@ export async function getCachedOrExecute({
   }
 
   if (inFlightStore.has(effectiveKey)) {
-    stats.coalesced++;
     const sharedRes = await inFlightStore.get(effectiveKey);
+    if (isEventStreamResponse(sharedRes)) {
+      return execute();
+    }
+    stats.coalesced++;
     return typeof sharedRes?.clone === "function" ? sharedRes.clone() : sharedRes;
   }
 
@@ -125,6 +192,9 @@ export async function getCachedOrExecute({
   inFlightStore.set(effectiveKey, promise);
   try {
     const res = await promise;
+    if (isEventStreamResponse(res)) {
+      return res;
+    }
     return typeof res?.clone === "function" ? res.clone() : res;
   } finally {
     inFlightStore.delete(effectiveKey);

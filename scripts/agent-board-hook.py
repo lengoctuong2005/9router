@@ -264,6 +264,11 @@ def extract_tool_targets(payload):
         targets, op = parse_shell_targets(command, cwd)
         return targets, op, tool_name
 
+    if tool_name in ("WebFetch", "web_fetch", "WebSearch", "google_web_search") or tool_name.startswith(
+        ("mcp__fetch__", "mcp__exa__", "mcp__tavily__")
+    ):
+        return [str(tool_input.get("url") or tool_input.get("query") or tool_name)], "read", tool_name
+
     return [], None, tool_name
 
 
@@ -472,16 +477,30 @@ def handle_pre_tool(payload, harness, session_id, cwd, project_root, port, deadl
         return
 
     override = os.environ.get("NINEROUTER_OVERRIDE", "").strip() == "1"
+    tool_input = (
+        payload.get("tool_input")
+        if isinstance(payload.get("tool_input"), dict)
+        else (payload.get("args") if isinstance(payload.get("args"), dict) else {})
+    )
+    challenge_id = str(
+        tool_input.get("challengeId") or os.environ.get("NINEROUTER_2FA_CHALLENGE_ID") or ""
+    ).strip()
+    approval_token = str(
+        tool_input.get("approvalToken") or os.environ.get("NINEROUTER_2FA_TOKEN") or ""
+    ).strip()
     check_req = {
         "action": "conflict.check",
         "sessionId": session_id,
         "paths": paths[:50],
-        "op": op or "edit",
+        "op": op if op in ("edit", "write", "create", "delete", "move", "bash_rm") else "edit",
         "cwd": cwd[:512],
         "projectRoot": project_root[:512],
     }
     if command:
-        check_req["command"] = command[:4000]
+        check_req["command"] = command[:16384]
+    if challenge_id and approval_token:
+        check_req["challengeId"] = challenge_id[:256]
+        check_req["approvalToken"] = approval_token[:256]
 
     try:
         res = post_api(check_req, port, deadline)
@@ -501,6 +520,23 @@ def handle_pre_tool(payload, harness, session_id, cwd, project_root, port, deadl
     conflicts = []
     overridden = override
     if isinstance(res, dict):
+        shell_guard = res.get("shellGuard")
+        blocked_items = (
+            [item for item in shell_guard if isinstance(item, dict) and item.get("verdict") == "block"]
+            if isinstance(shell_guard, list)
+            else []
+        )
+        taint_blocked = bool(res.get("taintBlocked")) or bool(blocked_items)
+        if taint_blocked:
+            reason = str(res.get("taintBlockReason") or "").strip()
+            if not reason:
+                reason = "; ".join(
+                    str(item.get("reason") or "").strip()
+                    for item in blocked_items
+                    if item.get("reason")
+                )
+            emit_deny(harness, f"9Router Taint Guard blocked command: {reason or 'tainted session'}")
+            return
         policy = str(res.get("policy") or res.get("conflict_policy") or "warn").lower()
         overridden = overridden or bool(res.get("overridden"))
         raw_conflicts = res.get("conflicts")

@@ -662,8 +662,7 @@ async function patchedFetch(url, options = {}) {
   return proxyAwareFetch(url, options, null);
 }
 
-// Idempotency guard — only patch once to avoid wrapping multiple times
-if (globalThis.fetch !== patchedFetch) {
+if (globalThis.fetch !== patchedFetch && !globalThis.fetch?.mock) {
   globalThis.fetch = patchedFetch;
 }
 

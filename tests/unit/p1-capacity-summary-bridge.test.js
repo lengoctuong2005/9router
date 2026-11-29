@@ -255,4 +255,68 @@ describe("P1-3 Structured Summary Bridge in capacityAdapter", () => {
     const parsed = JSON.parse(bridgeMsg.content.slice("[CONTEXT_SUMMARY_BRIDGE]".length));
     expect(parsed.archiveRef).toBe("cas://forwarded-ref");
   });
+
+  it("never slices a parallel assistant tool_calls + 3 tool results turn at HEAD_KEEP or tail boundaries", () => {
+    const headBoundaryBody = {
+      messages: [
+        { role: "system", content: "System" },
+        ...makeTurnPair(1),
+        ...makeTurnPair(2),
+        { role: "user", content: "Run 3 tools" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            { id: "c1", type: "function", function: { name: "t1", arguments: "{}" } },
+            { id: "c2", type: "function", function: { name: "t2", arguments: "{}" } },
+            { id: "c3", type: "function", function: { name: "t3", arguments: "{}" } },
+          ],
+        },
+        { role: "tool", tool_call_id: "c1", content: "r1" },
+        { role: "tool", tool_call_id: "c2", content: "r2" },
+        { role: "tool", tool_call_id: "c3", content: "r3" },
+        ...makeTurnPair(4, "Middle user", "Middle assistant"),
+        { role: "user", content: "Final turn" },
+      ],
+    };
+
+    const resHead = stripHistoryForContext(headBoundaryBody, 2000, {
+      archiveMiddleTurns: () => "ref-head",
+    });
+    const toolMsgsInHead = resHead.messages.filter((m) => m.role === "tool");
+    expect(toolMsgsInHead.map((m) => m.tool_call_id)).toEqual(["c1", "c2", "c3"]);
+
+    const tailBoundaryBody = {
+      messages: [
+        ...makeTurnPair(1),
+        ...makeTurnPair(2),
+        ...makeTurnPair(3),
+        ...makeTurnPair(4, "Middle user", "Middle assistant"),
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            { id: "t1", type: "function", function: { name: "f1", arguments: "{}" } },
+            { id: "t2", type: "function", function: { name: "f2", arguments: "{}" } },
+            { id: "t3", type: "function", function: { name: "f3", arguments: "{}" } },
+          ],
+        },
+        { role: "tool", tool_call_id: "t1", content: "out1" },
+        { role: "tool", tool_call_id: "t2", content: "out2" },
+        { role: "tool", tool_call_id: "t3", content: "out3" },
+      ],
+    };
+
+    const resTail = stripHistoryForContext(tailBoundaryBody, 2000, {
+      archiveMiddleTurns: () => "ref-tail",
+    });
+    const bridgeIdx = resTail.messages.findIndex(
+      (m) => m.role === "user" && typeof m.content === "string" && m.content.startsWith("[CONTEXT_SUMMARY_BRIDGE]")
+    );
+    expect(bridgeIdx).toBeGreaterThan(-1);
+    const tailAfterBridge = resTail.messages.slice(bridgeIdx + 1);
+    expect(tailAfterBridge[0].role).toBe("assistant");
+    expect(tailAfterBridge[0].tool_calls).toHaveLength(3);
+    expect(tailAfterBridge.slice(1).map((m) => m.tool_call_id)).toEqual(["t1", "t2", "t3"]);
+  });
 });

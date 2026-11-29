@@ -34,9 +34,11 @@ export async function GET(request) {
       if (!base) {
         return jsonResponse({ error: "Catalog prompt not found" }, 404);
       }
-      const prompt = wrapUntrusted || base.untrusted === true
-        ? formatUntrustedCatalogPrompt(id)
-        : base;
+      const needsWrap = wrapUntrusted || base.untrusted === true;
+      const prompt = needsWrap ? formatUntrustedCatalogPrompt(id) : base;
+      if (needsWrap && (!prompt?.safe || !prompt?.wrappedPrompt)) {
+        return jsonResponse({ error: "Catalog prompt failed security boundary validation" }, 500);
+      }
       return jsonResponse({ prompt }, 200);
     }
 
@@ -63,9 +65,12 @@ export async function GET(request) {
       items.map((item) => {
         if (!item?.untrusted) return item;
         const wrapped = formatUntrustedCatalogPrompt(item.id);
+        if (!wrapped?.safe || !wrapped?.wrappedPrompt) {
+          throw new Error(`Refusing unwrapped untrusted catalog prompt: ${item.id}`);
+        }
         return {
           ...item,
-          prompt: wrapped?.wrappedPrompt ?? item.prompt,
+          prompt: wrapped.wrappedPrompt,
         };
       });
 

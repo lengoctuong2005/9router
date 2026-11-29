@@ -358,4 +358,255 @@ describe("P3-2 raceHedgedCandidates", () => {
     expect(throwRace.ok).toBe(false);
     expect(throwRace.errors).toHaveLength(2);
   });
+
+  it("waits for meaningful SSE content when primary flushes 200 headers, lets alternate win, replays bytes once, and cancels abandoned reader", async () => {
+    let primaryReaderCancelled = false;
+    let primarySignalAborted = false;
+    const dispatchCandidate = vi.fn(async (model, signal) => {
+      if (model === "primary") {
+        signal.addEventListener("abort", () => { primarySignalAborted = true; }, { once: true });
+        let sentHead = false;
+        const stream = new ReadableStream({
+          pull(controller) {
+            if (!sentHead) {
+              sentHead = true;
+              controller.enqueue(enc.encode('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'));
+              return;
+            }
+            return new Promise(() => {});
+          },
+          cancel() {
+            primaryReaderCancelled = true;
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      return makeSSEResponse([
+        'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"hello "}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"world"}}]}\n\n',
+        "data: [DONE]\n\n",
+      ]);
+    });
+
+    const result = await raceHedgedCandidates({
+      models: ["primary", "backup"],
+      dispatchCandidate,
+      hedgeDelayMs: 25,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.model).toBe("backup");
+    expect(result.dispatchedCount).toBe(2);
+    expect(result.peeked?.outcome).toBe("content");
+    expect(primarySignalAborted).toBe(true);
+    expect(primaryReaderCancelled).toBe(true);
+    const bodyText = await readAllText(result.response);
+    expect(extractCombinedSSEText(bodyText)).toBe("hello world");
+    expect(bodyText.match(/"role":"assistant"/g)).toHaveLength(1);
+  });
+
+  it("handles hedged SSE header-flush stall inside handleComboChat without double-dispatch", async () => {
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const dispatchCounts = { m0: 0, m1: 0 };
+    let m0Cancelled = false;
+
+    const res = await handleComboChat({
+      body: { messages: [{ role: "user", content: "hi" }], stream: true },
+      models: ["openai/m0", "openai/m1"],
+      comboName: "hedge-sse-combo",
+      comboStrategy: "fallback",
+      hedgedRacing: true,
+      hedgeDelayMs: 20,
+      streamStitching: false,
+      log,
+      handleSingleModel: async (_b, m) => {
+        if (m === "openai/m0") {
+          dispatchCounts.m0++;
+          let pushed = false;
+          return new Response(
+            new ReadableStream({
+              pull(controller) {
+                if (!pushed) {
+                  pushed = true;
+                  controller.enqueue(enc.encode('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'));
+                  return;
+                }
+                return new Promise(() => {});
+              },
+              cancel() {
+                m0Cancelled = true;
+              },
+            }),
+            { status: 200, headers: { "content-type": "text/event-stream" } }
+          );
+        }
+        dispatchCounts.m1++;
+        return makeSSEResponse([
+          'data: {"choices":[{"delta":{"content":"from-m1"}}]}\n\n',
+          'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+          "data: [DONE]\n\n",
+        ]);
+      },
+    });
+
+    const out = await readAllText(res);
+    expect(extractCombinedSSEText(out)).toBe("from-m1");
+    expect(dispatchCounts).toEqual({ m0: 1, m1: 1 });
+    expect(m0Cancelled).toBe(true);
+  });
+
+  it("lets content candidate win when other hedged candidate returns terminal empty SSE and disposes losing reader", async () => {
+    const result = await raceHedgedCandidates({
+      models: ["empty-primary", "content-backup"],
+      hedgeDelayMs: 1000,
+      dispatchCandidate: async (model) => {
+        if (model === "empty-primary") {
+          return makeSSEResponse([
+            'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        }
+        return makeSSEResponse([
+          'data: {"choices":[{"delta":{"content":"winner"}}]}\n\n',
+          'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+          "data: [DONE]\n\n",
+        ]);
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.model).toBe("content-backup");
+    expect(result.dispatchedCount).toBe(2);
+    expect(extractCombinedSSEText(await readAllText(result.response))).toBe("winner");
+
+    const slowContentWin = await raceHedgedCandidates({
+      models: ["slow-content", "fast-empty"],
+      hedgeDelayMs: 15,
+      dispatchCandidate: async (model) => {
+        if (model === "slow-content") {
+          await new Promise((r) => setTimeout(r, 60));
+          return makeSSEResponse([
+            'data: {"choices":[{"delta":{"content":"slow-winner"}}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        }
+        return makeSSEResponse([
+          'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+          "data: [DONE]\n\n",
+        ]);
+      },
+    });
+
+    expect(slowContentWin.ok).toBe(true);
+    expect(slowContentWin.model).toBe("slow-content");
+    expect(extractCombinedSSEText(await readAllText(slowContentWin.response))).toBe("slow-winner");
+  });
+
+  it("preserves terminal empty SSE on all-empty hedged pair and falls through to tail models when present", async () => {
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const allEmptyRes = await handleComboChat({
+      body: { messages: [{ role: "user", content: "hi" }], stream: true },
+      models: ["openai/m0", "openai/m1"],
+      comboName: "all-empty-hedge",
+      comboStrategy: "fallback",
+      hedgedRacing: true,
+      hedgeDelayMs: 10,
+      log,
+      handleSingleModel: async () =>
+        makeSSEResponse([
+          'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+          'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+          "data: [DONE]\n\n",
+        ]),
+    });
+
+    expect(allEmptyRes.status).toBe(200);
+    const allEmptyRaw = await readAllText(allEmptyRes);
+    expect(allEmptyRaw).toContain('"finish_reason":"stop"');
+    expect(allEmptyRaw).toContain("data: [DONE]");
+
+    let tailTried = false;
+    const tailWinsRes = await handleComboChat({
+      body: { messages: [{ role: "user", content: "hi" }], stream: true },
+      models: ["openai/m0", "openai/m1", "openai/m2"],
+      comboName: "empty-plus-tail-win",
+      comboStrategy: "fallback",
+      hedgedRacing: true,
+      hedgeDelayMs: 10,
+      log,
+      handleSingleModel: async (_b, m) => {
+        if (m === "openai/m2") {
+          tailTried = true;
+          return makeSSEResponse([
+            'data: {"choices":[{"delta":{"content":"tail-content"}}]}\n\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        }
+        return makeSSEResponse([
+          'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+          'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+          "data: [DONE]\n\n",
+        ]);
+      },
+    });
+
+    expect(tailTried).toBe(true);
+    expect(tailWinsRes.status).toBe(200);
+    expect(extractCombinedSSEText(await readAllText(tailWinsRes))).toBe("tail-content");
+
+    const allThreeEmptyRes = await handleComboChat({
+      body: { messages: [{ role: "user", content: "hi" }], stream: true },
+      models: ["openai/m0", "openai/m1", "openai/m2"],
+      comboName: "empty-plus-tail-empty",
+      comboStrategy: "fallback",
+      hedgedRacing: true,
+      hedgeDelayMs: 10,
+      log,
+      handleSingleModel: async (_b, m) =>
+        makeSSEResponse([
+          `data: {"id":"${m}","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n`,
+          "data: [DONE]\n\n",
+        ]),
+    });
+
+    expect(allThreeEmptyRes.status).toBe(200);
+    const allThreeRaw = await readAllText(allThreeEmptyRes);
+    expect(allThreeRaw).toContain('"id":"openai/m2"');
+    expect(allThreeRaw).toContain("data: [DONE]");
+  });
+
+  it("aborts cleanly when signal cancels while an empty candidate is held", async () => {
+    const ac = new AbortController();
+    let secondAborted = false;
+    const racePromise = raceHedgedCandidates({
+      models: ["empty-first", "slow-second"],
+      hedgeDelayMs: 1000,
+      signal: ac.signal,
+      dispatchCandidate: async (model, signal) => {
+        if (model === "empty-first") {
+          return makeSSEResponse([
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        }
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            secondAborted = true;
+            reject(new Error("aborted"));
+          }, { once: true });
+        });
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    ac.abort(new Error("client-abort"));
+    const res = await racePromise;
+
+    expect(res.ok).toBe(false);
+    expect(secondAborted).toBe(true);
+  });
 });

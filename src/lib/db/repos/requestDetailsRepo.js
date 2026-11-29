@@ -56,12 +56,22 @@ async function getObservabilityConfig() {
   return cachedConfig;
 }
 
+const SHUTDOWN_REGISTRY_KEY = Symbol.for("9router.requestDetailsRepo.shutdownRegistry");
+
+function getShutdownRegistry() {
+  if (!globalThis[SHUTDOWN_REGISTRY_KEY]) {
+    globalThis[SHUTDOWN_REGISTRY_KEY] = { installed: false, entries: new Set() };
+  }
+  return globalThis[SHUTDOWN_REGISTRY_KEY];
+}
+
 let writeBuffer = [];
 let flushTimer = null;
-let isFlushing = false;
+let activeFlush = null;
+let currentShutdownEntry = null;
 
 function sanitizeHeaders(headers) {
-  return sanitizeSensitiveHeaders(headers);
+  return sanitizeSensitiveHeaders(headers, { omit: true });
 }
 
 function sanitizeChronosMeta(item) {
@@ -115,84 +125,93 @@ function truncateField(obj, maxSize) {
   return redacted;
 }
 
-async function flushToDatabase() {
-  if (isFlushing) return;
-  if (writeBuffer.length === 0) return;
-  isFlushing = true;
-  try {
-    // Drain entire buffer (loop in case more pushed during await)
-    while (writeBuffer.length > 0) {
-      const items = writeBuffer.splice(0, writeBuffer.length);
-      const db = await getAdapter();
-      const config = await getObservabilityConfig();
+function writeBatchSync(db, config, items) {
+  db.transaction(() => {
+    for (const item of items) {
+      if (!item.id) item.id = generateDetailId(item.model);
+      if (!item.timestamp) item.timestamp = new Date().toISOString();
 
-      db.transaction(() => {
-        for (const item of items) {
-          if (!item.id) item.id = generateDetailId(item.model);
-          if (!item.timestamp) item.timestamp = new Date().toISOString();
+      const record = {
+        id: item.id,
+        provider: item.provider ? redactSecretText(String(item.provider)) : null,
+        model: item.model ? redactSecretText(String(item.model)) : null,
+        connectionId: item.connectionId ? redactSecretText(String(item.connectionId)) : null,
+        client: item.client ? redactSecretText(String(item.client)) : null,
+        timestamp: item.timestamp,
+        status: item.status ? redactSecretText(String(item.status)) : null,
+        latency: item.latency || {},
+        tokens: item.tokens || {},
+        request: truncateField(item.request, config.maxJsonSize),
+        providerRequest: truncateField(item.providerRequest, config.maxJsonSize),
+        providerResponse: truncateField(item.providerResponse, config.maxJsonSize),
+        response: truncateField(item.response, config.maxJsonSize),
+        pxpipe: item.pxpipe ? redactSecretsInValue(item.pxpipe) : undefined,
+        ...(Number.isFinite(Number(item.cost)) ? { cost: Number(item.cost) } : {}),
+        chronos: sanitizeChronosMeta(item),
+      };
 
-          const record = {
-            id: item.id,
-            provider: item.provider ? redactSecretText(String(item.provider)) : null,
-            model: item.model ? redactSecretText(String(item.model)) : null,
-            connectionId: item.connectionId ? redactSecretText(String(item.connectionId)) : null,
-            client: item.client ? redactSecretText(String(item.client)) : null,
-            timestamp: item.timestamp,
-            status: item.status ? redactSecretText(String(item.status)) : null,
-            latency: item.latency || {},
-            tokens: item.tokens || {},
-            request: truncateField(item.request, config.maxJsonSize),
-            providerRequest: truncateField(item.providerRequest, config.maxJsonSize),
-            providerResponse: truncateField(item.providerResponse, config.maxJsonSize),
-            response: truncateField(item.response, config.maxJsonSize),
-            pxpipe: item.pxpipe ? redactSecretsInValue(item.pxpipe) : undefined,
-            ...(Number.isFinite(Number(item.cost)) ? { cost: Number(item.cost) } : {}),
-            chronos: sanitizeChronosMeta(item),
-          };
+      const itemCausal = extractCausalEnvelope(item);
+      const chronosCausal = record.chronos
+        ? extractCausalEnvelope(record.chronos)
+        : (item.chronos && typeof item.chronos === "object" ? extractCausalEnvelope(item.chronos) : {});
+      const causal = {
+        session_id: chronosCausal.session_id ?? itemCausal.session_id ?? null,
+        trace_id: chronosCausal.trace_id ?? itemCausal.trace_id ?? null,
+        turn_seq: chronosCausal.turn_seq ?? itemCausal.turn_seq ?? null,
+        causal_parent_id: chronosCausal.causal_parent_id ?? itemCausal.causal_parent_id ?? null,
+      };
 
-          const itemCausal = extractCausalEnvelope(item);
-          const chronosCausal = record.chronos
-            ? extractCausalEnvelope(record.chronos)
-            : (item.chronos && typeof item.chronos === "object" ? extractCausalEnvelope(item.chronos) : {});
-          const causal = {
-            session_id: chronosCausal.session_id ?? itemCausal.session_id ?? null,
-            trace_id: chronosCausal.trace_id ?? itemCausal.trace_id ?? null,
-            turn_seq: chronosCausal.turn_seq ?? itemCausal.turn_seq ?? null,
-            causal_parent_id: chronosCausal.causal_parent_id ?? itemCausal.causal_parent_id ?? null,
-          };
-
-          db.run(
-            `INSERT INTO requestDetails(id, timestamp, provider, model, connectionId, status, data, session_id, trace_id, turn_seq, causal_parent_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET timestamp = excluded.timestamp, provider = excluded.provider, model = excluded.model, connectionId = excluded.connectionId, status = excluded.status, data = excluded.data, session_id = excluded.session_id, trace_id = excluded.trace_id, turn_seq = excluded.turn_seq, causal_parent_id = excluded.causal_parent_id`,
-            [
-              record.id,
-              record.timestamp,
-              record.provider,
-              record.model,
-              record.connectionId,
-              record.status,
-              stringifyJson(record),
-              causal.session_id,
-              causal.trace_id,
-              causal.turn_seq,
-              causal.causal_parent_id,
-            ]
-          );
-        }
-
-        const cnt = db.get(`SELECT COUNT(*) as c FROM requestDetails`);
-        if (cnt && cnt.c > config.maxRecords) {
-          db.run(
-            `DELETE FROM requestDetails WHERE id IN (SELECT id FROM requestDetails ORDER BY timestamp ASC LIMIT ?)`,
-            [cnt.c - config.maxRecords]
-          );
-        }
-      });
+      db.run(
+        `INSERT INTO requestDetails(id, timestamp, provider, model, connectionId, status, data, session_id, trace_id, turn_seq, causal_parent_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET timestamp = excluded.timestamp, provider = excluded.provider, model = excluded.model, connectionId = excluded.connectionId, status = excluded.status, data = excluded.data, session_id = excluded.session_id, trace_id = excluded.trace_id, turn_seq = excluded.turn_seq, causal_parent_id = excluded.causal_parent_id`,
+        [
+          record.id,
+          record.timestamp,
+          record.provider,
+          record.model,
+          record.connectionId,
+          record.status,
+          stringifyJson(record),
+          causal.session_id,
+          causal.trace_id,
+          causal.turn_seq,
+          causal.causal_parent_id,
+        ]
+      );
     }
-  } catch (e) {
-    console.error("[requestDetailsRepo] Batch write failed:", e);
-  } finally {
-    isFlushing = false;
-  }
+
+    const cnt = db.get(`SELECT COUNT(*) as c FROM requestDetails`);
+    if (cnt && cnt.c > config.maxRecords) {
+      db.run(
+        `DELETE FROM requestDetails WHERE id IN (SELECT id FROM requestDetails ORDER BY timestamp ASC LIMIT ?)`,
+        [cnt.c - config.maxRecords]
+      );
+    }
+  });
+}
+
+async function flushToDatabase() {
+  if (activeFlush) return activeFlush;
+  if (writeBuffer.length === 0) return;
+  const run = (async () => {
+    try {
+      while (writeBuffer.length > 0) {
+        const items = writeBuffer.splice(0, writeBuffer.length);
+        const db = await getAdapter();
+        const config = await getObservabilityConfig();
+        writeBatchSync(db, config, items);
+      }
+    } catch (e) {
+      console.error("[requestDetailsRepo] Batch write failed:", e);
+    } finally {
+      activeFlush = null;
+      if (writeBuffer.length === 0 && !flushTimer && currentShutdownEntry) {
+        getShutdownRegistry().entries.delete(currentShutdownEntry);
+        currentShutdownEntry = null;
+      }
+    }
+  })();
+  activeFlush = run;
+  return run;
 }
 
 export async function saveRequestDetail(detail) {
@@ -200,9 +219,14 @@ export async function saveRequestDetail(detail) {
   if (!config.enabled) {return;}
 
   writeBuffer.push(detail);
+  if (!currentShutdownEntry) {
+    currentShutdownEntry = {
+      flush: () => flushRequestDetails(),
+      flushSync: () => flushPendingSync(),
+    };
+  }
+  getShutdownRegistry().entries.add(currentShutdownEntry);
 
-  // Trigger immediate flush if batch threshold reached.
-  // flushToDatabase() drains entire buffer in a loop, so all pushes during await are persisted.
   if (writeBuffer.length >= config.batchSize) {
     if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
     flushToDatabase().catch((e) => console.error("[requestDetailsRepo] flush err:", e));
@@ -289,24 +313,62 @@ export async function getRequestDetailsByCausalKeys({ sessionId, traceId, causal
 
 export async function flushRequestDetails() {
   if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-  await flushToDatabase();
+  while (activeFlush || writeBuffer.length > 0) {
+    await flushToDatabase();
+  }
 }
 
-const _shutdownHandler = async () => {
+function flushPendingSync() {
   if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-  if (writeBuffer.length > 0) await flushToDatabase();
-};
+  if (writeBuffer.length === 0) {
+    if (!activeFlush && currentShutdownEntry) {
+      getShutdownRegistry().entries.delete(currentShutdownEntry);
+      currentShutdownEntry = null;
+    }
+    return true;
+  }
+  const db = global._dbAdapter?.instance;
+  if (!db || !cachedConfig || activeFlush) return false;
+  const items = writeBuffer.splice(0, writeBuffer.length);
+  try {
+    writeBatchSync(db, cachedConfig, items);
+    if (!activeFlush && writeBuffer.length === 0 && currentShutdownEntry) {
+      getShutdownRegistry().entries.delete(currentShutdownEntry);
+      currentShutdownEntry = null;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function ensureShutdownHandler() {
-  process.off("beforeExit", _shutdownHandler);
-  process.off("SIGINT", _shutdownHandler);
-  process.off("SIGTERM", _shutdownHandler);
-  process.off("exit", _shutdownHandler);
+  const registry = getShutdownRegistry();
+  if (registry.installed) return;
+  registry.installed = true;
 
-  process.on("beforeExit", _shutdownHandler);
-  process.on("SIGINT", _shutdownHandler);
-  process.on("SIGTERM", _shutdownHandler);
-  process.on("exit", _shutdownHandler);
+  const flushAllAsync = async () => {
+    for (const entry of [...registry.entries]) {
+      try {
+        if (!entry.flushSync()) {
+          await entry.flush();
+        }
+      } catch {}
+    }
+  };
+  const flushAllSync = () => {
+    for (const entry of [...registry.entries]) {
+      try {
+        entry.flushSync();
+      } catch {}
+    }
+  };
+
+  registry.flushAll = flushAllAsync;
+  process.prependListener("beforeExit", flushAllAsync);
+  process.prependListener("SIGINT", flushAllAsync);
+  process.prependListener("SIGTERM", flushAllAsync);
+  process.prependListener("exit", flushAllSync);
 }
 
 ensureShutdownHandler();

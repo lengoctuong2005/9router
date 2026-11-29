@@ -494,10 +494,8 @@ function extractUserTextFromMessage(msg) {
 export function capturePromptFromChat({ client, sessionId, model, body, workspacePath, traceId, causalParentId } = {}) {
   try {
     if (!isVaultEnabled()) return { skipped: true, reason: "disabled" };
-    if (!Array.isArray(body?.messages) && Array.isArray(body?.input)) {
-      if (process.env.CHRONOS_ENABLED !== "1") return { skipped: true, reason: "chronos_disabled" };
-      if (process.env.CHRONOS_CAPTURE_PROMPTS !== "1") return { skipped: true, reason: "capture_disabled" };
-    }
+    if (process.env.CHRONOS_ENABLED !== "1") return { skipped: true, reason: "chronos_disabled" };
+    if (process.env.CHRONOS_CAPTURE_PROMPTS !== "1") return { skipped: true, reason: "capture_disabled" };
     const messages = Array.isArray(body?.messages) ? body.messages : (Array.isArray(body?.input) ? body.input : []);
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const msg = messages[i];

@@ -31,6 +31,8 @@ describe("Wave 6 Prompt Vault & /api/native-prompts", () => {
   const origDb = process.env.NINEROUTER_PROMPT_DB_PATH;
   const origSpool = process.env.NINEROUTER_PROMPT_SPOOL_PATH;
   const origDisabled = process.env.NINEROUTER_PROMPT_DISABLED_PATH;
+  const origChronos = process.env.CHRONOS_ENABLED;
+  const origCapturePrompts = process.env.CHRONOS_CAPTURE_PROMPTS;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -41,6 +43,8 @@ describe("Wave 6 Prompt Vault & /api/native-prompts", () => {
     process.env.NINEROUTER_PROMPT_DB_PATH = dbPath;
     process.env.NINEROUTER_PROMPT_SPOOL_PATH = spoolPath;
     process.env.NINEROUTER_PROMPT_DISABLED_PATH = disabledPath;
+    delete process.env.CHRONOS_ENABLED;
+    delete process.env.CHRONOS_CAPTURE_PROMPTS;
 
     mockListAgents.mockResolvedValue([{ session_id: "sess-active", status: "active" }]);
     mockAuthorizeAdminRequest.mockResolvedValue({
@@ -60,6 +64,10 @@ describe("Wave 6 Prompt Vault & /api/native-prompts", () => {
     else process.env.NINEROUTER_PROMPT_SPOOL_PATH = origSpool;
     if (origDisabled === undefined) delete process.env.NINEROUTER_PROMPT_DISABLED_PATH;
     else process.env.NINEROUTER_PROMPT_DISABLED_PATH = origDisabled;
+    if (origChronos === undefined) delete process.env.CHRONOS_ENABLED;
+    else process.env.CHRONOS_ENABLED = origChronos;
+    if (origCapturePrompts === undefined) delete process.env.CHRONOS_CAPTURE_PROMPTS;
+    else process.env.CHRONOS_CAPTURE_PROMPTS = origCapturePrompts;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -201,44 +209,73 @@ describe("Wave 6 Prompt Vault & /api/native-prompts", () => {
     expect(afterPrune.entries[0].pinned).toBe(true);
     expect(afterPrune.entries[0].prompt_text).toBe("First spooled prompt");
 
-    const skippedChat = vault.capturePromptFromChat({
+    expect(vault.capturePromptFromChat({
       client: "gateway",
       sessionId: "sess-chat",
       model: "gpt-5",
       body: { input: [{ role: "user", content: "Should not capture when Chronos is off" }] },
-    });
-    expect(skippedChat).toEqual({ skipped: true, reason: "chronos_disabled" });
+    })).toEqual({ skipped: true, reason: "chronos_disabled" });
 
-    const prevChronos = process.env.CHRONOS_ENABLED;
-    delete process.env.CHRONOS_ENABLED;
-    let chatRes;
-    try {
-      chatRes = vault.capturePromptFromChat({
-        client: "gateway",
-        sessionId: "sess-chat",
-        model: "gpt-5",
-        body: {
-          messages: [
-            { role: "user", content: "Initial question" },
-            { role: "assistant", content: "Calling tool" },
-            {
-              role: "user",
-              content: [
-                { type: "tool_result", tool_use_id: "t1", content: "huge tool output" },
-                { type: "text", text: "Follow-up user instruction" },
-              ],
-            },
-          ],
-        },
-      });
-    } finally {
-      if (prevChronos === undefined) delete process.env.CHRONOS_ENABLED;
-      else process.env.CHRONOS_ENABLED = prevChronos;
-    }
+    expect(vault.capturePromptFromChat({
+      client: "gateway",
+      sessionId: "sess-chat",
+      model: "gpt-5",
+      body: { messages: [{ role: "user", content: "Should not capture when Chronos is off" }] },
+    })).toEqual({ skipped: true, reason: "chronos_disabled" });
+
+    process.env.CHRONOS_ENABLED = "1";
+    expect(vault.capturePromptFromChat({
+      client: "gateway",
+      sessionId: "sess-chat",
+      model: "gpt-5",
+      body: { input: [{ role: "user", content: "Should not capture without opt-in" }] },
+    })).toEqual({ skipped: true, reason: "capture_disabled" });
+
+    expect(vault.capturePromptFromChat({
+      client: "gateway",
+      sessionId: "sess-chat",
+      model: "gpt-5",
+      body: { messages: [{ role: "user", content: "Should not capture without opt-in" }] },
+    })).toEqual({ skipped: true, reason: "capture_disabled" });
+
+    process.env.CHRONOS_CAPTURE_PROMPTS = "1";
+    const chatRes = vault.capturePromptFromChat({
+      client: "gateway",
+      sessionId: "sess-chat",
+      model: "gpt-5",
+      body: {
+        messages: [
+          { role: "user", content: "Initial question" },
+          { role: "assistant", content: "Calling tool" },
+          {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "t1", content: "huge tool output" },
+              { type: "text", text: "Follow-up user instruction" },
+            ],
+          },
+        ],
+      },
+    });
     expect(chatRes.inserted).toBe(true);
+
+    const inputRes = vault.capturePromptFromChat({
+      client: "gateway",
+      sessionId: "sess-chat-input",
+      model: "gpt-5",
+      body: {
+        input: [{ role: "user", content: "Responses input instruction" }],
+      },
+    });
+    expect(inputRes.inserted).toBe(true);
+
     const chatEntries = vault.getSessionEntries({ sessionId: "sess-chat" }).entries;
     expect(chatEntries).toHaveLength(1);
     expect(chatEntries[0].prompt_text).toBe("Follow-up user instruction");
+
+    const inputEntries = vault.getSessionEntries({ sessionId: "sess-chat-input" }).entries;
+    expect(inputEntries).toHaveLength(1);
+    expect(inputEntries[0].prompt_text).toBe("Responses input instruction");
 
     const md = vault.exportSessionMarkdown({ sessionId: "sess-chat" });
     expect(md).toContain("Follow-up user instruction");

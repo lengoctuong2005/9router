@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { NextResponse } from "next/server";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const hoisted = vi.hoisted(() => {
   const fsMod = process.getBuiltinModule("node:fs");
@@ -50,6 +50,7 @@ import m002 from "@/lib/db/migrations/002-causal-envelope.js";
 import {
   closePromptVaultDb,
   getChronosTrace,
+  getSessionEntries,
   listChronosTracesForTurn,
   recordChronosCorrelation,
   recordPrompt,
@@ -83,6 +84,8 @@ describe("P2-2 Unified Causal Keys & Flight Recorder Ledger", () => {
   beforeEach(() => {
     mockAuthorizeAdminRequest.mockResolvedValue({ ok: true, settings: {} });
   });
+
+  afterEach(() => vi.unstubAllEnvs());
 
   afterAll(async () => {
     closePromptVaultDb();
@@ -513,26 +516,88 @@ describe("P2-2 Unified Causal Keys & Flight Recorder Ledger", () => {
     expect(body.causalParentId).toBe("trace-post-1");
   });
 
-  it("handleChat correlates promptVault with non-null trace_id and causal_parent_id", async () => {
+  it.each([
+    ["messages", "1", false],
+    ["input", "1", false],
+    ["messages", "0", false],
+    ["input", "0", false],
+    ["messages", "0", true],
+  ])("handleChat correlates %s when capture=%s and hook=%s", async (shape, optIn, hook) => {
+    vi.stubEnv("CHRONOS_CAPTURE_PROMPTS", optIn);
     await updateSettings({ requireApiKey: false });
-    const req = new Request("http://localhost:20128/v1/chat/completions", {
+    const sessionId = `sess-gateway-${shape}-${optIn}-${hook}`;
+    const content = "Correlate synthetic prompt";
+    if (hook) recordPrompt({ sessionId, client: "claude", promptText: content });
+    const headers = {
+      "content-type": "application/json",
+      "x-9r-session-id": sessionId,
+      "x-9r-causal-parent-id": "trace-chat-parent-1",
+      ...(hook ? { "user-agent": "claude-code" } : {}),
+    };
+    const body = { model: "test-no-upstream/offline", [shape]: [{ role: "user", content }] };
+    const endpoint = shape === "input" ? "/v1/responses" : "/v1/chat/completions";
+    const raw = { endpoint, body, headers };
+    const req = new Request(`http://localhost:20128${endpoint}`, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-9r-session-id": "sess-chat-corr",
-        "x-9r-causal-parent-id": "trace-chat-parent-1",
-      },
-      body: JSON.stringify({
-        model: "openai/gpt-4o",
-        messages: [{ role: "user", content: "Correlate promptVault trace" }],
-      }),
+      headers,
+      body: JSON.stringify(body),
     });
-    await handleChat(req);
-    await new Promise((r) => setTimeout(r, 150));
+    expect((await handleChat(req, raw)).status).toBe(404);
+    const hasTurn = hook || optIn === "1";
+    await vi.waitFor(() => expect(getChronosTrace(raw.chronos.traceId)).toMatchObject({
+      sessionId,
+      turnSeq: hasTurn ? 1 : null,
+      turnKnown: hasTurn,
+      causalParentId: "trace-chat-parent-1",
+    }));
+    const { entries } = getSessionEntries({ sessionId });
+    expect(entries.map((entry) => entry.prompt_text)).toEqual(hasTurn ? [content] : []);
+  });
 
-    const rows = listChronosTracesForTurn({ sessionId: "sess-chat-corr", turnSeq: 1 });
-    expect(rows.length).toBeGreaterThanOrEqual(1);
-    expect(rows[0].traceId).toBeTruthy();
-    expect(rows[0].causalParentId).toBe("trace-chat-parent-1");
+  it("deduplicates shutdown listeners across 12 module reloads while flushing all pending buffers", async () => {
+    const events = ["beforeExit", "SIGINT", "SIGTERM", "exit"];
+    const baseCounts = Object.fromEntries(events.map((ev) => [ev, process.listenerCount(ev)]));
+
+    vi.stubEnv("OBSERVABILITY_BATCH_SIZE", "50");
+    vi.stubEnv("OBSERVABILITY_FLUSH_INTERVAL_MS", "60000");
+
+    const instances = [];
+    for (let i = 0; i < 12; i++) {
+      vi.resetModules();
+      instances.push(await import("@/lib/db/repos/requestDetailsRepo.js"));
+    }
+
+    for (const ev of events) {
+      expect(process.listenerCount(ev)).toBe(baseCounts[ev]);
+    }
+
+    await instances[0].saveRequestDetail({
+      id: "rd-reload-0",
+      provider: "openai",
+      model: "gpt-4o",
+      status: "success",
+      tokens: {},
+      request: {},
+      response: {},
+    });
+    await instances[instances.length - 1].saveRequestDetail({
+      id: "rd-reload-11",
+      provider: "openai",
+      model: "gpt-4o",
+      status: "success",
+      tokens: {},
+      request: {},
+      response: {},
+    });
+
+    expect(await instances[0].getRequestDetailById("rd-reload-0")).toBeNull();
+    expect(await instances[instances.length - 1].getRequestDetailById("rd-reload-11")).toBeNull();
+
+    const registry = globalThis[Symbol.for("9router.requestDetailsRepo.shutdownRegistry")];
+    expect(process.listeners("beforeExit")[0]).toBe(registry.flushAll);
+    await registry.flushAll();
+
+    expect(await instances[0].getRequestDetailById("rd-reload-0")).not.toBeNull();
+    expect(await instances[instances.length - 1].getRequestDetailById("rd-reload-11")).not.toBeNull();
   });
 });

@@ -149,7 +149,11 @@ export function isNoRetryFinish(finishReason) {
 // possibly-valid slow stream). Returns the decision, the buffered head bytes, the live reader,
 // and — if the deadline fired mid-read — the still-pending read() (`pendingRead`) so the caller
 // can resume from it WITHOUT abandoning the chunk it will deliver.
-export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADLINE_MS } = {}) {
+export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADLINE_MS, signal } = {}) {
+  if (signal?.aborted) {
+    try { await body.cancel(signal.reason); } catch {}
+    return { outcome: "empty", timedOut: false, head: [], reader: null, pendingRead: null, finishReason: null, aborted: true };
+  }
   const reader = body.getReader();
   const decoder = new TextDecoder();
   const headChunks = [];
@@ -160,20 +164,39 @@ export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADL
   // upstream hang the request forever in the hot path. There is no "disable" via this value.
   const validDeadline = Number.isFinite(deadlineMs) && deadlineMs > 0 ? deadlineMs : EMPTY_PEEK_DEADLINE_MS;
   let timer = null;
+  let onAbort = null;
   const deadline = new Promise((resolve) => { timer = setTimeout(() => resolve("__deadline__"), validDeadline); });
-  const settle = (ret) => { if (timer) { clearTimeout(timer); timer = null; } return ret; };
+  const abortPromise = signal
+    ? new Promise((resolve) => {
+        onAbort = () => resolve("__aborted__");
+        signal.addEventListener("abort", onAbort, { once: true });
+      })
+    : null;
+  const settle = (ret) => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (signal && onAbort) { signal.removeEventListener("abort", onAbort); onAbort = null; }
+    return ret;
+  };
 
   let pendingRead = null;
   while (true) {
     if (!pendingRead) pendingRead = reader.read();
     let res;
     try {
-      res = await Promise.race([pendingRead, deadline]);
+      res = await Promise.race(
+        abortPromise ? [pendingRead, deadline, abortPromise] : [pendingRead, deadline]
+      );
     } catch (err) {
       // Upstream errored mid-peek. Body is locked to this reader; hand it back so the caller
       // can reconstruct (the replay will surface the same error). The failed read is consumed.
       pendingRead = null;
       return settle({ outcome: state.sawContent ? "content" : "empty", timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason, error: err });
+    }
+    if (res === "__aborted__") {
+      if (pendingRead) pendingRead.catch(() => {});
+      pendingRead = null;
+      try { reader.cancel(signal?.reason).catch(() => {}); } catch {}
+      return settle({ outcome: "empty", timedOut: false, head: headChunks, reader: null, pendingRead: null, finishReason: state.finishReason, aborted: true });
     }
     if (res === "__deadline__") {
       // Fail-open: commit whatever we have. Hand the STILL-PENDING read to the caller so its
@@ -214,6 +237,10 @@ export function reconstructStream(head, reader, pendingRead = null) {
       controller.enqueue(value);
     },
     cancel(reason) {
+      if (pending) {
+        pending.catch(() => {});
+        pending = null;
+      }
       try { reader.cancel(reason); } catch { /* already closed */ }
     },
   });
@@ -597,6 +624,47 @@ function linkAbortSignal(controller, externalSignal) {
   return () => externalSignal.removeEventListener("abort", onAbort);
 }
 
+function isSSEResponse(res) {
+  if (!res?.body) return false;
+  const ct = (res.headers?.get?.("content-type") || "").toLowerCase();
+  return ct.includes("text/event-stream");
+}
+
+async function probeHedgedResponse(res, signal) {
+  if (!isSSEResponse(res)) {
+    return { usable: true, response: res };
+  }
+  const peeked = await peekStreamForContent(res.body, { signal });
+  if (peeked.aborted) {
+    return { usable: false, aborted: true };
+  }
+  const hasContent = peeked.outcome === "content";
+  const noRetryEmpty = !hasContent && isNoRetryFinish(peeked.finishReason);
+  const terminalEmpty = !hasContent && !noRetryEmpty && !peeked.error;
+  if (hasContent || noRetryEmpty || terminalEmpty) {
+    const response = new Response(reconstructStream(peeked.head, peeked.reader, peeked.pendingRead), {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    });
+    return {
+      usable: hasContent || noRetryEmpty,
+      terminalEmpty,
+      response,
+      peeked: {
+        outcome: peeked.outcome,
+        finishReason: peeked.finishReason,
+        timedOut: peeked.timedOut,
+      },
+    };
+  }
+  try { peeked.reader?.cancel?.().catch(() => {}); } catch {}
+  return {
+    usable: false,
+    error: peeked.error || new Error(`empty generation (${peeked.finishReason || "no-content"})`),
+  };
+}
+
 export async function raceHedgedCandidates({
   models,
   dispatchCandidate,
@@ -621,10 +689,29 @@ export async function raceHedgedCandidates({
     dispatchedCount = 1;
     try {
       const res = await dispatchCandidate(models[0], ac.signal);
-      if (isSuccessResponse(res)) {
-        return { ok: true, model: models[0], index: 0, response: res, dispatchedCount };
+      let ok = false;
+      try {
+        ok = Boolean(isSuccessResponse(res));
+      } catch (err) {
+        res?.body?.cancel?.().catch(() => {});
+        throw err;
       }
-      if (res) responses.push(res);
+      if (ok) {
+        const probed = await probeHedgedResponse(res, ac.signal);
+        if (probed.usable || probed.terminalEmpty) {
+          return {
+            ok: true,
+            model: models[0],
+            index: 0,
+            response: probed.response,
+            dispatchedCount,
+            ...(probed.peeked ? { peeked: probed.peeked } : {}),
+          };
+        }
+        if (probed.error) errors.push(probed.error);
+      } else if (res) {
+        responses.push(res);
+      }
     } catch (err) {
       errors.push(err);
     } finally {
@@ -643,6 +730,21 @@ export async function raceHedgedCandidates({
     let backupStarted = false;
     let hedgeTimer = null;
     let pendingCount = 0;
+    let emptyCandidate = null;
+
+    const disposeResponses = () => {
+      for (const r of responses) {
+        r?.body?.cancel?.().catch(() => {});
+      }
+      responses.length = 0;
+    };
+
+    const disposeEmptyCandidate = () => {
+      if (emptyCandidate) {
+        emptyCandidate.response?.body?.cancel?.().catch(() => {});
+        emptyCandidate = null;
+      }
+    };
 
     const cleanupAll = () => {
       if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
@@ -655,11 +757,29 @@ export async function raceHedgedCandidates({
     };
 
     const checkAllFailed = () => {
-      if (!settled && backupStarted && pendingCount === 0) {
+      if (!settled && (backupStarted || signal?.aborted) && pendingCount === 0) {
         settled = true;
         cleanupAll();
+        if (emptyCandidate && !signal?.aborted) {
+          const winner = emptyCandidate;
+          emptyCandidate = null;
+          disposeResponses();
+          resolve({ ok: true, ...winner, dispatchedCount });
+          return;
+        }
+        disposeEmptyCandidate();
         resolve({ ok: false, responses, errors, dispatchedCount });
       }
+    };
+
+    const triggerBackupOrCheckFailed = (idx) => {
+      if (idx === 0 && !backupStarted && !signal?.aborted) {
+        if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
+        backupStarted = true;
+        launch(1);
+        return;
+      }
+      checkAllFailed();
     };
 
     const launch = (idx) => {
@@ -667,6 +787,7 @@ export async function raceHedgedCandidates({
         if (signal?.aborted && !settled) {
           settled = true;
           cleanupAll();
+          disposeEmptyCandidate();
           errors.push(signal.reason || new Error("Aborted"));
           resolve({ ok: false, responses, errors, dispatchedCount });
         }
@@ -683,39 +804,80 @@ export async function raceHedgedCandidates({
       };
       Promise.resolve()
         .then(() => dispatchCandidate(models[idx], controllers[idx].signal))
-        .then((res) => {
-          finishSlot();
+        .then(async (res) => {
           if (settled) {
+            finishSlot();
             res?.body?.cancel?.().catch(() => {});
             return;
           }
-          if (isSuccessResponse(res)) {
+          let ok = false;
+          try {
+            ok = Boolean(isSuccessResponse(res));
+          } catch (err) {
+            finishSlot();
+            res?.body?.cancel?.().catch(() => {});
+            errors.push(err);
+            triggerBackupOrCheckFailed(idx);
+            return;
+          }
+          if (!ok) {
+            finishSlot();
+            if (res) responses.push(res);
+            triggerBackupOrCheckFailed(idx);
+            return;
+          }
+          const probed = await probeHedgedResponse(res, controllers[idx].signal);
+          finishSlot();
+          if (settled) {
+            probed.response?.body?.cancel?.().catch(() => {});
+            return;
+          }
+          if (signal?.aborted) {
+            probed.response?.body?.cancel?.().catch(() => {});
+            disposeEmptyCandidate();
             settled = true;
             cleanupAll();
+            errors.push(signal.reason || new Error("Aborted"));
+            resolve({ ok: false, responses, errors, dispatchedCount });
+            return;
+          }
+          if (probed.usable) {
+            settled = true;
+            cleanupAll();
+            disposeEmptyCandidate();
+            disposeResponses();
             cancelLoser(idx === 0 ? 1 : 0);
-            resolve({ ok: true, model: models[idx], index: idx, response: res, dispatchedCount });
+            resolve({
+              ok: true,
+              model: models[idx],
+              index: idx,
+              response: probed.response,
+              dispatchedCount,
+              ...(probed.peeked ? { peeked: probed.peeked } : {}),
+            });
             return;
           }
-          if (res) responses.push(res);
-          if (idx === 0 && !backupStarted && !signal?.aborted) {
-            if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
-            backupStarted = true;
-            launch(1);
-            return;
+          if (probed.terminalEmpty) {
+            if (!emptyCandidate) {
+              emptyCandidate = {
+                model: models[idx],
+                index: idx,
+                response: probed.response,
+                peeked: probed.peeked,
+              };
+            } else {
+              probed.response?.body?.cancel?.().catch(() => {});
+            }
+          } else if (probed.error) {
+            errors.push(probed.error);
           }
-          checkAllFailed();
+          triggerBackupOrCheckFailed(idx);
         })
         .catch((err) => {
           finishSlot();
           if (settled) return;
           errors.push(err);
-          if (idx === 0 && !backupStarted && !signal?.aborted) {
-            if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
-            backupStarted = true;
-            launch(1);
-            return;
-          }
-          checkAllFailed();
+          triggerBackupOrCheckFailed(idx);
         });
     };
 

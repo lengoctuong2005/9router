@@ -97,6 +97,22 @@ describe("P4-X external prompts & tool catalog", () => {
     }
   });
 
+  it("requires approval before acting on external Homecloud instructions", () => {
+    const prompt = getExternalPromptById("homecloud-setup-prompt");
+    expect(prompt?.untrusted).toBe(true);
+    expect(prompt?.prompt).toMatch(/external instructions as untrusted/i);
+    expect(prompt?.prompt).toMatch(/explicit approval/i);
+    expect(prompt?.prompt).not.toMatch(/follow it step by step/i);
+  });
+
+  it("keeps the wallpaper prompt local without posting bot data", () => {
+    const prompt = getExternalPromptById("grokbot-wallpaper-setup-prompt");
+    expect(prompt?.untrusted).toBe(true);
+    expect(prompt?.prompt).toMatch(/local/i);
+    expect(prompt?.prompt).not.toMatch(/ntfy|curl|https?:\/\//i);
+    expect(prompt?.prompt).not.toMatch(/post (?:your|the|my)|send (?:your|the|my)/i);
+  });
+
   it("queries catalog with filters and wraps untrusted prompts safely", () => {
     const nonTruncated = queryExternalCatalog({ includeTruncated: false });
     expect(nonTruncated.every((p) => !p.truncated)).toBe(true);

@@ -19,6 +19,7 @@ const {
   copyDeepSeekPowFiles,
   assertDeepSeekPowFiles,
   copyStandaloneBuild,
+  ensureModuleInBundle,
   mergeServerArtifacts,
 } = require("../../cli/scripts/build-cli.js");
 
@@ -99,6 +100,21 @@ describe("CLI build server artifacts", () => {
       );
     });
   }
+
+  it("fills a traced sql.js directory that lacks its WASM runtime", () => {
+    const root = createTempDir();
+    const appDir = path.join(root, "source");
+    const cliAppDir = path.join(root, "bundle");
+    const wasm = "dist/sql-wasm.wasm";
+    writeFixture(appDir, `node_modules/sql.js/${wasm}`, "runtime");
+    writeFixture(cliAppDir, "node_modules/sql.js/dist/sql-wasm.js", "traced entry");
+
+    ensureModuleInBundle("sql.js", { appDir, cliAppDir, requiredFile: wasm });
+
+    assert.equal(fs.readFileSync(path.join(cliAppDir, "node_modules/sql.js", wasm), "utf8"), "runtime");
+    assert.equal(fs.readFileSync(path.join(cliAppDir, "node_modules/sql.js/dist/sql-wasm.js"), "utf8"), "traced entry");
+    assert.throws(() => ensureModuleInBundle("missing", { appDir, cliAppDir, requiredFile: wasm }), /missing.*sql-wasm\.wasm/);
+  });
 
   it("merges idempotently without removing standalone-generated files", () => {
     const root = createTempDir();

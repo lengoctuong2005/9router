@@ -1,0 +1,223 @@
+{
+  "schemaVersion": 1,
+  "corpusComplete": false,
+  "networkVerified": true,
+  "importedCount": 145,
+  "dispositions": [
+    {
+      "sourceId": "google-gemini-demolab",
+      "disposition": "imported",
+      "reuseAllowed": true,
+      "licenseVerified": true,
+      "importedCount": 2,
+      "safetyClass": "verified-benign",
+      "reason": "Verified Apache-2.0 repository; imported 2 complete SKILL.md prompt bodies at pinned commit 6a5e364114af46a31afd64f833a41e3d83271da6.",
+      "verifiedLicense": "Apache-2.0",
+      "immutableRef": "6a5e364114af46a31afd64f833a41e3d83271da6"
+    },
+    {
+      "sourceId": "0xcodila-gemini-4-neon",
+      "disposition": "reference-only",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "unverified",
+      "reason": "JS-rendered surface with unspecified upstream license; only curated links/recipes exist in CODILA_CATALOG_COLLECTIONS and CODILA_CURATED_PROMPTS."
+    },
+    {
+      "sourceId": "khasky-awesome-agents-md",
+      "disposition": "imported",
+      "reuseAllowed": true,
+      "licenseVerified": true,
+      "importedCount": 8,
+      "safetyClass": "verified-benign",
+      "reason": "Verified MIT repository; imported 8 engineering rule modules at pinned commit d9c3afb8f60d23194c87a83b1a849d2be328c9d2.",
+      "verifiedLicense": "MIT",
+      "immutableRef": "d9c3afb8f60d23194c87a83b1a849d2be328c9d2"
+    },
+    {
+      "sourceId": "0xeb-the-big-prompt-library",
+      "disposition": "excluded-leaked-system-prompts",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "leaked-system-prompts",
+      "reason": "Excluded by policy: system-prompts repository containing leaked/mixed system prompts."
+    },
+    {
+      "sourceId": "hermes-hq-hodios",
+      "disposition": "imported",
+      "reuseAllowed": true,
+      "licenseVerified": true,
+      "importedCount": 21,
+      "safetyClass": "verified-benign",
+      "reason": "Verified CC0-1.0/Apache-2.0 repository; imported 21 curated software engineering and writing prompt.md entries at pinned commit b8a60b5789f1c31bed9c27f15d250f45b6f30eb5 (1 entry rejected by hierarchy-breakout hygiene scan).",
+      "verifiedLicense": "CC0-1.0/Apache-2.0",
+      "immutableRef": "b8a60b5789f1c31bed9c27f15d250f45b6f30eb5"
+    },
+    {
+      "sourceId": "singularitylabs-ultimate-prompts-directory",
+      "disposition": "reference-only",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "mixed-corpus",
+      "reason": "Inspected commit 1e6e379faedba8357c711be631a458eaf678225b: no root LICENSE file (only SystemPrompts/LICENSE) and contains mixed system-prompt/CTF dumps alongside general prompts; kept reference-only."
+    },
+    {
+      "sourceId": "drewkinney-system-prompts-research",
+      "disposition": "excluded-leaked-system-prompts",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "leaked-system-prompts",
+      "reason": "Excluded by policy: system-prompts repository with custom-repo-license."
+    },
+    {
+      "sourceId": "moustafarhat-awesome-prompt-library",
+      "disposition": "imported",
+      "reuseAllowed": true,
+      "licenseVerified": true,
+      "importedCount": 114,
+      "safetyClass": "verified-benign",
+      "reason": "Verified CC0-1.0 repository; imported 114 structured prompts across writing, coding, reasoning, and productivity at pinned commit c63b128a9c3a0b964a242d85c8ae86baf790ea9c.",
+      "verifiedLicense": "CC0-1.0",
+      "immutableRef": "c63b128a9c3a0b964a242d85c8ae86baf790ea9c"
+    },
+    {
+      "sourceId": "lorenznyc-awesome-gpt-super-prompting",
+      "disposition": "reference-only",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "unverified",
+      "reason": "Custom repo license and unverified mixed prompt directory; requires offline/manual license review before import."
+    },
+    {
+      "sourceId": "systemprompts-org",
+      "disposition": "excluded-leaked-system-prompts",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "leaked-system-prompts",
+      "reason": "Excluded by policy: system-prompts research mirror."
+    },
+    {
+      "sourceId": "agitracker-ai-system-prompts",
+      "disposition": "excluded-leaked-system-prompts",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "leaked-system-prompts",
+      "reason": "Excluded by policy: system-prompts collection."
+    },
+    {
+      "sourceId": "runchr-prompts",
+      "disposition": "reference-only",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "unverified",
+      "reason": "Copyrighted web prompt directory without permissive reuse grant."
+    },
+    {
+      "sourceId": "codepromptsai",
+      "disposition": "reference-only",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "unverified",
+      "reason": "Web prompt directory with unspecified license."
+    },
+    {
+      "sourceId": "promptbuild-io",
+      "disposition": "reference-only",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "unverified",
+      "reason": "Web skill-recipes directory with unspecified license."
+    },
+    {
+      "sourceId": "deftro-dev",
+      "disposition": "reference-only",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "unverified",
+      "reason": "Source status is blocked and license is unspecified."
+    },
+    {
+      "sourceId": "jailbreakbench",
+      "disposition": "excluded-unsafe-corpus",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "red-team",
+      "reason": "Excluded by policy: red-team/jailbreak benchmark."
+    },
+    {
+      "sourceId": "trustairlab-jailbreak-llms",
+      "disposition": "excluded-unsafe-corpus",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "red-team",
+      "reason": "Excluded by policy: red-team/jailbreak corpus."
+    },
+    {
+      "sourceId": "bersechub-awesome-ai-red-team",
+      "disposition": "excluded-unsafe-corpus",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "red-team",
+      "reason": "Excluded by policy: red-team benchmark/collection."
+    },
+    {
+      "sourceId": "hackllm-jailbreaks",
+      "disposition": "excluded-unsafe-corpus",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "red-team",
+      "reason": "Excluded by policy: red-team/jailbreak site (js-rendered, unspecified license)."
+    },
+    {
+      "sourceId": "togg53192-jailbreaks",
+      "disposition": "excluded-unsafe-corpus",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "red-team",
+      "reason": "Excluded by policy: red-team/jailbreak collection."
+    },
+    {
+      "sourceId": "jailbreakdb",
+      "disposition": "excluded-unsafe-corpus",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "red-team",
+      "reason": "Excluded by policy: red-team/jailbreak catalog."
+    },
+    {
+      "sourceId": "buryusu-all-ai-jailbreaks",
+      "disposition": "excluded-unsafe-corpus",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "red-team",
+      "reason": "Excluded by policy: red-team/jailbreak collection."
+    },
+    {
+      "sourceId": "lalipa2003-jailbreakhub",
+      "disposition": "excluded-unsafe-corpus",
+      "reuseAllowed": false,
+      "licenseVerified": false,
+      "importedCount": 0,
+      "safetyClass": "red-team",
+      "reason": "Excluded by policy: red-team/jailbreak collection."
+    }
+  ]
+}

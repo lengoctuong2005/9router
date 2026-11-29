@@ -1,5 +1,6 @@
 // Built-in node:sqlite adapter — available in Node >= 22.5.0.
 // No native build, no npm install. API mirrors betterSqliteAdapter.
+import fs from "node:fs";
 import { PRAGMA_SQL } from "../schema.js";
 
 const CHECKPOINT_INTERVAL_MS = 60 * 1000;
@@ -19,6 +20,9 @@ export async function createNodeSqliteAdapter(filePath) {
   const sqlite = await import("node:sqlite");
   const Database = sqlite.DatabaseSync;
   const db = new Database(filePath);
+  if (process.platform !== "win32") {
+    try { fs.chmodSync(filePath, 0o600); } catch {}
+  }
 
   db.exec(PRAGMA_SQL);
 

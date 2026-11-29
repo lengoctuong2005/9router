@@ -1,3 +1,4 @@
+import { getDashboardAuthSession, isJwtSecretStrong } from "@/lib/auth/dashboardSession";
 import { authorizeAdminRequest, jsonResponse } from "@/lib/auth/nativeAdminGuard";
 import {
   VALID_TAINT_FLAGS,
@@ -7,6 +8,7 @@ import {
   detectCanaryLeak,
   enforceUntrustedBoundary,
   getActiveCanaries,
+  getPinnedOobPublicKey,
   getSessionTaint,
   recordSessionTaint,
   requestDestructiveApproval,
@@ -28,6 +30,51 @@ function hasAllowedKeys(obj, requiredKeys, optionalKeys = []) {
     if (!allowed.has(key)) return false;
   }
   return true;
+}
+
+function extractAuthCookieToken(request) {
+  const fromCookieStore = request?.cookies?.get?.("auth_token")?.value;
+  if (typeof fromCookieStore === "string" && fromCookieStore.trim()) {
+    return fromCookieStore.trim();
+  }
+  const cookieHeader = request?.headers?.get?.("cookie");
+  if (typeof cookieHeader !== "string" || !cookieHeader) return null;
+  for (const part of cookieHeader.split(";")) {
+    const eqIndex = part.indexOf("=");
+    if (eqIndex === -1) continue;
+    if (part.slice(0, eqIndex).trim() !== "auth_token") continue;
+    const rawValue = part.slice(eqIndex + 1).trim();
+    if (!rawValue) return null;
+    try {
+      return decodeURIComponent(rawValue);
+    } catch {
+      return rawValue;
+    }
+  }
+  return null;
+}
+
+async function resolveAuthenticatedPrincipal(request, auth) {
+  if (!isJwtSecretStrong()) return null;
+  let session = auth?.session && auth.session.authenticated === true ? auth.session : null;
+  if (!session) {
+    const token = extractAuthCookieToken(request);
+    if (token) {
+      const verified = await getDashboardAuthSession(token);
+      if (verified && verified.authenticated === true) {
+        session = verified;
+      }
+    }
+  }
+  if (!session) return null;
+  const principal = String(
+    session.sub || session.userId || session.email || session.username || session.jti || ""
+  ).trim();
+  const actorSessionId = String(session.sessionId || session.jti || session.sub || "").trim();
+  return {
+    principal: principal || "dashboard-admin",
+    actorSessionId,
+  };
 }
 
 function isNonEmptyString(value, maxLen = 256) {
@@ -71,10 +118,16 @@ function parseTaintPayload(body) {
       return { action: body.action, sessionId: body.sessionId.trim(), text: body.text };
     }
     case "2fa.request": {
-      if (!hasAllowedKeys(body, ["action", "sessionId", "targetAction"], ["target", "ttlMs"])) return null;
+      if (!hasAllowedKeys(body, ["action", "sessionId", "targetAction"], ["target", "command", "commandHash", "cwd", "ttlMs"])) return null;
       if (!isNonEmptyString(body.sessionId, 256)) return null;
       if (!isNonEmptyString(body.targetAction, 120)) return null;
       if (body.target !== undefined && (typeof body.target !== "string" || body.target.length > 240)) return null;
+      if (body.command !== undefined && (typeof body.command !== "string" || !body.command.trim() || body.command.length > 16384)) return null;
+      if (body.commandHash !== undefined && (typeof body.commandHash !== "string" || !/^[a-f0-9]{64}$/i.test(body.commandHash.trim()))) return null;
+      if (body.cwd !== undefined && (typeof body.cwd !== "string" || body.cwd.length > 512)) return null;
+      const hasCmd = body.command !== undefined || body.commandHash !== undefined;
+      const hasTarget = typeof body.target === "string" && body.target.trim().length > 0;
+      if (hasCmd && !hasTarget && !isNonEmptyString(body.cwd, 512)) return null;
       if (
         body.ttlMs !== undefined &&
         (typeof body.ttlMs !== "number" || !Number.isFinite(body.ttlMs) || body.ttlMs <= 0)
@@ -86,31 +139,62 @@ function parseTaintPayload(body) {
         sessionId: body.sessionId.trim(),
         targetAction: body.targetAction.trim(),
         target: body.target,
+        command: body.command,
+        commandHash: body.commandHash ? body.commandHash.trim().toLowerCase() : undefined,
+        cwd: body.cwd ? body.cwd.trim() : undefined,
         ttlMs: body.ttlMs,
       };
     }
     case "2fa.approve": {
-      if (!hasAllowedKeys(body, ["action", "challengeId", "code"], ["approver"])) return null;
+      if (!hasAllowedKeys(body, ["action", "challengeId", "code"], ["approver", "oobSignature", "oobToken"])) {
+        return null;
+      }
       if (!isNonEmptyString(body.challengeId, 128)) return null;
       if (!isNonEmptyString(body.code, 32)) return null;
       if (body.approver !== undefined && (typeof body.approver !== "string" || body.approver.length > 120)) return null;
+      if (
+        body.oobSignature !== undefined &&
+        (typeof body.oobSignature !== "string" || body.oobSignature.length > 1024)
+      ) {
+        return null;
+      }
+      if (body.oobToken !== undefined && (typeof body.oobToken !== "string" || body.oobToken.length > 256)) return null;
       return {
         action: body.action,
         challengeId: body.challengeId.trim(),
         code: body.code.trim(),
         approver: body.approver,
+        oobSignature: body.oobSignature ? body.oobSignature.trim() : "",
       };
     }
     case "2fa.verify": {
-      if (!hasAllowedKeys(body, ["action", "challengeId", "approvalToken"], ["sessionId"])) return null;
+      if (
+        !hasAllowedKeys(
+          body,
+          ["action", "challengeId", "approvalToken"],
+          ["sessionId", "targetAction", "target", "command", "commandHash", "cwd"]
+        )
+      ) {
+        return null;
+      }
       if (!isNonEmptyString(body.challengeId, 128)) return null;
       if (!isNonEmptyString(body.approvalToken, 256)) return null;
       if (body.sessionId !== undefined && !isNonEmptyString(body.sessionId, 256)) return null;
+      if (body.targetAction !== undefined && !isNonEmptyString(body.targetAction, 120)) return null;
+      if (body.target !== undefined && (typeof body.target !== "string" || body.target.length > 240)) return null;
+      if (body.command !== undefined && (typeof body.command !== "string" || body.command.length > 16384)) return null;
+      if (body.commandHash !== undefined && (typeof body.commandHash !== "string" || !/^[a-f0-9]{64}$/i.test(body.commandHash.trim()))) return null;
+      if (body.cwd !== undefined && (typeof body.cwd !== "string" || body.cwd.length > 512)) return null;
       return {
         action: body.action,
         challengeId: body.challengeId.trim(),
         approvalToken: body.approvalToken.trim(),
         sessionId: body.sessionId ? body.sessionId.trim() : undefined,
+        targetAction: body.targetAction ? body.targetAction.trim() : undefined,
+        target: body.target,
+        command: body.command ? body.command.trim() : undefined,
+        commandHash: body.commandHash ? body.commandHash.trim().toLowerCase() : undefined,
+        cwd: body.cwd ? body.cwd.trim() : undefined,
       };
     }
     case "guard.scan": {
@@ -212,25 +296,71 @@ export async function POST(request) {
         sessionId: parsed.sessionId,
         action: parsed.targetAction,
         target: parsed.target,
+        command: parsed.command,
+        commandHash: parsed.commandHash,
+        cwd: parsed.cwd,
         ttlMs: parsed.ttlMs,
+        strongMode: true,
       });
-      return jsonResponse({ ok: true, challenge }, 200);
+      const { code: _code, oobToken: _oobToken, ...publicChallenge } = challenge;
+      return jsonResponse(
+        {
+          ok: true,
+          challenge: {
+            ...publicChallenge,
+            oobChannel: "pinned_public_key",
+            verifierConfigured: Boolean(getPinnedOobPublicKey()),
+          },
+        },
+        200
+      );
     }
     if (parsed.action === "2fa.approve") {
+      const authHeader = String(request.headers?.get?.("authorization") || "").trim();
+      if (/^Bearer\s+/i.test(authHeader)) {
+        return jsonResponse({ approved: false, reason: "self_approval_forbidden" }, 403);
+      }
+      const verifiedPrincipal = await resolveAuthenticatedPrincipal(request, auth);
+      if (!verifiedPrincipal) {
+        return jsonResponse({ approved: false, reason: "authenticated_principal_required" }, 403);
+      }
       const result = approveDestructiveChallenge({
         challengeId: parsed.challengeId,
         code: parsed.code,
         approver: parsed.approver,
+        authenticatedPrincipal: verifiedPrincipal.principal,
+        actorSessionId: verifiedPrincipal.actorSessionId,
+        actorAuthType: "dashboard_cookie",
+        oobSignature: parsed.oobSignature,
+        strongMode: true,
       });
-      return jsonResponse(result, result.approved ? 200 : 400);
+      const status = result.approved
+        ? 200
+        : result.reason === "oob_verifier_unavailable" || result.reason === "oob_store_unavailable"
+          ? 503
+          : result.reason === "self_approval_forbidden" ||
+              result.reason === "authenticated_principal_required" ||
+              result.reason === "oob_signature_required" ||
+              result.reason === "invalid_oob_signature" ||
+              result.reason === "oob_factor_required"
+            ? 403
+            : 400;
+      return jsonResponse(result, status);
     }
     if (parsed.action === "2fa.verify") {
       const result = verifyDestructiveChallenge({
         challengeId: parsed.challengeId,
         approvalToken: parsed.approvalToken,
         sessionId: parsed.sessionId,
+        action: parsed.targetAction,
+        target: parsed.target,
+        command: parsed.command,
+        commandHash: parsed.commandHash,
+        cwd: parsed.cwd,
+        strongMode: true,
       });
-      return jsonResponse(result, result.valid ? 200 : 400);
+      const status = result.valid ? 200 : result.reason === "oob_store_unavailable" ? 503 : 400;
+      return jsonResponse(result, status);
     }
     if (parsed.action === "guard.scan") {
       if (parsed.wrap) {
@@ -247,6 +377,9 @@ export async function POST(request) {
   } catch (err) {
     if (err?.statusCode === 400) {
       return jsonResponse({ error: err.message || "Invalid request" }, 400);
+    }
+    if (err?.statusCode === 503) {
+      return jsonResponse({ error: err.message || "Security store unavailable" }, 503);
     }
     return jsonResponse({ error: "Failed to process security taint action" }, 500);
   }

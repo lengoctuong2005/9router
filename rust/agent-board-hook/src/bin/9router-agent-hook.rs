@@ -790,7 +790,41 @@ fn handle_pre_tool(
     if !command.is_empty() {
         check_req.set(
             "command",
-            JsonValue::str_val(truncate_chars(&command, 4000)),
+            JsonValue::str_val(truncate_chars(&command, 16384)),
+        );
+    }
+
+    let tool_input = payload.get("tool_input").or_else(|| payload.get("args"));
+    let challenge_id_raw = env::var("NINEROUTER_2FA_CHALLENGE_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            tool_input
+                .and_then(|ti| ti.get("challengeId"))
+                .map(|v| v.to_string_value())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default();
+    let approval_token_raw = env::var("NINEROUTER_2FA_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            tool_input
+                .and_then(|ti| ti.get("approvalToken"))
+                .map(|v| v.to_string_value())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default();
+    let challenge_id = challenge_id_raw.trim();
+    let approval_token = approval_token_raw.trim();
+    if !challenge_id.is_empty() && !approval_token.is_empty() {
+        check_req.set(
+            "challengeId",
+            JsonValue::str_val(truncate_chars(challenge_id, 256)),
+        );
+        check_req.set(
+            "approvalToken",
+            JsonValue::str_val(truncate_chars(approval_token, 256)),
         );
     }
 
@@ -818,6 +852,41 @@ fn handle_pre_tool(
 
     match &res_val {
         JsonValue::Object(_) => {
+            let taint_flag = res_val
+                .get("taintBlocked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut blocked_reason = res_val
+                .get("taintBlockReason")
+                .map(|v| v.to_string_value())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let mut has_blocked_finding = false;
+            if let Some(sg_arr) = res_val.get("shellGuard").and_then(|v| v.as_array()) {
+                for item in sg_arr {
+                    if item.get("verdict").map(|v| v.to_string_value()) == Some("block".to_string()) {
+                        has_blocked_finding = true;
+                        if blocked_reason.is_empty() {
+                            if let Some(r) = item.get("reason").map(|v| v.to_string_value()) {
+                                let rt = r.trim();
+                                if !rt.is_empty() {
+                                    blocked_reason = rt.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if taint_flag || has_blocked_finding {
+                let msg = if blocked_reason.is_empty() {
+                    "tainted session".to_string()
+                } else {
+                    blocked_reason
+                };
+                emit_deny(harness, &format!("9Router Taint Guard blocked command: {}", msg));
+                return;
+            }
             if let Some(p) = res_val
                 .get("policy")
                 .or_else(|| res_val.get("conflict_policy"))

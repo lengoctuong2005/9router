@@ -264,11 +264,11 @@ describe("P0-2 edge secret redactor", () => {
       [hKeyCli]: SECRETS.cliToken,
       "content-type": "application/json",
     });
-    expect(sanitized.authorization).toBe("[REDACTED]");
-    expect(sanitized.cookie).toBe("[REDACTED]");
-    expect(sanitized["set-cookie"]).toBe("[REDACTED]");
-    expect(sanitized[hKeyApi]).toBe("[REDACTED]");
-    expect(sanitized[hKeyCli]).toBe("[REDACTED]");
+    expect(sanitized.authorization).toBeUndefined();
+    expect(sanitized.cookie).toBeUndefined();
+    expect(sanitized["set-cookie"]).toBeUndefined();
+    expect(sanitized[hKeyApi]).toBeUndefined();
+    expect(sanitized[hKeyCli]).toBeUndefined();
     expect(sanitized["content-type"]).toBe("application/json");
 
     await saveRequestDetail({

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { verifyDestructiveChallenge } from "@/lib/security/taintGuard.js";
+import { hashShellCommand, verifyDestructiveChallenge } from "@/lib/security/taintGuard.js";
 
 const SEGMENT_SEPARATORS = new Set(["&&", "||", ";", "|", "&", "(", ")", "{", "}", "\n"]);
 const OVERWRITE_REDIRECTS = new Set([">", "1>", ">|", "&>"]);
@@ -524,6 +524,12 @@ export function classifyShellCommand(command, options = {}) {
     const shouldElevate = canaryTriggered || (untrustedRead && (hasNetworkOrExfil || hasSubshell || findings.length > 0));
 
     if (shouldElevate) {
+      const paths = findings.flatMap((finding) => finding.paths || []);
+      const targets = segments.length === 1 && path.isAbsolute(cwd) && !/[$`*?\[\]{}~<>\n]/.test(command)
+        && findings.length === 1 && ["rm", "rmdir", "truncate"].includes(findings[0].op)
+        && paths.length === 1 && typeof paths[0] === "string" && paths[0]
+        ? [resolveMaybePath(paths[0], cwd)]
+        : [];
       const verified =
         options.approvalToken && options.challengeId
           ? verifyDestructiveChallenge({
@@ -531,6 +537,10 @@ export function classifyShellCommand(command, options = {}) {
               approvalToken: options.approvalToken,
               sessionId: options.sessionId,
               command,
+              commandHash: hashShellCommand(command),
+              cwd,
+              requireCommandCwd: targets.length === 0,
+              ...(targets.length === 1 ? { target: targets[0] } : {}),
             })
           : { valid: false };
 
