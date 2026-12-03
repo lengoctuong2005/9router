@@ -4,6 +4,28 @@ import { ROLE, OPENAI_BLOCK, CLAUDE_BLOCK, VALID_OPENAI_CONTENT_TYPES, VALID_OPE
 // Re-export valid-type lists (moved to schema/blocks.js) to keep existing importers working.
 export { VALID_OPENAI_CONTENT_TYPES, VALID_OPENAI_MESSAGE_TYPES };
 
+const STRIPPED_OPENAI_SCHEMA_KEYS = new Set(["$schema", "$id", "$comment"]);
+
+export function sanitizeOpenAIToolSchema(schema, seen = new WeakSet()) {
+  if (!schema || typeof schema !== "object") return schema;
+  if (seen.has(schema)) return schema;
+  seen.add(schema);
+
+  if (Array.isArray(schema)) {
+    return schema.map((item) => sanitizeOpenAIToolSchema(item, seen));
+  }
+
+  const out = {};
+  for (const [k, v] of Object.entries(schema)) {
+    if (STRIPPED_OPENAI_SCHEMA_KEYS.has(k)) continue;
+    out[k] = v && typeof v === "object" ? sanitizeOpenAIToolSchema(v, seen) : v;
+  }
+  if (!out.type && out.properties && typeof out.properties === "object") {
+    out.type = "object";
+  }
+  return out;
+}
+
 // Filter messages to OpenAI standard format
 // Remove: thinking, redacted_thinking, signature, and other non-OpenAI blocks
 // opts.preserveCacheControl: keep cache_control on content blocks (e.g. for DashScope/alicode)
@@ -82,12 +104,19 @@ export function filterToOpenAIFormat(body, opts = {}) {
     delete body.tools;
   }
 
-  // Normalize tools to OpenAI format (from Claude, Gemini, etc.)
   if (body.tools && Array.isArray(body.tools) && body.tools.length > 0) {
     body.tools = body.tools.map(tool => {
-      // Already OpenAI format
-      if (tool.type === OPENAI_BLOCK.FUNCTION && tool.function) return tool;
-      
+      if (tool.type === OPENAI_BLOCK.FUNCTION && tool.function) {
+        if (tool.function.parameters == null) return tool;
+        return {
+          ...tool,
+          function: {
+            ...tool.function,
+            parameters: sanitizeOpenAIToolSchema(tool.function.parameters),
+          },
+        };
+      }
+
       // Claude format: {name, description, input_schema}
       if (tool.name && (tool.input_schema || tool.description)) {
         return {
@@ -95,11 +124,11 @@ export function filterToOpenAIFormat(body, opts = {}) {
           function: {
             name: tool.name,
             description: String(tool.description || ""),
-            parameters: tool.input_schema || { type: "object", properties: {} }
+            parameters: sanitizeOpenAIToolSchema(tool.input_schema || { type: "object", properties: {} })
           }
         };
       }
-      
+
       // Gemini format: {functionDeclarations: [{name, description, parameters}]}
       if (tool.functionDeclarations && Array.isArray(tool.functionDeclarations)) {
         return tool.functionDeclarations.map(fn => ({
@@ -107,13 +136,23 @@ export function filterToOpenAIFormat(body, opts = {}) {
           function: {
             name: fn.name,
             description: String(fn.description || ""),
-            parameters: fn.parameters || { type: "object", properties: {} }
+            parameters: sanitizeOpenAIToolSchema(fn.parameters || { type: "object", properties: {} })
           }
         }));
       }
-      
+
       return tool;
     }).flat();
+  }
+
+  if (body.response_format?.type === "json_schema" && body.response_format?.json_schema?.schema) {
+    body.response_format = {
+      ...body.response_format,
+      json_schema: {
+        ...body.response_format.json_schema,
+        schema: sanitizeOpenAIToolSchema(body.response_format.json_schema.schema),
+      },
+    };
   }
 
   // Normalize tool_choice to OpenAI format

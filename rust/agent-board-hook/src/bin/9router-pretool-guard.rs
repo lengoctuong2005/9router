@@ -1,16 +1,23 @@
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, IsTerminal, Read};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use agent_board_hook::activity::{redact_text, utc_now_iso, write_activity_entry};
+use agent_board_hook::activity::{
+    added_lines_diff, detect_test_weakening,
+    find_locked_test_hit, is_override_active, is_test_file_path, is_verify_command,
+    normalize_loop_path, read_parsed_loop_state,
+    red_first_enabled, redact_text, remove_zero_progress_rollback_checkpoints,
+    update_loop_state, utc_now_iso, write_activity_entry,
+};
+use agent_board_hook::http::request_api;
 use agent_board_hook::json::{self, JsonValue};
 use agent_board_hook::sha256::Sha256;
+use agent_board_hook::shell::{parse_shell_targets, shlex_split};
 
 const VERSION: &str = "9router-pretool-guard 0.1.0";
 const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024;
@@ -20,21 +27,53 @@ const MAX_WINDOW: usize = 20;
 const DOOM_WARN_THRESHOLD: usize = 3;
 const DOOM_BLOCK_THRESHOLD: usize = 4;
 const EDIT_THRASH_THRESHOLD: usize = 4;
+const DEFAULT_FORBIDDEN_DIRS: &[&str] = &[
+    "/etc",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/boot",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/root",
+    "/lib",
+    "/lib64",
+    "/run",
+    "/var/run",
+    "~/.ssh",
+    "~/.gnupg",
+    "~/.aws",
+];
+
+fn normalize_tool_name(tool: &str) -> &str {
+    if tool.starts_with("mcp__") {
+        tool.rsplit("__").next().unwrap_or(tool)
+    } else {
+        tool
+    }
+}
 
 fn write_action_for(tool: &str) -> Option<&'static str> {
-    match tool {
-        "Edit" | "edit_file" | "replace" | "replace_file_content" => Some("replace"),
-        "MultiEdit" | "multi_replace_file_content" | "NotebookEdit" => Some("multi_replace"),
-        "Write" | "write_file" | "write_to_file" => Some("create"),
+    match normalize_tool_name(tool) {
+        "Edit" | "edit_file" | "replace" | "replace_file_content" | "file_patch"
+        | "file_insert" => Some("replace"),
+        "MultiEdit" | "multi_replace_file_content" | "NotebookEdit" | "file_batch" => {
+            Some("multi_replace")
+        }
+        "Write" | "write_file" | "write_to_file" | "file_write" | "ApplyPatch"
+        | "apply_patch" | "Create" | "create_file" => Some("create"),
+        "Delete" | "delete_file" | "remove_file" => Some("delete"),
         _ => None,
     }
 }
 
 fn is_passthrough_tool(tool: &str) -> bool {
     matches!(
-        tool,
+        normalize_tool_name(tool),
         "Read"
             | "read_file"
+            | "file_read"
             | "Glob"
             | "glob"
             | "Grep"
@@ -713,16 +752,6 @@ fn fingerprint_tool_call(tool_name: &str, tool_input: &JsonValue) -> String {
     sha256_hex_prefix(canonical.as_bytes(), 24)
 }
 
-fn loop_state_path(session_id: &str) -> PathBuf {
-    let base = env::var("LOOP_GUARD_STATE_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    let sid = sha256_hex_prefix(session_id.as_bytes(), 16);
-    base.join(format!("ag_loop_guard_{}.json", sid))
-}
-
 fn extract_target_file_for_loop(tool_input: &JsonValue) -> String {
     for key in ["file_path", "TargetFile", "Path", "path", "notebook_path"] {
         if let Some(s) = tool_input.get(key).and_then(|v| v.as_str()) {
@@ -732,62 +761,17 @@ fn extract_target_file_for_loop(tool_input: &JsonValue) -> String {
             }
         }
     }
+    if let Some(ops) = tool_input.get("operations").and_then(|v| v.as_array()) {
+        for op in ops {
+            if let Some(s) = op.get("path").and_then(|v| v.as_str()) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
     String::new()
-}
-
-fn is_verify_command(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
-    let single_words = [
-        "pytest",
-        "unittest",
-        "py_compile",
-        "run_all_tests",
-        "vitest",
-        "jest",
-        "ruff",
-        "mypy",
-    ];
-    let bytes = lower.as_bytes();
-    for w in single_words {
-        let wb = w.as_bytes();
-        for i in 0..bytes.len() {
-            if (i == 0 || !is_word_byte(bytes[i - 1]))
-                && bytes[i..].starts_with(wb)
-                && (i + wb.len() == bytes.len() || !is_word_byte(bytes[i + wb.len()]))
-            {
-                return true;
-            }
-        }
-    }
-    let pairs = [
-        ("npm", "test"),
-        ("pnpm", "test"),
-        ("yarn", "test"),
-        ("cargo", "test"),
-        ("go", "test"),
-        ("node", "--test"),
-        ("tsc", "--noemit"),
-    ];
-    for (p1, p2) in pairs {
-        let b1 = p1.as_bytes();
-        let b2 = p2.as_bytes();
-        for i in 0..bytes.len() {
-            if (i == 0 || !is_word_byte(bytes[i - 1])) && bytes[i..].starts_with(b1) {
-                let mut j = i + b1.len();
-                let ws = j;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j > ws
-                    && bytes[j..].starts_with(b2)
-                    && (j + b2.len() == bytes.len() || !is_word_byte(bytes[j + b2.len()]))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 fn check_and_record_loop_guard(
@@ -798,146 +782,394 @@ fn check_and_record_loop_guard(
     if session_id.is_empty() || tool_name.is_empty() {
         return ("ok", String::new());
     }
-    let path = loop_state_path(session_id);
-    let parsed = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| json::parse(&raw).ok())
-        .filter(|v| matches!(v, JsonValue::Object(_)));
-
-    let mut window: Vec<String> = parsed
-        .as_ref()
-        .and_then(|p| p.get("window"))
-        .and_then(|w| w.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut edit_streaks: BTreeMap<String, i64> = parsed
-        .as_ref()
-        .and_then(|p| p.get("edit_streaks"))
-        .and_then(|e| e.as_object())
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|(k, v)| v.as_i64().map(|n| (k.clone(), n)))
-                .collect()
-        })
-        .unwrap_or_default();
-
     let fp = fingerprint_tool_call(tool_name, tool_input);
-    window.push(fp.clone());
-    if window.len() > MAX_WINDOW {
-        let excess = window.len() - MAX_WINDOW;
-        window.drain(..excess);
-    }
+    let is_write = write_action_for(tool_name).is_some() && !is_passthrough_tool(tool_name);
+    let target = if is_write {
+        extract_target_file_for_loop(tool_input)
+    } else {
+        String::new()
+    };
+    let norm_tool = normalize_tool_name(tool_name);
+    let is_cmd = matches!(
+        norm_tool,
+        "Bash" | "run_command" | "run_shell_command" | "cmd_run"
+    );
+    let cmd_str = if is_cmd {
+        extract_command(tool_input)
+    } else {
+        String::new()
+    };
 
-    let repeats = window.iter().filter(|x| *x == &fp).count();
-    let mut status = "ok";
-    let mut message = String::new();
-    if repeats >= DOOM_BLOCK_THRESHOLD {
-        status = "block";
-        message = format!(
-            "Doom-loop blocked: '{}' called {} identical times in last {} calls. Change arguments or diagnose root cause before retrying.",
-            tool_name,
-            repeats,
-            window.len()
-        );
-    } else if repeats >= DOOM_WARN_THRESHOLD {
-        status = "warn";
-        message = format!(
-            "Doom-loop warning: '{}' repeated {} identical times. Re-verify assumptions before repeating again.",
-            tool_name, repeats
-        );
-    }
+    update_loop_state(session_id, |state| {
+        state.window.push(fp.clone());
+        if state.window.len() > MAX_WINDOW {
+            let excess = state.window.len() - MAX_WINDOW;
+            state.window.drain(..excess);
+        }
 
-    if write_action_for(tool_name).is_some() {
-        let target = extract_target_file_for_loop(tool_input);
-        if !target.is_empty() {
-            let streak = edit_streaks.get(&target).copied().unwrap_or(0) + 1;
-            edit_streaks.insert(target.clone(), streak);
-            if streak as usize >= EDIT_THRASH_THRESHOLD && status == "ok" {
-                status = "warn";
+        let repeats = state.window.iter().filter(|x| *x == &fp).count();
+        let mut status = "ok";
+        let mut message = String::new();
+        if repeats >= DOOM_BLOCK_THRESHOLD {
+            status = "block";
+            message = format!(
+                "Doom-loop blocked: '{}' called {} identical times in last {} calls. Change arguments or diagnose root cause before retrying.",
+                tool_name,
+                repeats,
+                state.window.len()
+            );
+        } else if repeats >= DOOM_WARN_THRESHOLD {
+            status = "warn";
+            message = format!(
+                "Doom-loop warning: '{}' repeated {} identical times. Re-verify assumptions before repeating again.",
+                tool_name, repeats
+            );
+        }
+
+        if is_write {
+            if !is_override_active()
+                && (state.zero_progress.auto_stopped || state.zero_progress.turns >= 3)
+            {
+                status = "block";
                 message = format!(
-                    "Edit-thrash warning: '{}' edited {} consecutive times without a verification run. Run a syntax or test check before editing again.",
-                    target, streak
+                    "Zero-progress 3-turn limit reached (turns={}): blocking edit to '{}' and rolling back to clean checkpoint.",
+                    state.zero_progress.turns,
+                    if target.is_empty() { tool_name } else { &target }
+                );
+                return (status, message);
+            }
+            if !target.is_empty() {
+                let streak = state.edit_streaks.get(&target).copied().unwrap_or(0) + 1;
+                state.edit_streaks.insert(target.clone(), streak);
+                if streak as usize >= EDIT_THRASH_THRESHOLD && status == "ok" {
+                    status = "warn";
+                    message = format!(
+                        "Edit-thrash warning: '{}' edited {} consecutive times without a verification run. Run a syntax or test check before editing again.",
+                        target, streak
+                    );
+                }
+            }
+            if status == "ok" {
+                let best_strike = state
+                    .error_strikes
+                    .values()
+                    .max_by_key(|(c, _, ts)| (*c, *ts))
+                    .map(|(c, s, _)| (*c, s.clone()));
+                if let Some((count, sample)) = &best_strike {
+                    if *count >= 3 {
+                        status = "warn";
+                        message = format!(
+                            "Repeated error signature ({}x+): consider calling fs_undo to revert to a clean checkpoint and change strategy ({}).",
+                            count, sample
+                        );
+                    } else if *count == 2 {
+                        status = "warn";
+                        message = format!(
+                            "Repeated error signature (2x): read definitions and callers instead of guessing ({}).",
+                            sample
+                        );
+                    }
+                }
+            }
+        } else if is_cmd && is_verify_command(&cmd_str) {
+            state.edit_streaks.clear();
+        }
+
+        (status, message)
+    })
+    .unwrap_or(("ok", String::new()))
+}
+
+fn extract_extra_shell_write_targets(command: &str) -> Vec<String> {
+    let tokens = match shlex_split(command) {
+        Ok(t) => t,
+        Err(()) => command.split_whitespace().map(|s| s.to_string()).collect(),
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let cmd = Path::new(&tokens[i])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&tokens[i]);
+        if cmd == "tee" {
+            for arg in &tokens[i + 1..] {
+                if matches!(arg.as_str(), "&&" | "||" | ";" | "|") {
+                    break;
+                }
+                if !arg.starts_with('-') && arg != "/dev/null" {
+                    out.push(arg.clone());
+                }
+            }
+        } else if cmd == "sed" || cmd == "perl" {
+            let mut has_inplace = false;
+            let mut non_flags = Vec::new();
+            let mut expect_expr = false;
+            let mut has_explicit_expr = false;
+            for arg in &tokens[i + 1..] {
+                if matches!(arg.as_str(), "&&" | "||" | ";" | "|") {
+                    break;
+                }
+                if expect_expr {
+                    expect_expr = false;
+                    has_explicit_expr = true;
+                    continue;
+                }
+                if arg == "-i"
+                    || arg.starts_with("-i")
+                    || arg == "--in-place"
+                    || arg.starts_with("--in-place=")
+                    || arg == "-pi"
+                    || arg.starts_with("-pi")
+                {
+                    has_inplace = true;
+                } else if arg == "-e" || arg == "-f" {
+                    expect_expr = true;
+                } else if arg.starts_with("-e") || arg.starts_with("-f") {
+                    has_explicit_expr = true;
+                } else if !arg.starts_with('-') {
+                    non_flags.push(arg.clone());
+                }
+            }
+            if has_inplace {
+                if has_explicit_expr {
+                    out.extend(non_flags);
+                } else if non_flags.len() >= 2 {
+                    out.extend(non_flags.into_iter().skip(1));
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn check_bash_locked_test_mutation(
+    session_id: &str,
+    command: &str,
+    cwd: &Path,
+) -> (Result<(), String>, Vec<String>, bool) {
+    let cwd_str = cwd.to_string_lossy();
+    let (mut targets, detected_op) = parse_shell_targets(command, &cwd_str);
+    for extra in extract_extra_shell_write_targets(command) {
+        if !targets.contains(&extra) {
+            targets.push(extra);
+        }
+    }
+    let has_mutation = detected_op.is_some() || !targets.is_empty();
+    if red_first_enabled() {
+        if !session_id.is_empty() && !targets.is_empty() {
+            if let Some(hit) = find_locked_test_hit(session_id, &targets, cwd) {
+                return (
+                    Err(format!(
+                        "Locked Red-First: test file '{}' is read-only until failing tests pass. Set NINEROUTER_OVERRIDE=1 or NINEROUTER_LOCKED_RED_FIRST=0 to override.",
+                        hit
+                    )),
+                    targets,
+                    has_mutation,
                 );
             }
         }
-    } else if matches!(tool_name, "Bash" | "run_command" | "run_shell_command") {
-        let cmd = extract_command(tool_input);
-        if is_verify_command(&cmd) {
-            edit_streaks.clear();
+        let mutates_test = targets.iter().any(|t| {
+            let norm = normalize_loop_path(t, cwd);
+            !norm.is_empty() && is_test_file_path(Path::new(&norm))
+        }) || (has_mutation && command.split_whitespace().any(|tok| is_test_file_path(Path::new(tok))));
+        if mutates_test {
+            if let Some(tok) = detect_test_weakening(command) {
+                return (
+                    Err(format!(
+                        "Locked Red-First: test-weakening shell edit ('{}') blocked.",
+                        tok
+                    )),
+                    targets,
+                    has_mutation,
+                );
+            }
         }
     }
+    (Ok(()), targets, has_mutation)
+}
 
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let out_obj = JsonValue::obj(vec![
-        (
-            "window",
-            JsonValue::Array(window.into_iter().map(JsonValue::String).collect()),
-        ),
-        (
-            "edit_streaks",
-            JsonValue::Object(
-                edit_streaks
-                    .into_iter()
-                    .map(|(k, v)| (k, JsonValue::int(v)))
-                    .collect(),
-            ),
-        ),
-        (
-            "error_strikes",
-            parsed
-                .as_ref()
-                .and_then(|p| p.get("error_strikes"))
-                .cloned()
-                .unwrap_or_else(|| JsonValue::Object(Vec::new())),
-        ),
-        ("updated_at", JsonValue::int(now_secs)),
-    ]);
-
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+fn check_test_weakening_for_tool(
+    tool: &str,
+    tool_input: &JsonValue,
+    targets: &[String],
+    cwd: &Path,
+) -> Result<(), String> {
+    if !red_first_enabled() {
+        return Ok(());
     }
-    let now_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), now_nanos));
-    if let Ok(mut file) = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(libc_nofollow_flag())
-        .mode(0o600)
-        .open(&tmp)
-    {
-        use std::io::Write;
-        if file.write_all(out_obj.serialize().as_bytes()).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        } else {
-            let _ = fs::remove_file(&tmp);
+    let norm = normalize_tool_name(tool);
+    if norm == "file_batch" {
+        if let Some(ops) = tool_input.get("operations").and_then(|v| v.as_array()) {
+            for op in ops {
+                let raw_path = op.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let abs = normalize_loop_path(raw_path, cwd);
+                if abs.is_empty() || !is_test_file_path(Path::new(&abs)) {
+                    continue;
+                }
+                let action = op.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let added = match action {
+                    "write" => {
+                        let new_c = op.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                        let old_c = fs::read_to_string(&abs).unwrap_or_default();
+                        added_lines_diff(&old_c, new_c)
+                    }
+                    "patch" => {
+                        let old_s = op.get("old").and_then(|v| v.as_str()).unwrap_or("");
+                        let new_s = op.get("new").and_then(|v| v.as_str()).unwrap_or("");
+                        added_lines_diff(old_s, new_s)
+                    }
+                    "insert" => op.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    _ => String::new(),
+                };
+                if let Some(tok) = detect_test_weakening(&added) {
+                    return Err(format!(
+                        "Locked Red-First: test-weakening edit ('{}') blocked on '{}'.",
+                        tok, raw_path
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    for raw_path in targets {
+        let abs = normalize_loop_path(raw_path, cwd);
+        if abs.is_empty() || !is_test_file_path(Path::new(&abs)) {
+            continue;
+        }
+        let added = match norm {
+            "MultiEdit" | "multi_replace_file_content" => {
+                let mut chunks = Vec::new();
+                if let Some(arr) = tool_input
+                    .get("edits")
+                    .or_else(|| tool_input.get("ReplacementChunks"))
+                    .and_then(|v| v.as_array())
+                {
+                    for e in arr {
+                        let o = e
+                            .get("old_string")
+                            .or_else(|| e.get("old"))
+                            .or_else(|| e.get("TargetContent"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let n = e
+                            .get("new_string")
+                            .or_else(|| e.get("new"))
+                            .or_else(|| e.get("ReplacementContent"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        chunks.push(added_lines_diff(o, n));
+                    }
+                }
+                chunks.join("\n")
+            }
+            "Write" | "write_file" | "write_to_file" | "file_write" | "Create" | "create_file" => {
+                let new_c = tool_input
+                    .get("content")
+                    .or_else(|| tool_input.get("CodeContent"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let old_c = fs::read_to_string(&abs).unwrap_or_default();
+                added_lines_diff(&old_c, new_c)
+            }
+            "file_insert" => tool_input.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            "NotebookEdit" => tool_input.get("new_source").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            _ => {
+                let old_s = tool_input
+                    .get("old_string")
+                    .or_else(|| tool_input.get("old"))
+                    .or_else(|| tool_input.get("TargetContent"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let new_s = tool_input
+                    .get("new_string")
+                    .or_else(|| tool_input.get("new"))
+                    .or_else(|| tool_input.get("ReplacementContent"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                added_lines_diff(old_s, new_s)
+            }
+        };
+        if let Some(tok) = detect_test_weakening(&added) {
+            return Err(format!(
+                "Locked Red-First: test-weakening edit ('{}') blocked on '{}'.",
+                tok, raw_path
+            ));
         }
     }
-
-    (status, message)
+    Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn libc_nofollow_flag() -> i32 {
-    0o400000
-}
-
-#[cfg(not(target_os = "linux"))]
-fn libc_nofollow_flag() -> i32 {
-    0
+fn attempt_auto_rollback(session_id: &str, cwd: &Path) -> String {
+    let checkpoints = read_parsed_loop_state(session_id)
+        .zero_progress
+        .rollback_checkpoints;
+    let cp_hint = if checkpoints.is_empty() {
+        "last".to_string()
+    } else {
+        checkpoints.join(", ")
+    };
+    if env::var("NINEROUTER_AUTO_ROLLBACK").ok().as_deref() != Some("1") {
+        return format!(
+            "Auto-rollback skipped (set NINEROUTER_AUTO_ROLLBACK=1); call fs_undo with checkpointId: [{}].",
+            cp_hint
+        );
+    }
+    let port = env::var("NINEROUTER_PORT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("PORT").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "20128".to_string());
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let targets: Vec<String> = if checkpoints.is_empty() {
+        vec!["last".to_string()]
+    } else {
+        checkpoints.iter().rev().cloned().collect()
+    };
+    let mut restored_ids = Vec::new();
+    let mut failed = Vec::new();
+    for cp in &targets {
+        let req = JsonValue::obj(vec![
+            ("action", JsonValue::str_val("shadow.restore")),
+            ("id", JsonValue::str_val(cp)),
+            ("sessionId", JsonValue::str_val(session_id)),
+            ("dryRun", JsonValue::Bool(false)),
+            ("force", JsonValue::Bool(false)),
+            ("cwd", JsonValue::str_val(&cwd_str)),
+            ("projectRoot", JsonValue::str_val(&cwd_str)),
+        ]);
+        match request_api("POST", "/api/native-agents", Some(&req), &port, 600) {
+            Ok((status, _)) if (200..300).contains(&status) => {
+                restored_ids.push(cp.clone());
+            }
+            Ok((status, body)) => {
+                failed.push(format!("{}(http {}:{})", cp, status, body.chars().take(80).collect::<String>()));
+            }
+            Err(e) => {
+                failed.push(format!("{}({})", cp, e));
+            }
+        }
+    }
+    if !restored_ids.is_empty() {
+        remove_zero_progress_rollback_checkpoints(session_id, &restored_ids);
+    }
+    if failed.is_empty() {
+        format!(
+            "Clean rollback executed via shadow.restore ({} checkpoint(s): {}).",
+            restored_ids.len(),
+            targets.join(", ")
+        )
+    } else {
+        format!(
+            "Rollback partial ({}/{} ok); failed [{}]; fallback fs_undo checkpointId=[{}].",
+            restored_ids.len(),
+            targets.len(),
+            failed.join("; "),
+            cp_hint
+        )
+    }
 }
 
 fn expand_home_and_vars(raw: &str) -> String {
@@ -1281,6 +1513,32 @@ fn scan_secrets_in_text(text: &str) -> Option<&'static str> {
             }
         }
 
+        if rest.starts_with(b"eyJ") && (i == 0 || !is_alnum_dash_underscore(bytes[i - 1])) {
+            let mut p1 = 3;
+            while p1 < rest.len() && is_alnum_dash_underscore(rest[p1]) {
+                p1 += 1;
+            }
+            if p1 >= 13 && p1 < rest.len() && rest[p1] == b'.' {
+                let s2 = p1 + 1;
+                let mut p2 = s2;
+                while p2 < rest.len() && is_alnum_dash_underscore(rest[p2]) {
+                    p2 += 1;
+                }
+                if p2 - s2 >= 10 && p2 < rest.len() && rest[p2] == b'.' {
+                    let s3 = p2 + 1;
+                    let mut p3 = s3;
+                    while p3 < rest.len()
+                        && (is_alnum_dash_underscore(rest[p3]) || rest[p3] == b'=')
+                    {
+                        p3 += 1;
+                    }
+                    if p3 - s3 >= 5 {
+                        return Some("JWT Token");
+                    }
+                }
+            }
+        }
+
         if let Some(hit) = match_kv_secret(bytes, i) {
             return Some(hit);
         }
@@ -1290,20 +1548,48 @@ fn scan_secrets_in_text(text: &str) -> Option<&'static str> {
 }
 
 fn match_kv_secret(bytes: &[u8], i: usize) -> Option<&'static str> {
+    if i > 0 && (is_alnum_dash_underscore(bytes[i - 1]) || bytes[i - 1] == b'.') {
+        return None;
+    }
+    if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        return None;
+    }
+    let mut key_end = i;
+    while key_end < bytes.len() && is_alnum_dash_underscore(bytes[key_end]) && key_end - i < 64 {
+        key_end += 1;
+    }
+    let ident = &bytes[i..key_end];
     let api_keys: &[&[u8]] = &[b"api_key", b"api-key", b"apikey"];
     for kw in api_keys {
-        if bytes[i..].len() > kw.len() && bytes[i..i + kw.len()].eq_ignore_ascii_case(kw) {
-            if let Some(val_len) = scan_quoted_kv_value(&bytes[i + kw.len()..], false) {
+        let matched = ident.eq_ignore_ascii_case(kw)
+            || (ident.len() > kw.len()
+                && (ident[ident.len() - kw.len() - 1] == b'_'
+                    || ident[ident.len() - kw.len() - 1] == b'-')
+                && ident[ident.len() - kw.len()..].eq_ignore_ascii_case(kw));
+        if matched {
+            if let Some(val_len) = scan_quoted_kv_value(&bytes[key_end..], false) {
                 if val_len >= 20 {
                     return Some("API Key");
                 }
             }
         }
     }
-    let secret_keys: &[&[u8]] = &[b"password", b"passwd", b"secret", b"token"];
+    let secret_keys: &[&[u8]] = &[
+        b"password",
+        b"passwd",
+        b"secret",
+        b"secret_key",
+        b"secret_access_key",
+        b"token",
+    ];
     for kw in secret_keys {
-        if bytes[i..].len() > kw.len() && bytes[i..i + kw.len()].eq_ignore_ascii_case(kw) {
-            if let Some(val_len) = scan_quoted_kv_value(&bytes[i + kw.len()..], true) {
+        let matched = ident.eq_ignore_ascii_case(kw)
+            || (ident.len() > kw.len()
+                && (ident[ident.len() - kw.len() - 1] == b'_'
+                    || ident[ident.len() - kw.len() - 1] == b'-')
+                && ident[ident.len() - kw.len()..].eq_ignore_ascii_case(kw));
+        if matched {
+            if let Some(val_len) = scan_quoted_kv_value(&bytes[key_end..], true) {
                 if val_len >= 8 {
                     return Some("Secret/Token");
                 }
@@ -1377,23 +1663,39 @@ fn extract_command(tool_input: &JsonValue) -> String {
     String::new()
 }
 
-fn extract_write_target(tool: &str, tool_input: &JsonValue) -> String {
-    if tool == "NotebookEdit" {
-        return tool_input
+fn extract_write_targets(tool: &str, tool_input: &JsonValue) -> Vec<String> {
+    let norm = normalize_tool_name(tool);
+    if norm == "file_batch" {
+        let mut out = Vec::new();
+        if let Some(ops) = tool_input.get("operations").and_then(|v| v.as_array()) {
+            for op in ops {
+                if let Some(p) = op.get("path").and_then(|v| v.as_str()) {
+                    if !p.trim().is_empty() {
+                        out.push(p.to_string());
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    if norm == "NotebookEdit" {
+        if let Some(s) = tool_input
             .get("notebook_path")
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("")
-            .to_string();
+        {
+            return vec![s.to_string()];
+        }
+        return Vec::new();
     }
     for key in ["file_path", "TargetFile", "Path", "path"] {
         if let Some(s) = tool_input.get(key).and_then(|v| v.as_str()) {
             if !s.trim().is_empty() {
-                return s.to_string();
+                return vec![s.to_string()];
             }
         }
     }
-    String::new()
+    Vec::new()
 }
 
 fn evaluate_pre_edit(
@@ -1417,6 +1719,25 @@ fn evaluate_pre_edit(
         .map_err(|_| "[BLOCK] Invalid target or sandbox configuration".to_string())?;
     let sandbox_cfg = load_sandbox_config(root)
         .map_err(|_| "[BLOCK] Invalid target or sandbox configuration".to_string())?;
+
+    if let Ok(ws_root) = env::var("NINEROUTER_WORKSPACE_ROOT") {
+        let trimmed = ws_root.trim();
+        if !trimmed.is_empty() {
+            let ws_resolved = resolve_path_non_strict(trimmed, &cwd_canon)
+                .map_err(|_| "[BLOCK] Invalid target or sandbox configuration".to_string())?;
+            if !target.starts_with(&ws_resolved) {
+                return Err("[BLOCK] Target is outside NINEROUTER_WORKSPACE_ROOT.".to_string());
+            }
+        }
+    }
+
+    for default_forb in DEFAULT_FORBIDDEN_DIRS {
+        if let Ok(f_resolved) = resolve_path_non_strict(default_forb, &cwd_canon) {
+            if target.starts_with(&f_resolved) {
+                return Err("[BLOCK] Target is in a forbidden directory.".to_string());
+            }
+        }
+    }
 
     if sandbox_cfg.enabled {
         let allowed_resolved: Vec<PathBuf> = sandbox_cfg
@@ -1449,7 +1770,9 @@ fn evaluate_pre_edit(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if filename == ".vault-key" || target_str.contains(".vault-key") {
+    if filename.eq_ignore_ascii_case(".vault-key")
+        || target_str.to_ascii_lowercase().contains(".vault-key")
+    {
         return Err("[BLOCK] .vault-key is strictly protected and cannot be modified.".to_string());
     }
     if is_protected_config(&filename)
@@ -1534,6 +1857,23 @@ fn run() -> i32 {
         }
     };
 
+    let cwd_fallback = env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "/tmp".to_string());
+    let cwd_raw = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cwd_fallback);
+    let cwd_path = PathBuf::from(expand_home_and_vars(cwd_raw));
+
+    let session_id = payload
+        .get("session_id")
+        .or_else(|| payload.get("conversation_id"))
+        .or_else(|| payload.get("conversationId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
     let command = extract_command(&tool_input);
     if !command.is_empty() {
         if let Some(hit) = detect_hardline_command(&command) {
@@ -1545,22 +1885,47 @@ fn run() -> i32 {
             );
             return 2;
         }
+        let (bash_res, _, bash_mutating) = check_bash_locked_test_mutation(session_id, &command, &cwd_path);
+        if let Err(reason) = bash_res {
+            let log_tool = if tool.is_empty() { "Bash" } else { &tool };
+            log_block(log_tool, "locked_red_first", &command);
+            eprintln!("[GUARD BLOCK: {}]", reason);
+            return 2;
+        }
+        if bash_mutating
+            && !session_id.is_empty()
+            && !is_override_active()
+            && env::var("DISABLE_LOOP_GUARD").ok().as_deref() != Some("1")
+        {
+            let st = read_parsed_loop_state(session_id);
+            if st.zero_progress.auto_stopped || st.zero_progress.turns >= 3 {
+                let rb = attempt_auto_rollback(session_id, &cwd_path);
+                let msg = format!(
+                    "Zero-progress 3-turn limit reached (turns={}): blocking mutating shell command. {}",
+                    st.zero_progress.turns, rb
+                );
+                let log_tool = if tool.is_empty() { "Bash" } else { &tool };
+                log_block(log_tool, "zero_progress_stop", &msg);
+                eprintln!("[GUARD BLOCK: {}]", msg);
+                return 2;
+            }
+        }
     }
 
-    let session_id = payload
-        .get("session_id")
-        .or_else(|| payload.get("conversation_id"))
-        .or_else(|| payload.get("conversationId"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
     if !session_id.is_empty()
         && !tool.is_empty()
         && env::var("DISABLE_LOOP_GUARD").ok().as_deref() != Some("1")
     {
         let (lg_status, lg_msg) = check_and_record_loop_guard(session_id, &tool, &tool_input);
         if lg_status == "block" {
-            log_block(&tool, "loop_guard", &lg_msg);
-            eprintln!("[GUARD BLOCK: {}]", lg_msg);
+            let full_msg = if lg_msg.starts_with("Zero-progress") {
+                let rb = attempt_auto_rollback(session_id, &cwd_path);
+                format!("{} {}", lg_msg, rb)
+            } else {
+                lg_msg
+            };
+            log_block(&tool, "loop_guard", &full_msg);
+            eprintln!("[GUARD BLOCK: {}]", full_msg);
             return 2;
         }
         if lg_status == "warn" && !lg_msg.is_empty() {
@@ -1568,11 +1933,13 @@ fn run() -> i32 {
         }
     }
 
-    let file_path = extract_write_target(&tool, &tool_input);
-    if file_path.contains(".vault-key") {
-        log_block(&tool, "vault_key_access", &file_path);
-        eprintln!("[GUARD BLOCK: Access to .vault-key is forbidden]");
-        return 2;
+    let file_paths = extract_write_targets(&tool, &tool_input);
+    for fp in &file_paths {
+        if fp.to_ascii_lowercase().contains(".vault-key") {
+            log_block(&tool, "vault_key_access", fp);
+            eprintln!("[GUARD BLOCK: Access to .vault-key is forbidden]");
+            return 2;
+        }
     }
 
     let Some(action) = write_action_for(&tool) else {
@@ -1582,9 +1949,26 @@ fn run() -> i32 {
         return 0;
     }
 
-    if file_path.is_empty() {
+    if file_paths.is_empty() {
         log_block(&tool, "missing_write_target", "");
         eprintln!("[GUARD BLOCK: Missing write target.]");
+        return 2;
+    }
+
+    if !session_id.is_empty() {
+        if let Some(hit) = find_locked_test_hit(session_id, &file_paths, &cwd_path) {
+            let reason = format!(
+                "Locked Red-First: test file '{}' is read-only until failing tests pass. Set NINEROUTER_OVERRIDE=1 or NINEROUTER_LOCKED_RED_FIRST=0 to override.",
+                hit
+            );
+            log_block(&tool, "locked_red_first", &hit);
+            eprintln!("[GUARD BLOCK: {}]", reason);
+            return 2;
+        }
+    }
+    if let Err(reason) = check_test_weakening_for_tool(&tool, &tool_input, &file_paths, &cwd_path) {
+        log_block(&tool, "locked_red_first_weakening", &reason);
+        eprintln!("[GUARD BLOCK: {}]", reason);
         return 2;
     }
 
@@ -1597,23 +1981,14 @@ fn run() -> i32 {
             PathBuf::from(home).join(".gemini")
         });
 
-    let cwd_fallback = env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "/tmp".to_string());
-    let cwd_raw = payload
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&cwd_fallback);
-
-    match evaluate_pre_edit(&root, &file_path, action, cwd_raw, &tool_input) {
-        Ok(()) => 0,
-        Err(reason) => {
-            log_block(&tool, &reason, &file_path);
+    for fp in &file_paths {
+        if let Err(reason) = evaluate_pre_edit(&root, fp, action, cwd_raw, &tool_input) {
+            log_block(&tool, &reason, fp);
             eprintln!("[GUARD BLOCK: {}]", reason);
-            2
+            return 2;
         }
     }
+    0
 }
 
 fn main() {
@@ -1624,6 +1999,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_board_hook::activity::loop_state_path;
 
     #[test]
     fn test_normalize_and_hardline_evasions() {
@@ -1834,8 +2210,11 @@ mod tests {
         }
     }
 
+    static LOOP_GUARD_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_loop_guard_doom_and_verify_reset() {
+        let _guard = LOOP_GUARD_ENV_LOCK.lock().unwrap();
         let tmp = env::temp_dir().join(format!("9router_ptg_lg_{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp);
         env::set_var("LOOP_GUARD_STATE_DIR", &tmp);
@@ -1851,6 +2230,112 @@ mod tests {
             check_and_record_loop_guard(&sid, "Bash", &bash_verify).0,
             "ok"
         );
+        env::remove_var("LOOP_GUARD_STATE_DIR");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_loop_guard_error_strikes_warn_and_cmd_run_reset() {
+        let _guard = LOOP_GUARD_ENV_LOCK.lock().unwrap();
+        let tmp = env::temp_dir().join(format!("9router_ptg_err_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        env::set_var("LOOP_GUARD_STATE_DIR", &tmp);
+
+        let sid = format!("test-err-sess-{}", std::process::id());
+        let err = "error[E0308]: mismatched types";
+        agent_board_hook::activity::record_error_strike(&sid, err);
+        agent_board_hook::activity::record_error_strike(&sid, err);
+
+        let edit1 = JsonValue::obj(vec![("file_path", JsonValue::str_val("f1.rs"))]);
+        let (st2, msg2) = check_and_record_loop_guard(&sid, "Edit", &edit1);
+        assert_eq!(st2, "warn");
+        assert!(msg2.contains("read definitions and callers"));
+
+        agent_board_hook::activity::record_error_strike(&sid, err);
+        let edit2 = JsonValue::obj(vec![("file_path", JsonValue::str_val("f2.rs"))]);
+        let (st3, msg3) = check_and_record_loop_guard(&sid, "Edit", &edit2);
+        assert_eq!(st3, "warn");
+        assert!(msg3.contains("fs_undo"));
+
+        let cmd_verify = JsonValue::obj(vec![("cmd", JsonValue::str_val("cargo test"))]);
+        assert_eq!(
+            check_and_record_loop_guard(&sid, "mcp__agent-board__cmd_run", &cmd_verify).0,
+            "ok"
+        );
+        let raw = fs::read_to_string(loop_state_path(&sid)).unwrap();
+        let parsed = json::parse(&raw).unwrap();
+        assert_eq!(
+            parsed
+                .get("edit_streaks")
+                .and_then(|v| v.as_object())
+                .map(|o| o.len()),
+            Some(0)
+        );
+
+        env::remove_var("LOOP_GUARD_STATE_DIR");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_locked_red_first_test_weakening_and_zero_progress_block() {
+        let _guard = LOOP_GUARD_ENV_LOCK.lock().unwrap();
+        let tmp = env::temp_dir().join(format!("9router_ptg_rf_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("tests")).unwrap();
+        env::set_var("LOOP_GUARD_STATE_DIR", &tmp);
+
+        let test_file = tmp.join("tests/sample.test.js");
+        fs::write(&test_file, "it('works', () => { expect(1).toBe(2); });\n").unwrap();
+
+        let sid = format!("test-rf-sess-{}", std::process::id());
+        agent_board_hook::activity::mark_session_edit(
+            &sid,
+            &[test_file.to_string_lossy().into_owned()],
+            &tmp,
+            Some("cp_alpha"),
+        );
+        agent_board_hook::activity::record_verify_outcome(
+            &sid,
+            "npx vitest run tests/sample.test.js",
+            &tmp,
+            false,
+            "FAIL tests/sample.test.js expected 2",
+            false,
+        );
+
+        let bash_mutate = format!("sed -i 's/2/1/' {}", test_file.display());
+        let bash_hit = check_bash_locked_test_mutation(&sid, &bash_mutate, &tmp);
+        assert!(bash_hit.0.is_err());
+
+        let bash_run_test = format!("npx vitest run {}", test_file.display());
+        assert!(check_bash_locked_test_mutation(&sid, &bash_run_test, &tmp).0.is_ok());
+
+        let weaken_edit = JsonValue::obj(vec![
+            ("file_path", JsonValue::str_val(&*test_file.to_string_lossy())),
+            ("old_string", JsonValue::str_val("it('works', () => {")),
+            ("new_string", JsonValue::str_val("it.skip('works', () => {")),
+        ]);
+        let weaken_res = check_test_weakening_for_tool(
+            "Edit",
+            &weaken_edit,
+            &[test_file.to_string_lossy().into_owned()],
+            &tmp,
+        );
+        assert!(weaken_res.is_err());
+
+        agent_board_hook::activity::record_verify_outcome(&sid, "npm test", &tmp, false, "fail 2", false);
+        let fail3 = agent_board_hook::activity::record_verify_outcome(&sid, "npm test", &tmp, false, "fail 3", false);
+        assert!(fail3.auto_stopped);
+
+        let src_edit = JsonValue::obj(vec![("file_path", JsonValue::str_val("src/app.js"))]);
+        let (st_block, msg_block) = check_and_record_loop_guard(&sid, "Edit", &src_edit);
+        assert_eq!(st_block, "block");
+        assert!(msg_block.contains("Zero-progress 3-turn limit"));
+        let rb_msg = attempt_auto_rollback(&sid, &tmp);
+        assert!(rb_msg.contains("fs_undo") || rb_msg.contains("shadow.restore"));
+        assert!(rb_msg.contains("cp_alpha"));
+
+        env::remove_var("LOOP_GUARD_STATE_DIR");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -1,6 +1,18 @@
 // Re-export from open-sse with local logger
+import crypto from "node:crypto";
 import * as log from "../utils/logger.js";
-import { getProviderConnectionById, updateProviderConnection } from "../../lib/localDb.js";
+import * as localDb from "../../lib/localDb.js";
+
+function callLocalDb(fnName, ...args) {
+  let fn = null;
+  try {
+    fn = localDb?.[fnName];
+  } catch {}
+  return typeof fn === "function" ? fn(...args) : undefined;
+}
+
+const getProviderConnectionById = (...args) => callLocalDb("getProviderConnectionById", ...args);
+const updateProviderConnection = (...args) => callLocalDb("updateProviderConnection", ...args);
 import {
   getProjectIdForConnection,
   invalidateProjectId,
@@ -227,14 +239,159 @@ export async function updateProviderCredentials(connectionId, newCredentials) {
  * @returns {Promise<object>} updated credentials object
  */
 const inFlightRefreshes = new Map();
+const directInFlightRefreshes = new Map();
+const REFRESH_LEASE_TTL_MS = 30_000;
+const REFRESH_LEASE_WAIT_MS = 15_000;
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function hasUsableTokens(tokens) {
+  return Boolean(tokens?.accessToken || tokens?.apiKey || tokens?.token || tokens?.copilotToken);
+}
+
+function hasNewerDbCredentials(latest, current) {
+  if (!latest) return false;
+  const latestRefreshMs = Date.parse(latest.lastRefreshAt || "");
+  const currentRefreshMs = Date.parse(current?.lastRefreshAt || "");
+  if (Number.isFinite(currentRefreshMs)) {
+    return Number.isFinite(latestRefreshMs) && latestRefreshMs > currentRefreshMs;
+  }
+  if (Number.isFinite(latestRefreshMs)) return true;
+  if (latest.accessToken && current?.accessToken && latest.accessToken !== current.accessToken) {
+    return true;
+  }
+  if (latest.refreshToken && current?.refreshToken && latest.refreshToken !== current.refreshToken) {
+    return true;
+  }
+  return false;
+}
+
+function adoptDbCredentials(creds, latest) {
+  if (!latest) return creds;
+  return {
+    ...creds,
+    accessToken: latest.accessToken || creds.accessToken,
+    refreshToken: latest.refreshToken || creds.refreshToken,
+    apiKey: latest.apiKey || creds.apiKey,
+    idToken: latest.idToken || creds.idToken,
+    expiresAt: latest.expiresAt || latest.tokenExpiresAt || creds.expiresAt,
+    lastRefreshAt: latest.lastRefreshAt || creds.lastRefreshAt,
+    providerSpecificData: latest.providerSpecificData
+      ? { ...(creds.providerSpecificData || {}), ...latest.providerSpecificData }
+      : creds.providerSpecificData,
+    copilotToken: latest.providerSpecificData?.copilotToken ?? creds.copilotToken,
+    copilotTokenExpiresAt: latest.providerSpecificData?.copilotTokenExpiresAt ?? creds.copilotTokenExpiresAt,
+  };
+}
+
+export async function withConnectionRefreshLease(
+  connectionId,
+  fn,
+  { ttlMs = REFRESH_LEASE_TTL_MS, waitTimeoutMs = REFRESH_LEASE_WAIT_MS } = {}
+) {
+  let acquireLease = null;
+  let releaseLease = null;
+  try {
+    acquireLease = localDb.acquireProviderRefreshLease;
+    releaseLease = localDb.releaseProviderRefreshLease;
+  } catch {}
+  if (!connectionId || typeof acquireLease !== "function") {
+    return fn({ waitedForPeer: false });
+  }
+  const owner = `${process.pid}:${crypto.randomUUID()}`;
+  const deadline = Date.now() + Math.max(100, waitTimeoutMs);
+  let waitedForPeer = false;
+
+  while (true) {
+    const lease = await acquireLease(connectionId, owner, ttlMs);
+    if (lease?.acquired) {
+      try {
+        return await fn({ waitedForPeer });
+      } finally {
+        if (typeof releaseLease === "function") {
+          await releaseLease(connectionId, owner).catch(() => {});
+        }
+      }
+    }
+    waitedForPeer = true;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error(`OAuth refresh lease timeout for connection ${connectionId}`);
+    }
+    const baseDelay = Math.min(remaining, Math.max(25, Math.min(90, lease?.retryAfterMs || 50)));
+    const jitter = Math.floor(Math.random() * 20);
+    await sleepMs(Math.min(remaining, baseDelay + jitter));
+  }
+}
+
+export async function refreshConnectionWithSingleFlight(provider, connection, refreshFn, options = {}) {
+  const connId = connection?.connectionId || connection?.id;
+  if (!connId) return refreshFn(connection);
+  const key = `${provider}:${connId}`;
+  const existing = directInFlightRefreshes.get(key);
+  if (existing) return existing;
+
+  const task = withConnectionRefreshLease(connId, async ({ waitedForPeer }) => {
+    const latest = await getProviderConnectionById(connId).catch(() => null);
+    if (waitedForPeer && latest && hasNewerDbCredentials(latest, connection) && hasUsableTokens(latest)) {
+      return {
+        accessToken: latest.accessToken,
+        refreshToken: latest.refreshToken,
+        apiKey: latest.apiKey,
+        idToken: latest.idToken,
+        expiresAt: latest.expiresAt || latest.tokenExpiresAt,
+        lastRefreshAt: latest.lastRefreshAt,
+        providerSpecificData: latest.providerSpecificData,
+        copilotToken: latest.providerSpecificData?.copilotToken,
+        copilotTokenExpiresAt: latest.providerSpecificData?.copilotTokenExpiresAt,
+        adoptedFromPeer: true,
+      };
+    }
+
+    const activeCreds = latest ? adoptDbCredentials({ ...connection, connectionId: connId }, latest) : connection;
+    const refreshed = await refreshFn(activeCreds);
+    if (hasUsableTokens(refreshed) && options.persist !== false) {
+      await updateProviderCredentials(connId, {
+        ...refreshed,
+        existingProviderSpecificData: activeCreds?.providerSpecificData,
+      });
+    }
+    return refreshed;
+  }, options).finally(() => {
+    if (directInFlightRefreshes.get(key) === task) {
+      directInFlightRefreshes.delete(key);
+    }
+  });
+
+  directInFlightRefreshes.set(key, task);
+  return task;
+}
+
+function raceWithSignal(promise, signal, fallbackValue) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve(fallbackValue);
+  let onAbort = null;
+  const abortPromise = new Promise((resolve) => {
+    onAbort = () => resolve(fallbackValue);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([promise, abortPromise]).finally(() => {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  });
+}
 
 export async function checkAndRefreshToken(provider, credentials, options = {}) {
+  const signal = options?.signal || null;
+  if (signal?.aborted) return credentials;
   const connId = credentials?.connectionId || credentials?.id;
-  if (!connId) return runCheckAndRefreshToken(provider, credentials, options);
+  if (!connId) return raceWithSignal(runCheckAndRefreshToken(provider, credentials, options), signal, credentials);
   const key = `${provider}:${connId}`;
   const existing = inFlightRefreshes.get(key);
   if (existing) {
-    const result = await existing.task;
+    const result = await raceWithSignal(existing.task, signal, credentials);
+    if (signal?.aborted) return credentials;
     if (options?.force === true && !existing.refreshed) {
       return checkAndRefreshToken(provider, credentials, options);
     }
@@ -245,7 +402,7 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
     if (inFlightRefreshes.get(key) === entry) inFlightRefreshes.delete(key);
   });
   inFlightRefreshes.set(key, entry);
-  return entry.task;
+  return raceWithSignal(entry.task, signal, credentials);
 }
 
 async function runCheckAndRefreshToken(provider, credentials, options = {}, refreshState = null) {
@@ -258,97 +415,112 @@ async function runCheckAndRefreshToken(provider, credentials, options = {}, refr
   // refreshing with a stale snapshot (reuse) revokes the whole session → account logout.
   if (creds.connectionId) {
     const latest = await getProviderConnectionById(creds.connectionId).catch(() => null);
-    const latestRefreshMs = Date.parse(latest?.lastRefreshAt || "");
-    const credsRefreshMs = Date.parse(creds.lastRefreshAt || "");
-    const dbIsNewer = Number.isFinite(latestRefreshMs)
-      && (!Number.isFinite(credsRefreshMs) || latestRefreshMs > credsRefreshMs);
-    if (dbIsNewer) {
-      creds = {
-        ...creds,
-        refreshToken: latest.refreshToken || creds.refreshToken,
-        accessToken: latest.accessToken || creds.accessToken,
-        expiresAt: latest.expiresAt || latest.tokenExpiresAt || creds.expiresAt,
-        lastRefreshAt: latest.lastRefreshAt || creds.lastRefreshAt,
-      };
+    if (hasNewerDbCredentials(latest, creds)) {
+      creds = adoptDbCredentials(creds, latest);
     }
   }
 
   const force = options?.force === true;
+  const needsCopilotCheck = provider === "github" && (
+    !creds.providerSpecificData?.copilotToken ||
+    ((creds.providerSpecificData?.copilotTokenExpiresAt ? creds.providerSpecificData.copilotTokenExpiresAt * 1000 : 0) - Date.now() < TOKEN_EXPIRY_BUFFER_MS)
+  );
+  const needsAccessRefresh = force || _shouldRefreshCredentials(provider, creds);
 
-  // ── 1. Regular access-token expiry ────────────────────────────────────────
-  if (force || _shouldRefreshCredentials(provider, creds)) {
-    const expiresAt = creds.expiresAt ? new Date(creds.expiresAt).getTime() : null;
-    const remaining = expiresAt ? expiresAt - Date.now() : null;
-    const refreshLead = _getRefreshLeadMs(provider);
-
-    log.info("TOKEN_REFRESH", "Refreshing provider credentials proactively", {
-      provider,
-      expiresIn: remaining === null ? null : Math.round(remaining / 1000),
-      refreshLeadMs: refreshLead,
-      lastRefreshAt: creds.lastRefreshAt || null,
-    });
-
-    if (refreshState) refreshState.refreshed = true;
-    const newCreds = await _refreshProviderCredentials(provider, creds, log);
-    if (newCreds?.accessToken || newCreds?.apiKey || newCreds?.copilotToken) {
-      const mergedCreds = {
-        ...newCreds,
-        existingProviderSpecificData: creds.providerSpecificData,
-      };
-
-      // Persist to DB (non-blocking path continues below)
-      await updateProviderCredentials(creds.connectionId, mergedCreds);
-
-      creds = {
-        ...creds,
-        ...newCreds,
-        expiresAt: newCreds.expiresIn
-          ? toExpiresAt(newCreds.expiresIn)
-          : normalizeExpiresAt(newCreds.expiresAt) || newCreds.expiresAt || creds.expiresAt,
-        providerSpecificData: newCreds.providerSpecificData
-          ? { ...creds.providerSpecificData, ...newCreds.providerSpecificData }
-          : creds.providerSpecificData,
-      };
-
-      // Non-blocking: refresh projectId with the new access token
-      _refreshProjectId(provider, creds.connectionId, creds.accessToken);
-    }
+  if (!needsAccessRefresh && !needsCopilotCheck) {
+    return creds;
   }
 
-  // ── 2. GitHub Copilot token expiry ────────────────────────────────────────
-  if (provider === "github") {
-    const copilotToken = creds.providerSpecificData?.copilotToken;
-    const copilotExpiresAt = creds.providerSpecificData?.copilotTokenExpiresAt
-      ? creds.providerSpecificData.copilotTokenExpiresAt * 1000
-      : 0;
-    const now              = Date.now();
-    const remaining        = copilotExpiresAt - now;
-
-    if (!copilotToken || remaining < TOKEN_EXPIRY_BUFFER_MS) {
-      log.info("TOKEN_REFRESH", "Copilot token expiring soon or missing, refreshing proactively", {
-        provider,
-        expiresIn: copilotToken ? Math.round(remaining / 1000) : "missing",
-      });
-
-      const copilotTokenResult = await refreshCopilotToken(creds.accessToken);
-      if (copilotTokenResult) {
-        const updatedSpecific = {
-          ...creds.providerSpecificData,
-          copilotToken:          copilotTokenResult.token,
-          copilotTokenExpiresAt: copilotTokenResult.expiresAt,
-        };
-
-        await updateProviderCredentials(creds.connectionId, {
-          providerSpecificData: updatedSpecific,
-        });
-
-        creds.providerSpecificData = updatedSpecific;
-        creds.copilotToken = copilotTokenResult.token;
+  return withConnectionRefreshLease(creds.connectionId, async ({ waitedForPeer }) => {
+    if (waitedForPeer && creds.connectionId) {
+      const latest = await getProviderConnectionById(creds.connectionId).catch(() => null);
+      if (latest && hasNewerDbCredentials(latest, creds)) {
+        creds = adoptDbCredentials(creds, latest);
+        if (hasUsableTokens(creds) && (!force || latest.lastRefreshAt !== credentials?.lastRefreshAt)) {
+          return creds;
+        }
       }
     }
-  }
 
-  return creds;
+    if (force || _shouldRefreshCredentials(provider, creds)) {
+      const expiresAt = creds.expiresAt ? new Date(creds.expiresAt).getTime() : null;
+      const remaining = expiresAt ? expiresAt - Date.now() : null;
+      const refreshLead = _getRefreshLeadMs(provider);
+
+      log.info("TOKEN_REFRESH", "Refreshing provider credentials proactively", {
+        provider,
+        expiresIn: remaining === null ? null : Math.round(remaining / 1000),
+        refreshLeadMs: refreshLead,
+        lastRefreshAt: creds.lastRefreshAt || null,
+      });
+
+      if (refreshState) refreshState.refreshed = true;
+      const newCreds = await _refreshProviderCredentials(provider, creds, log);
+      if (newCreds?.accessToken || newCreds?.apiKey || newCreds?.copilotToken) {
+        const mergedCreds = {
+          ...newCreds,
+          existingProviderSpecificData: creds.providerSpecificData,
+        };
+
+        await updateProviderCredentials(creds.connectionId, mergedCreds);
+
+        creds = {
+          ...creds,
+          ...newCreds,
+          expiresAt: newCreds.expiresIn
+            ? toExpiresAt(newCreds.expiresIn)
+            : normalizeExpiresAt(newCreds.expiresAt) || newCreds.expiresAt || creds.expiresAt,
+          providerSpecificData: newCreds.providerSpecificData
+            ? { ...creds.providerSpecificData, ...newCreds.providerSpecificData }
+            : creds.providerSpecificData,
+        };
+
+        _refreshProjectId(provider, creds.connectionId, creds.accessToken);
+      }
+    }
+
+    if (provider === "github") {
+      const copilotToken = creds.providerSpecificData?.copilotToken;
+      const copilotExpiresAt = creds.providerSpecificData?.copilotTokenExpiresAt
+        ? creds.providerSpecificData.copilotTokenExpiresAt * 1000
+        : 0;
+      const now = Date.now();
+      const remaining = copilotExpiresAt - now;
+
+      if (!copilotToken || remaining < TOKEN_EXPIRY_BUFFER_MS) {
+        log.info("TOKEN_REFRESH", "Copilot token expiring soon or missing, refreshing proactively", {
+          provider,
+          expiresIn: copilotToken ? Math.round(remaining / 1000) : "missing",
+        });
+
+        const copilotTokenResult = await refreshCopilotToken(creds.accessToken);
+        if (copilotTokenResult) {
+          const updatedSpecific = {
+            ...creds.providerSpecificData,
+            copilotToken: copilotTokenResult.token,
+            copilotTokenExpiresAt: copilotTokenResult.expiresAt,
+          };
+
+          await updateProviderCredentials(creds.connectionId, {
+            providerSpecificData: updatedSpecific,
+          });
+
+          creds.providerSpecificData = updatedSpecific;
+          creds.copilotToken = copilotTokenResult.token;
+        }
+      }
+    }
+
+    return creds;
+  }, options).catch(async (err) => {
+    if (creds.connectionId) {
+      const latest = await getProviderConnectionById(creds.connectionId).catch(() => null);
+      if (latest && hasNewerDbCredentials(latest, creds)) {
+        return adoptDbCredentials(creds, latest);
+      }
+    }
+    throw err;
+  });
 }
 
 // ─── Local-specific: combined GitHub + Copilot refresh ───────────────────────

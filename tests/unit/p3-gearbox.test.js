@@ -14,7 +14,9 @@ import {
 } from "../../open-sse/utils/modelMarkers.js";
 import {
   GEARBOX_LEVELS,
+  GEARBOX_PHASES,
   detectSideChannelDownshift,
+  detectTaskPhase,
   classifyTaskGravity,
   recordGearboxOutcome,
   getGearboxUpshiftState,
@@ -315,6 +317,169 @@ describe("P3-1 Elastic Task-Gravity Gearbox", () => {
         },
       });
       expect(triedAfterFail[0]).toBe("cc/claude-opus-4");
+    });
+  });
+
+  describe("Architect -> Mechanic phase routing", () => {
+    it("maps x-9r-phase headers and multi-turn tool calls to phase roles and gear levels", () => {
+      expect(detectTaskPhase({ headers: { "x-9r-phase": "architect" } })).toMatchObject({
+        role: GEARBOX_PHASES.ARCHITECT,
+        targetLevel: "L4",
+      });
+      expect(detectTaskPhase({ headers: { "x-9r-phase": "review" } })).toMatchObject({
+        role: GEARBOX_PHASES.ARCHITECT,
+        targetLevel: "L3",
+      });
+      expect(detectTaskPhase({ headers: { "x-9r-phase": "mechanic" } })).toMatchObject({
+        role: GEARBOX_PHASES.MECHANIC,
+        targetLevel: "L2",
+      });
+      expect(detectTaskPhase({ headers: { "x-9r-phase": "scout" } })).toMatchObject({
+        role: GEARBOX_PHASES.SCOUT,
+        targetLevel: "L1",
+      });
+
+      const mechanicTurn = classifyTaskGravity({
+        body: {
+          messages: [
+            { role: "user", content: "Fix the typo in README" },
+            {
+              role: "assistant",
+              content: [{ type: "tool_use", id: "t1", name: "mcp__agent-board__file_patch", input: { path: "README.md" } }],
+            },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+          ],
+        },
+      });
+      expect(mechanicTurn).toMatchObject({ level: "L2", role: GEARBOX_PHASES.MECHANIC });
+
+      const scoutTurn = classifyTaskGravity({
+        body: {
+          messages: [
+            { role: "user", content: "Check files" },
+            {
+              role: "assistant",
+              content: [{ type: "tool_use", id: "t2", name: "mcp__agent-board__file_read", input: { path: "a.js" } }],
+            },
+          ],
+        },
+      });
+      expect(scoutTurn).toMatchObject({ level: "L1", role: GEARBOX_PHASES.SCOUT, downshifted: true });
+    });
+
+    it("scopes smart-router stickiness by phase role for Architect -> Mechanic -> Review transitions", async () => {
+      const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+      const models = ["cc/claude-opus-4", "cc/claude-sonnet-4", "cc/claude-haiku-4"];
+      const picked = [];
+      const resolveSmartChoice = async (reqBody) => ({
+        choice: reqBody?.__prefer || "cc/claude-opus-4",
+        confidence: 0.95,
+      });
+
+      await handleComboChat({
+        body: { messages: [{ role: "user", content: "Design the architecture" }], __prefer: "cc/claude-opus-4" },
+        headers: { "x-9r-phase": "architect" },
+        models,
+        comboName: "phase-combo",
+        comboStrategy: "smart",
+        smartPolicy: "strict",
+        sessionId: "phase-sess-1",
+        log,
+        resolveSmartChoice,
+        handleSingleModel: async (_b, m) => {
+          picked.push(m);
+          return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      });
+
+      await handleComboChat({
+        body: { messages: [{ role: "user", content: "Patch file_ops" }], __prefer: "cc/claude-sonnet-4" },
+        headers: { "x-9r-phase": "mechanic" },
+        models,
+        comboName: "phase-combo",
+        comboStrategy: "smart",
+        smartPolicy: "strict",
+        sessionId: "phase-sess-1",
+        log,
+        resolveSmartChoice,
+        handleSingleModel: async (_b, m) => {
+          picked.push(m);
+          return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      });
+
+      await handleComboChat({
+        body: { messages: [{ role: "user", content: "Review diff" }] },
+        headers: { "x-9r-phase": "review" },
+        models,
+        comboName: "phase-combo",
+        comboStrategy: "smart",
+        smartPolicy: "strict",
+        sessionId: "phase-sess-1",
+        log,
+        resolveSmartChoice,
+        handleSingleModel: async (_b, m) => {
+          picked.push(m);
+          return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      });
+
+      expect(picked).toEqual(["cc/claude-opus-4", "cc/claude-sonnet-4", "cc/claude-opus-4"]);
+    });
+
+    it("returns deterministic 0-ms choice from src resolveSmartChoice when x-9r-phase header is set", async () => {
+      const models = ["cc/claude-opus-4", "cc/claude-sonnet-4", "cc/claude-haiku-4"];
+      const res = await resolveSmartChoice({
+        body: { messages: [{ role: "user", content: "Implement the patch" }] },
+        models,
+        headers: { "x-9r-phase": "mechanic" },
+      });
+      expect(mockHandleSystemoneCore).not.toHaveBeenCalled();
+      expect(res).toEqual({
+        choice: "cc/claude-sonnet-4",
+        confidence: 0.9,
+        probabilities: null,
+        gearboxLevel: "L2",
+        phaseRole: GEARBOX_PHASES.MECHANIC,
+        downshifted: false,
+      });
+    });
+
+    it("does not override non-gearbox combo order when x-9r-phase header is absent", async () => {
+      const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+      const tried = [];
+      await handleComboChat({
+        body: {
+          messages: [
+            { role: "user", content: "Fix a typo" },
+            { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_path: "a.js" } }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+          ],
+        },
+        models: ["cc/claude-opus-4", "cc/claude-haiku-4"],
+        comboName: "no-gearbox-phase-test",
+        comboStrategy: "fallback",
+        gearboxAuto: false,
+        sessionId: "no-gearbox-s1",
+        log,
+        handleSingleModel: async (_b, m) => {
+          tried.push(m);
+          return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      });
+      expect(tried).toEqual(["cc/claude-opus-4"]);
     });
   });
 });

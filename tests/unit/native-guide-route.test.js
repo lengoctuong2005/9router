@@ -79,7 +79,7 @@ describe("POST /api/native-guide", () => {
       }),
     });
     mockHasTrustedPeerHeaders.mockReturnValue(true);
-    mockGetSettings.mockResolvedValue({});
+    mockGetSettings.mockResolvedValue({ requireLogin: false });
     mockValidateApiKey.mockResolvedValue(true);
   });
 
@@ -276,5 +276,46 @@ describe("POST /api/native-guide", () => {
       })
     );
     expect(badCt.status).toBe(415);
+  });
+
+  it("blocks unauthenticated loopback read/hook calls when requireLogin is true and allows valid bearer key", async () => {
+    mockGetSettings.mockResolvedValue({ requireLogin: true });
+    mockRoutePromptContext.mockResolvedValue({
+      mode: "code",
+      injectedText: "[rule] demo",
+      selectedItems: [],
+      usedTokens: 0,
+    });
+
+    const unauth = await POST(makeJsonRequest({ action: "btw", prompt: "hello" }));
+    expect(unauth.status).toBe(401);
+
+    const withKey = await POST(
+      makeJsonRequest({ action: "btw", prompt: "hello" }, { authorization: "Bearer nr-valid-key" })
+    );
+    expect(withKey.status).toBe(200);
+    expect(mockValidateApiKey).toHaveBeenCalledWith("nr-valid-key");
+  });
+
+  it("requires authenticated write authorization for checkpoint.save", async () => {
+    mockSaveCompactionCheckpoint.mockReturnValue({
+      sessionKey: "sess-1",
+      summary: "saved",
+    });
+
+    const unauth = await POST(
+      makeJsonRequest({ action: "checkpoint.save", sessionKey: "sess-1", summary: "saved" })
+    );
+    expect(unauth.status).toBe(401);
+    expect(mockSaveCompactionCheckpoint).not.toHaveBeenCalled();
+
+    const withKey = await POST(
+      makeJsonRequest(
+        { action: "checkpoint.save", sessionKey: "sess-1", summary: "saved" },
+        { authorization: "Bearer nr-valid-key" }
+      )
+    );
+    expect(withKey.status).toBe(200);
+    expect(mockSaveCompactionCheckpoint).toHaveBeenCalledTimes(1);
   });
 });

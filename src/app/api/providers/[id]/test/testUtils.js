@@ -21,6 +21,7 @@ import {
   refreshProviderCredentials,
   shouldRefreshCredentials,
 } from "open-sse/services/oauthCredentialManager.js";
+import { refreshConnectionWithSingleFlight } from "@/sse/services/tokenRefresh";
 import {
   GEMINI_CONFIG,
   ANTIGRAVITY_CONFIG,
@@ -271,7 +272,7 @@ async function probeCloudCodeAssistAccess(connection, accessToken, effectiveProx
   };
 }
 
-async function refreshOAuthToken(connection) {
+async function performOAuthTokenRefresh(connection) {
   const provider = connection.provider;
   const refreshToken = connection.refreshToken;
   if (!refreshToken) return null;
@@ -299,8 +300,6 @@ async function refreshOAuthToken(connection) {
     }
 
     if (provider === "claude") {
-      // proxyAwareFetch, not bare fetch: the curved dispatcher is required to
-      // survive the DPI that RSTs Node's default ClientHello.
       const response = await proxyAwareFetch(CLAUDE_CONFIG.tokenUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json", "Accept": "application/json" },
@@ -369,6 +368,16 @@ async function refreshOAuthToken(connection) {
     console.log(`Error refreshing ${provider} token:`, err.message);
     return null;
   }
+}
+
+async function refreshOAuthToken(connection) {
+  if (!connection?.refreshToken) return null;
+  return refreshConnectionWithSingleFlight(
+    connection.provider,
+    connection,
+    (latestConn) => performOAuthTokenRefresh(latestConn),
+    { persist: true }
+  );
 }
 
 function isTokenExpired(connection) {

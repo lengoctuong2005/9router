@@ -6,7 +6,12 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { extractTextContent } from "../translator/formats/gemini.js";
 
+import { scrubChildEnv } from "../utils/secretRedactor.js";
+
 const execFileAsync = promisify(execFile);
+
+const GIT_LOCK_ERROR_RE = /index\.lock|packed-refs\.lock|Unable to create .*\.lock|Another git process seems to be running/i;
+const GIT_LOCK_FILES = ["index.lock", "packed-refs.lock"];
 
 const FUSION_AGENTIC_DEFAULTS = {
   minPanel: 2,
@@ -15,13 +20,107 @@ const FUSION_AGENTIC_DEFAULTS = {
   maxDiffChars: 12000,
 };
 
-async function defaultGitExec(args, cwd) {
-  const { stdout } = await execFileAsync("git", args, {
-    cwd,
-    timeout: 15000,
-    maxBuffer: 2 * 1024 * 1024,
-  });
-  return stdout;
+function defaultIsGitProcessRunning() {
+  if (process.platform !== "linux") return null;
+  try {
+    const entries = fs.readdirSync("/proc", { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
+      try {
+        const comm = fs.readFileSync(`/proc/${entry.name}/comm`, "utf8").trim();
+        if (comm === "git" || comm === "git-remote-https" || comm === "git-upload-pack") {
+          return true;
+        }
+      } catch {}
+    }
+    return false;
+  } catch {
+    return null;
+  }
+}
+
+function resolveGitDir(repoRoot) {
+  if (typeof repoRoot !== "string" || !repoRoot.trim()) return null;
+  const dotGit = path.join(repoRoot, ".git");
+  try {
+    const st = fs.lstatSync(dotGit);
+    if (st.isDirectory()) return dotGit;
+    if (st.isFile()) {
+      const content = fs.readFileSync(dotGit, "utf8");
+      const m = content.match(/^gitdir:\s*(.+)$/m);
+      if (m && m[1]) return path.resolve(repoRoot, m[1].trim());
+    }
+  } catch {}
+  return null;
+}
+
+export function cleanupStaleGitLock(repoRoot, options = {}) {
+  const staleMs = Number.isFinite(options.staleMs) ? options.staleMs : 30_000;
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+  const isGitRunning = typeof options.isGitRunning === "function" ? options.isGitRunning : defaultIsGitProcessRunning;
+  const gitDir = resolveGitDir(repoRoot);
+  if (!gitDir) return { removed: [], gitDir: null };
+
+  const removed = [];
+  let gitActive = undefined;
+
+  for (const lockName of GIT_LOCK_FILES) {
+    const lockPath = path.join(gitDir, lockName);
+    let st;
+    try {
+      st = fs.lstatSync(lockPath);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) continue;
+    if (now - st.mtimeMs <= staleMs) continue;
+    if (gitActive === undefined) {
+      gitActive = isGitRunning();
+    }
+    if (gitActive !== false) continue;
+    try {
+      fs.unlinkSync(lockPath);
+      removed.push(lockPath);
+    } catch {}
+  }
+
+  return { removed, gitDir };
+}
+
+export async function execGitWithLockRetry(args, cwd, options = {}) {
+  const readOnly = Boolean(options.readOnly);
+  const maxRetries = Number.isFinite(options.maxRetries) ? Math.max(0, options.maxRetries) : 3;
+  const baseDelayMs = Number.isFinite(options.baseDelayMs) ? Math.max(1, options.baseDelayMs) : 50;
+  const execFn = typeof options.execFn === "function" ? options.execFn : execFileAsync;
+  const effectiveArgs = !readOnly && args[0] !== "-c" ? ["-c", "gc.auto=0", ...args] : args;
+  const baseEnv = scrubChildEnv(options.env || process.env);
+  const env = readOnly ? { ...baseEnv, GIT_OPTIONAL_LOCKS: "0" } : baseEnv;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const res = await execFn("git", effectiveArgs, {
+        cwd,
+        env,
+        timeout: 15000,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      return typeof res === "string" ? res : res?.stdout || "";
+    } catch (err) {
+      const msg = `${err?.stderr || ""}\n${err?.message || ""}`;
+      if (!GIT_LOCK_ERROR_RE.test(msg) || attempt >= maxRetries) {
+        throw err;
+      }
+      cleanupStaleGitLock(cwd, options);
+      const jitter = Math.floor(Math.random() * baseDelayMs);
+      const delayMs = baseDelayMs * (attempt + 1) + jitter;
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+  return "";
+}
+
+async function defaultGitExec(args, cwd, options = {}) {
+  return execGitWithLockRetry(args, cwd, options);
 }
 
 function flattenToolHistory(messages) {
@@ -169,7 +268,7 @@ function buildAgenticJudgePrompt(answers, maxDiffChars) {
 async function isValidGitRepo(repoRoot, gitExec) {
   if (typeof repoRoot !== "string" || !repoRoot.trim()) return false;
   try {
-    const out = await gitExec(["rev-parse", "--is-inside-work-tree"], repoRoot);
+    const out = await gitExec(["rev-parse", "--is-inside-work-tree"], repoRoot, { readOnly: true });
     return String(out).trim() === "true";
   } catch {
     return false;
@@ -263,7 +362,7 @@ export async function handleFusionAgenticChat({
         let diff = "";
         if (worktrees[i]) {
           try {
-            diff = String(await gitExec(["diff"], worktrees[i]) || "").trim();
+            diff = String(await gitExec(["diff"], worktrees[i], { readOnly: true }) || "").trim();
           } catch {
             diff = "";
           }

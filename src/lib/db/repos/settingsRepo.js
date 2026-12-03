@@ -84,6 +84,17 @@ const DEFAULT_SETTINGS = {
   runawayRpmLimit: 60,
   runawayErrorRepeatLimit: 4,
   runawayFallbackCombo: "",
+  visionTileOptimizerEnabled: true,
+  visionMaxDimension: 1568,
+  dejaVuHintEnabled: true,
+  telegramEnabled: false,
+  telegramBotToken: "",
+  telegramAllowedChatIds: [],
+  telegramWorkDir: "",
+  telegramClaudeEnabled: true,
+  telegramClaudeModel: "",
+  telegramClaudePermissionMode: "acceptEdits",
+  telegramTerminalEnabled: true,
 };
 
 const SETTINGS_CACHE_TTL_MS = 5000;

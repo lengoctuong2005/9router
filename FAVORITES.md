@@ -26,10 +26,16 @@
 
 ## 3. Project-Specific Preferences
 - [anti_pattern/avoid_chay_thu_nghiem_migration]: Avoid: chạy thử nghiệm, migration hoặc ghi đè trực tiếp lên `$DATA_DIR` thật của người dùng
+- [anti_pattern/avoid_deploy_worktree_hien_tai]: Avoid: deploy worktree hiện tại.** Vòng sửa vừa rồi giải quyết được lỗi stream cancellation, mở rộng kiểm tra symlink cho snapshot và đạt **84/84 focused tests PASS** (55 + 29), nhưng preflight đã bắt đúng **5 lỗi kỹ thuật chặn phát hành** ngay trong các thay đổi chưa commit — nặng nhất là phá tương thích Node 20 ở `taintGuard.js`, đứt dây truyền `target` xuống `shellGuard`, và bộ test hồi quy đang bị nhiễu nặng do chạy trong sandbox
+- [anti_pattern/avoid_them_tinh_nang_moi]: Avoid: thêm tính năng mới, KHÔNG nhập thêm prompt vào catalog, KHÔNG thay đổi kiến trúc ngoài 5 mục dưới đây
 - [anti_pattern/avoid_tinh_truong_hop_thieu]: Avoid: tính trường hợp thiếu credential hoặc bỏ qua là `PASS`
 - [anti_pattern/avoid_tu_y_trien_khai]: Avoid: tự ý triển khai các phần hạ tầng nghiên cứu ngoài phạm vi máy hiện tại (Firecracker MicroVM, eBPF kernel module, TEE RA-TLS phần cứng, Z3/CEGIS/E-Graph, RLVR/LoRA) trừ khi có yêu cầu mới sau khi Đợt 0–4 xanh 100%
+- [anti_pattern/avoid_xoa_ban_ghi_taint]: Avoid: xóa bản ghi taint/canary đang active)
 
 ## 4. Verbatim User Directives Log
 - [2026-11-29] [AVOID] **Bảo vệ dữ liệu thật 100%:** Tuyệt đối KHÔNG chạy thử nghiệm, migration hoặc ghi đè trực tiếp lên `$DATA_DIR` thật của người dùng.
 - [2026-11-29] [AVOID] Tuyệt đối không tính trường hợp thiếu credential hoặc bỏ qua là `PASS`.
 - [2026-11-29] [AVOID] Tuyệt đối KHÔNG tự ý triển khai các phần hạ tầng nghiên cứu ngoài phạm vi máy hiện tại (Firecracker MicroVM, eBPF kernel module, TEE RA-TLS phần cứng, Z3/CEGIS/E-Graph, RLVR/LoRA) trừ khi có yêu cầu mới sau khi Đợt 0–4 xanh 100%.
+- [2026-11-29] [AVOID] **Kết luận: Tuyệt đối không deploy worktree hiện tại.** Vòng sửa vừa rồi giải quyết được lỗi stream cancellation, mở rộng kiểm tra symlink cho snapshot và đạt **84/84 focused tests PASS** (55 + 29), nhưng preflight đã bắt đúng **5 lỗi kỹ thuật chặn phát hành** ngay trong các thay đổi chưa commit — nặng nhất là phá tương thích Node 20 ở `taintGuard.js`, đứt dây truyền `target` xuống `shellGuard`, và bộ test hồi quy đang bị nhiễu nặng do chạy trong sandbox.
+- [2026-11-29] [AVOID] TUYỆT ĐỐI KHÔNG thêm tính năng mới, KHÔNG nhập thêm prompt vào catalog, KHÔNG thay đổi kiến trúc ngoài 5 mục dưới đây.
+- [2026-11-29] [AVOID] Bổ sung retention policy dọn các bản ghi settlement/taint *đã đóng* quá hạn (tuyệt đối không xóa bản ghi taint/canary đang active).

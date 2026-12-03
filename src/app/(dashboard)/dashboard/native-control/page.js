@@ -93,6 +93,10 @@ export default function NativeControlPage() {
     guide: false,
     profiles: false,
     hygiene: false,
+    projectProfile: false,
+    docPins: false,
+    dejaVuHints: false,
+    canary: false,
   }));
   const [slimBusy, setSlimBusy] = useState("");
   const [slimFeedback, setSlimFeedback] = useState(null);
@@ -112,6 +116,36 @@ export default function NativeControlPage() {
   const [registryLoading, setRegistryLoading] = useState(false);
   const [registryError, setRegistryError] = useState("");
   const [pendingRegistryServers, setPendingRegistryServers] = useState(() => new Set());
+  const [projectProfileCwd, setProjectProfileCwd] = useState("");
+  const [projectProfileData, setProjectProfileData] = useState(null);
+  const [profileDefaultCombo, setProfileDefaultCombo] = useState("");
+  const [profileSmartMode, setProfileSmartMode] = useState("auto");
+  const [profileVerifyFastCmd, setProfileVerifyFastCmd] = useState("");
+  const [profileMcpWorkingSet, setProfileMcpWorkingSet] = useState("");
+  const [profileAllowedDirs, setProfileAllowedDirs] = useState("");
+  const [projectProfileBusy, setProjectProfileBusy] = useState(false);
+  const [projectProfileFeedback, setProjectProfileFeedback] = useState(null);
+  const [docPins, setDocPins] = useState([]);
+  const [docPinSearchResults, setDocPinSearchResults] = useState(null);
+  const [docPinQuery, setDocPinQuery] = useState("");
+  const [docPinKey, setDocPinKey] = useState("");
+  const [docPinTitle, setDocPinTitle] = useState("");
+  const [docPinVersion, setDocPinVersion] = useState("");
+  const [docPinContent, setDocPinContent] = useState("");
+  const [docPinBusy, setDocPinBusy] = useState("");
+  const [docPinError, setDocPinError] = useState("");
+  const [dejaVuHints, setDejaVuHints] = useState([]);
+  const [dejaVuBusy, setDejaVuBusy] = useState("");
+  const [dejaVuError, setDejaVuError] = useState("");
+  const [hintPattern, setHintPattern] = useState("");
+  const [hintCause, setHintCause] = useState("");
+  const [hintFix, setHintFix] = useState("");
+  const [canaryHealthUrl, setCanaryHealthUrl] = useState("http://127.0.0.1:20128/api/health");
+  const [canarySampleCount, setCanarySampleCount] = useState("3");
+  const [canaryMaxRssMb, setCanaryMaxRssMb] = useState("1024");
+  const [canaryBusy, setCanaryBusy] = useState(false);
+  const [canaryError, setCanaryError] = useState("");
+  const [canaryResult, setCanaryResult] = useState(null);
 
   const mountedRef = useRef(false);
   const pendingRef = useRef(false);
@@ -272,6 +306,98 @@ export default function NativeControlPage() {
     }
   }, []);
 
+  const loadProjectProfile = useCallback(async (cwdOverride) => {
+    setProjectProfileBusy(true);
+    setProjectProfileFeedback(null);
+    try {
+      const targetCwd = typeof cwdOverride === "string" ? cwdOverride.trim() : "";
+      const qs = targetCwd ? `?cwd=${encodeURIComponent(targetCwd)}` : "";
+      const res = await fetch(`/api/native-control/project-profile${qs}`, {
+        method: "GET",
+        cache: "no-store",
+        headers: { Accept: "application/json" },
+      });
+      const body = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        if (res.status !== 401) {
+          setProjectProfileFeedback({ ok: false, message: body?.error || `HTTP ${res.status}` });
+        }
+        return;
+      }
+      if (body && typeof body === "object") {
+        setProjectProfileData(body);
+        const profile = body.profile && typeof body.profile === "object" ? body.profile : {};
+        setProfileDefaultCombo(typeof profile.default_combo === "string" ? profile.default_combo : "");
+        setProfileSmartMode(typeof profile.smart_mode === "string" && profile.smart_mode ? profile.smart_mode : "auto");
+        setProfileVerifyFastCmd(typeof profile.verify_fast_cmd === "string" ? profile.verify_fast_cmd : "");
+        setProfileMcpWorkingSet(Array.isArray(profile.mcp_working_set) ? profile.mcp_working_set.join(", ") : "");
+        setProfileAllowedDirs(Array.isArray(profile.allowed_dirs) ? profile.allowed_dirs.join(", ") : "");
+      }
+    } catch {
+      if (mountedRef.current) {
+        setProjectProfileFeedback({ ok: false, message: "Unable to load project profile." });
+      }
+    } finally {
+      if (mountedRef.current) setProjectProfileBusy(false);
+    }
+  }, []);
+
+  const loadDocPins = useCallback(async (qOverride = "") => {
+    const query = typeof qOverride === "string" ? qOverride.trim() : "";
+    try {
+      const qs = query ? `?q=${encodeURIComponent(query)}` : "";
+      const res = await fetch(`/api/knowledge/doc-pin${qs}`, {
+        method: "GET",
+        cache: "no-store",
+        headers: { Accept: "application/json" },
+      });
+      const body = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        if (res.status !== 401) {
+          setDocPinError(body?.error || `HTTP ${res.status}`);
+        }
+        return;
+      }
+      if (query) {
+        setDocPinSearchResults(Array.isArray(body?.results) ? body.results : []);
+      } else {
+        setDocPins(Array.isArray(body?.docs) ? body.docs : []);
+        setDocPinSearchResults(null);
+      }
+      setDocPinError("");
+    } catch {
+      if (mountedRef.current) {
+        setDocPinError("Unable to load pinned docs.");
+      }
+    }
+  }, []);
+
+  const loadDejaVuHints = useCallback(async () => {
+    try {
+      const res = await fetch("/api/native-knowledge/hints", {
+        method: "GET",
+        cache: "no-store",
+        headers: { Accept: "application/json" },
+      });
+      const body = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        if (res.status !== 401) {
+          setDejaVuError(body?.error || `HTTP ${res.status}`);
+        }
+        return;
+      }
+      setDejaVuHints(Array.isArray(body?.hints) ? body.hints : []);
+      setDejaVuError("");
+    } catch {
+      if (mountedRef.current) {
+        setDejaVuError("Unable to load deja-vu hints.");
+      }
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     Promise.resolve().then(() => {
@@ -280,11 +406,14 @@ export default function NativeControlPage() {
       loadGuideProfiles();
       loadHygiene();
       loadLocalRegistry();
+      loadProjectProfile();
+      loadDocPins();
+      loadDejaVuHints();
     });
     return () => {
       active = false;
     };
-  }, [loadState, loadGuideProfiles, loadHygiene, loadLocalRegistry]);
+  }, [loadState, loadGuideProfiles, loadHygiene, loadLocalRegistry, loadProjectProfile, loadDocPins, loadDejaVuHints]);
 
   const sendAction = async (targetKey, payload, errorLabel, successLabel) => {
     if (pendingRef.current) return;
@@ -543,6 +672,244 @@ export default function NativeControlPage() {
       }
     } finally {
       if (mountedRef.current) setHygieneBusy("");
+    }
+  };
+
+  const saveProjectProfileHandler = async () => {
+    if (projectProfileBusy) return;
+    const profilePayload = {
+      default_combo: profileDefaultCombo.trim(),
+      smart_mode: profileSmartMode.trim() || "auto",
+      verify_fast_cmd: profileVerifyFastCmd.trim(),
+      mcp_working_set: profileMcpWorkingSet
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean),
+      allowed_dirs: profileAllowedDirs
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean),
+    };
+    if (
+      projectProfileData?.profile?.compression_flags &&
+      typeof projectProfileData.profile.compression_flags === "object"
+    ) {
+      profilePayload.compression_flags = projectProfileData.profile.compression_flags;
+    }
+    setProjectProfileBusy(true);
+    setProjectProfileFeedback(null);
+    try {
+      const res = await fetch("/api/native-control/project-profile", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          cwd: projectProfileCwd.trim() || undefined,
+          profile: profilePayload,
+        }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setProjectProfileFeedback({ ok: false, message: body?.error || `HTTP ${res.status}` });
+        return;
+      }
+      setProjectProfileData({ ...body, found: true });
+      if (body?.profile && typeof body.profile === "object") {
+        setProfileDefaultCombo(typeof body.profile.default_combo === "string" ? body.profile.default_combo : "");
+        setProfileSmartMode(typeof body.profile.smart_mode === "string" && body.profile.smart_mode ? body.profile.smart_mode : "auto");
+        setProfileVerifyFastCmd(typeof body.profile.verify_fast_cmd === "string" ? body.profile.verify_fast_cmd : "");
+        setProfileMcpWorkingSet(Array.isArray(body.profile.mcp_working_set) ? body.profile.mcp_working_set.join(", ") : "");
+        setProfileAllowedDirs(Array.isArray(body.profile.allowed_dirs) ? body.profile.allowed_dirs.join(", ") : "");
+      }
+      setProjectProfileFeedback({ ok: true, message: `Saved ${body?.profilePath || ".9router.json"}` });
+      setLastNotice("Project profile saved");
+    } catch {
+      if (mountedRef.current) {
+        setProjectProfileFeedback({ ok: false, message: "Unable to save project profile." });
+      }
+    } finally {
+      if (mountedRef.current) setProjectProfileBusy(false);
+    }
+  };
+
+  const pinDocHandler = async () => {
+    if (docPinBusy) return;
+    const docKey = docPinKey.trim();
+    const content = docPinContent.trim();
+    if (!docKey || !content) {
+      setDocPinError("docKey and content are required.");
+      return;
+    }
+    setDocPinBusy("pin");
+    setDocPinError("");
+    try {
+      const res = await fetch("/api/knowledge/doc-pin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          docKey,
+          title: docPinTitle.trim() || docKey,
+          version: docPinVersion.trim(),
+          content,
+        }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setDocPinError(body?.error || `HTTP ${res.status}`);
+        return;
+      }
+      setDocPinKey("");
+      setDocPinTitle("");
+      setDocPinVersion("");
+      setDocPinContent("");
+      setLastNotice(`Pinned ${docKey}`);
+      await loadDocPins();
+    } catch {
+      if (mountedRef.current) {
+        setDocPinError("Unable to pin document.");
+      }
+    } finally {
+      if (mountedRef.current) setDocPinBusy("");
+    }
+  };
+
+  const unpinDocHandler = async (docKey) => {
+    if (!docKey || docPinBusy) return;
+    setDocPinBusy(`del:${docKey}`);
+    setDocPinError("");
+    try {
+      const res = await fetch(`/api/knowledge/doc-pin?docKey=${encodeURIComponent(docKey)}`, {
+        method: "DELETE",
+        headers: { Accept: "application/json" },
+      });
+      const body = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setDocPinError(body?.error || `HTTP ${res.status}`);
+        return;
+      }
+      setDocPins((prev) => prev.filter((item) => item.docKey !== docKey));
+      if (docPinSearchResults) {
+        setDocPinSearchResults((prev) => (prev ? prev.filter((item) => item.docKey !== docKey) : null));
+      }
+      setLastNotice(`Unpinned ${docKey}`);
+    } catch {
+      if (mountedRef.current) {
+        setDocPinError("Unable to unpin document.");
+      }
+    } finally {
+      if (mountedRef.current) setDocPinBusy("");
+    }
+  };
+
+  const saveDejaVuHint = async () => {
+    if (dejaVuBusy) return;
+    const pattern = hintPattern.trim();
+    const cause = hintCause.trim();
+    const fix = hintFix.trim();
+    if (!pattern || !cause || !fix) {
+      setDejaVuError("pattern, cause, and fix are required.");
+      return;
+    }
+    setDejaVuBusy("save");
+    setDejaVuError("");
+    try {
+      const res = await fetch("/api/native-knowledge/hints", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ pattern, cause, fix }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setDejaVuError(body?.error || `HTTP ${res.status}`);
+        return;
+      }
+      setHintPattern("");
+      setHintCause("");
+      setHintFix("");
+      setLastNotice("Deja-vu hint saved");
+      await loadDejaVuHints();
+    } catch {
+      if (mountedRef.current) {
+        setDejaVuError("Unable to save deja-vu hint.");
+      }
+    } finally {
+      if (mountedRef.current) setDejaVuBusy("");
+    }
+  };
+
+  const removeDejaVuHint = async (id) => {
+    if (!id || dejaVuBusy) return;
+    setDejaVuBusy(`del:${id}`);
+    setDejaVuError("");
+    try {
+      const res = await fetch(`/api/native-knowledge/hints?id=${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        headers: { Accept: "application/json" },
+      });
+      const body = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setDejaVuError(body?.error || `HTTP ${res.status}`);
+        return;
+      }
+      setDejaVuHints((prev) => prev.filter((item) => item.id !== id));
+      setLastNotice("Deja-vu hint deleted");
+    } catch {
+      if (mountedRef.current) {
+        setDejaVuError("Unable to delete deja-vu hint.");
+      }
+    } finally {
+      if (mountedRef.current) setDejaVuBusy("");
+    }
+  };
+
+  const runCanaryCheck = async (mode) => {
+    if (canaryBusy) return;
+    const healthUrl = canaryHealthUrl.trim();
+    if (!healthUrl) {
+      setCanaryError("healthUrl is required.");
+      return;
+    }
+    setCanaryBusy(true);
+    setCanaryError("");
+    try {
+      const res =
+        mode === "probe"
+          ? await fetch(`/api/native-control/canary?healthUrl=${encodeURIComponent(healthUrl)}`, {
+              method: "GET",
+              cache: "no-store",
+              headers: { Accept: "application/json" },
+            })
+          : await fetch("/api/native-control/canary", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Accept: "application/json" },
+              body: JSON.stringify({
+                action: "watch",
+                healthUrl,
+                thresholds: {
+                  sampleCount: Math.max(1, Math.min(20, Math.floor(Number(canarySampleCount) || 3))),
+                  sampleIntervalMs: 500,
+                  maxRssMb: Math.max(1, Number(canaryMaxRssMb) || 1024),
+                },
+              }),
+            });
+      const body = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setCanaryError(body?.error || `HTTP ${res.status}`);
+        return;
+      }
+      setCanaryResult(body);
+      setLastNotice(body?.breached ? "Canary breached" : "Canary healthy");
+    } catch {
+      if (mountedRef.current) {
+        setCanaryError("Unable to reach /api/native-control/canary.");
+      }
+    } finally {
+      if (mountedRef.current) setCanaryBusy(false);
     }
   };
 
@@ -2144,6 +2511,622 @@ export default function NativeControlPage() {
                   <pre className="p-2.5 rounded-[8px] border border-border bg-surface text-[11px] font-mono text-text-main whitespace-pre-wrap break-words overflow-x-auto">
                     {JSON.stringify(hygieneFeedback.result, null, 2)}
                   </pre>
+                )}
+              </div>
+            )}
+          </Card>
+
+          <Card padding="none">
+            <button
+              type="button"
+              onClick={() => toggleSection("projectProfile")}
+              aria-expanded={openSections.projectProfile}
+              className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-surface-2/40 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                <span className="material-symbols-outlined text-[18px] text-primary">
+                  tune
+                </span>
+                <h3 className="text-sm font-semibold text-text-main">
+                  Project Profile (.9router.json)
+                </h3>
+                {projectProfileData && (
+                  <Badge variant={projectProfileData.found ? "success" : "default"} size="sm">
+                    {projectProfileData.found ? "configured" : "not found"}
+                  </Badge>
+                )}
+              </div>
+              <span className="material-symbols-outlined text-[18px] text-text-muted shrink-0">
+                {openSections.projectProfile ? "expand_more" : "chevron_right"}
+              </span>
+            </button>
+
+            {openSections.projectProfile && (
+              <div className="p-4 border-t border-border-subtle space-y-3">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <input
+                    type="text"
+                    value={projectProfileCwd}
+                    onChange={(e) => setProjectProfileCwd(e.target.value)}
+                    placeholder="Project directory (defaults to server cwd)"
+                    aria-label="Project profile directory"
+                    className="flex-1 min-w-[220px] h-8 px-2.5 text-xs font-mono rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                  />
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    icon="refresh"
+                    loading={projectProfileBusy}
+                    onClick={() => loadProjectProfile(projectProfileCwd)}
+                  >
+                    Load
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    icon="save"
+                    loading={projectProfileBusy}
+                    onClick={saveProjectProfileHandler}
+                  >
+                    Save .9router.json
+                  </Button>
+                </div>
+
+                {projectProfileData?.profilePath && (
+                  <div className="text-[11px] font-mono text-text-muted truncate">
+                    Path: {projectProfileData.profilePath}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-text-muted">default_combo</span>
+                    <input
+                      type="text"
+                      value={profileDefaultCombo}
+                      onChange={(e) => setProfileDefaultCombo(e.target.value)}
+                      placeholder="e.g. fast-code"
+                      aria-label="Default combo"
+                      className="w-full h-8 px-2.5 text-xs font-mono rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-text-muted">smart_mode</span>
+                    <input
+                      type="text"
+                      value={profileSmartMode}
+                      onChange={(e) => setProfileSmartMode(e.target.value)}
+                      placeholder="auto"
+                      aria-label="Smart mode"
+                      className="w-full h-8 px-2.5 text-xs font-mono rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-text-muted">verify_fast_cmd</span>
+                    <input
+                      type="text"
+                      value={profileVerifyFastCmd}
+                      onChange={(e) => setProfileVerifyFastCmd(e.target.value)}
+                      placeholder="e.g. npm run lint"
+                      aria-label="Verify fast command"
+                      className="w-full h-8 px-2.5 text-xs font-mono rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-text-muted">
+                      mcp_working_set (comma-separated)
+                    </span>
+                    <input
+                      type="text"
+                      value={profileMcpWorkingSet}
+                      onChange={(e) => setProfileMcpWorkingSet(e.target.value)}
+                      placeholder="context7, sequential-thinking"
+                      aria-label="MCP working set"
+                      className="w-full h-8 px-2.5 text-xs font-mono rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-text-muted">
+                      allowed_dirs (comma-separated)
+                    </span>
+                    <input
+                      type="text"
+                      value={profileAllowedDirs}
+                      onChange={(e) => setProfileAllowedDirs(e.target.value)}
+                      placeholder="src, tests"
+                      aria-label="Allowed directories"
+                      className="w-full h-8 px-2.5 text-xs font-mono rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                    />
+                  </label>
+                </div>
+
+                {projectProfileFeedback && (
+                  <p
+                    className={cn(
+                      "text-xs",
+                      projectProfileFeedback.ok ? "text-green-600 dark:text-green-400" : "text-red-500"
+                    )}
+                  >
+                    {projectProfileFeedback.message}
+                  </p>
+                )}
+              </div>
+            )}
+          </Card>
+
+          <Card padding="none">
+            <button
+              type="button"
+              onClick={() => toggleSection("docPins")}
+              aria-expanded={openSections.docPins}
+              className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-surface-2/40 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                <span className="material-symbols-outlined text-[18px] text-primary">
+                  library_books
+                </span>
+                <h3 className="text-sm font-semibold text-text-main">
+                  Pinned Docs (Version-Aware FTS)
+                </h3>
+                <Badge variant="default" size="sm">
+                  {docPins.length} docs
+                </Badge>
+              </div>
+              <span className="material-symbols-outlined text-[18px] text-text-muted shrink-0">
+                {openSections.docPins ? "expand_more" : "chevron_right"}
+              </span>
+            </button>
+
+            {openSections.docPins && (
+              <div className="p-4 border-t border-border-subtle space-y-3">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <input
+                    type="search"
+                    value={docPinQuery}
+                    onChange={(e) => setDocPinQuery(e.target.value)}
+                    placeholder="Search pinned docs (?q=)"
+                    aria-label="Search pinned docs"
+                    className="flex-1 min-w-[200px] h-8 px-2.5 text-xs rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                  />
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    icon="search"
+                    onClick={() => loadDocPins(docPinQuery)}
+                  >
+                    Search
+                  </Button>
+                  {docPinSearchResults !== null && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        setDocPinQuery("");
+                        loadDocPins("");
+                      }}
+                    >
+                      Show All
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    icon="refresh"
+                    onClick={() => loadDocPins(docPinQuery)}
+                  >
+                    Reload
+                  </Button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    type="text"
+                    value={docPinKey}
+                    onChange={(e) => setDocPinKey(e.target.value)}
+                    placeholder="docKey (e.g. nextjs-16)"
+                    aria-label="Doc key"
+                    className="h-8 px-2.5 text-xs font-mono rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                  />
+                  <input
+                    type="text"
+                    value={docPinTitle}
+                    onChange={(e) => setDocPinTitle(e.target.value)}
+                    placeholder="Title (optional)"
+                    aria-label="Doc title"
+                    className="h-8 px-2.5 text-xs rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                  />
+                  <input
+                    type="text"
+                    value={docPinVersion}
+                    onChange={(e) => setDocPinVersion(e.target.value)}
+                    placeholder="Version (e.g. 16.0)"
+                    aria-label="Doc version"
+                    className="h-8 px-2.5 text-xs font-mono rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                  />
+                </div>
+
+                <textarea
+                  value={docPinContent}
+                  onChange={(e) => setDocPinContent(e.target.value)}
+                  rows={3}
+                  placeholder="Markdown or reference content to pin..."
+                  aria-label="Doc content"
+                  className="w-full p-2.5 text-xs font-mono rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                />
+
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    icon="bookmark_add"
+                    loading={docPinBusy === "pin"}
+                    disabled={Boolean(docPinBusy)}
+                    onClick={pinDocHandler}
+                  >
+                    Pin Doc
+                  </Button>
+                </div>
+
+                {docPinError && (
+                  <p className="text-xs text-red-500">{docPinError}</p>
+                )}
+
+                {docPinSearchResults !== null ? (
+                  docPinSearchResults.length === 0 ? (
+                    <p className="text-xs text-text-muted py-2">No matching doc chunks found.</p>
+                  ) : (
+                    <div className="divide-y divide-border-subtle rounded-[8px] border border-border-subtle">
+                      {docPinSearchResults.map((chunk, idx) => (
+                        <div key={`${chunk.docKey}-${chunk.chunkIndex}-${idx}`} className="px-3 py-2.5 space-y-1">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-mono font-semibold text-text-main">
+                                {chunk.docKey}
+                              </span>
+                              {chunk.version && (
+                                <Badge variant="info" size="sm">
+                                  v{chunk.version}
+                                </Badge>
+                              )}
+                              {chunk.heading && (
+                                <span className="text-xs text-text-muted">{chunk.heading}</span>
+                              )}
+                            </div>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              icon="delete"
+                              loading={docPinBusy === `del:${chunk.docKey}`}
+                              disabled={Boolean(docPinBusy)}
+                              onClick={() => unpinDocHandler(chunk.docKey)}
+                            >
+                              Unpin
+                            </Button>
+                          </div>
+                          <pre className="text-[11px] font-mono text-text-muted whitespace-pre-wrap break-words max-h-28 overflow-y-auto">
+                            {chunk.content}
+                          </pre>
+                        </div>
+                      ))}
+                    </div>
+                  )
+                ) : docPins.length === 0 ? (
+                  <p className="text-xs text-text-muted py-2">No pinned docs recorded.</p>
+                ) : (
+                  <div className="divide-y divide-border-subtle rounded-[8px] border border-border-subtle">
+                    {docPins.map((doc) => (
+                      <div
+                        key={doc.docKey}
+                        className="flex items-center justify-between gap-3 px-3 py-2.5 flex-wrap"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-xs font-mono font-semibold text-text-main">
+                              {doc.docKey}
+                            </span>
+                            {doc.version && (
+                              <Badge variant="info" size="sm">
+                                v{doc.version}
+                              </Badge>
+                            )}
+                            <Badge variant="default" size="sm">
+                              {doc.chunksCount ?? 0} chunks
+                            </Badge>
+                          </div>
+                          {doc.title && doc.title !== doc.docKey && (
+                            <div className="text-xs text-text-muted truncate">{doc.title}</div>
+                          )}
+                        </div>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          icon="delete"
+                          loading={docPinBusy === `del:${doc.docKey}`}
+                          disabled={Boolean(docPinBusy)}
+                          onClick={() => unpinDocHandler(doc.docKey)}
+                        >
+                          Unpin
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </Card>
+
+          <Card padding="none">
+            <button
+              type="button"
+              onClick={() => toggleSection("dejaVuHints")}
+              aria-expanded={openSections.dejaVuHints}
+              className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-surface-2/40 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                <span className="material-symbols-outlined text-[18px] text-primary">
+                  psychology
+                </span>
+                <h3 className="text-sm font-semibold text-text-main">
+                  Anti-Deja-Vu Fix Hints
+                </h3>
+                <Badge variant="default" size="sm">
+                  {dejaVuHints.length} hints
+                </Badge>
+              </div>
+              <span className="material-symbols-outlined text-[18px] text-text-muted shrink-0">
+                {openSections.dejaVuHints ? "expand_more" : "chevron_right"}
+              </span>
+            </button>
+
+            {openSections.dejaVuHints && (
+              <div className="p-4 border-t border-border-subtle space-y-3">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                  <input
+                    type="text"
+                    value={hintPattern}
+                    onChange={(e) => setHintPattern(e.target.value)}
+                    placeholder="Error pattern / signature"
+                    aria-label="Hint pattern"
+                    className="h-8 px-2.5 text-xs font-mono rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                  />
+                  <input
+                    type="text"
+                    value={hintCause}
+                    onChange={(e) => setHintCause(e.target.value)}
+                    placeholder="Root cause"
+                    aria-label="Hint cause"
+                    className="h-8 px-2.5 text-xs rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                  />
+                  <input
+                    type="text"
+                    value={hintFix}
+                    onChange={(e) => setHintFix(e.target.value)}
+                    placeholder="Known fix"
+                    aria-label="Hint fix"
+                    className="h-8 px-2.5 text-xs rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    icon="add"
+                    loading={dejaVuBusy === "save"}
+                    disabled={Boolean(dejaVuBusy)}
+                    onClick={saveDejaVuHint}
+                  >
+                    Save Hint
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    icon="refresh"
+                    onClick={loadDejaVuHints}
+                  >
+                    Reload
+                  </Button>
+                </div>
+
+                {dejaVuError && (
+                  <p className="text-xs text-red-500">{dejaVuError}</p>
+                )}
+
+                {dejaVuHints.length === 0 ? (
+                  <p className="text-xs text-text-muted py-2">No anti-deja-vu hints recorded.</p>
+                ) : (
+                  <div className="divide-y divide-border-subtle rounded-[8px] border border-border-subtle">
+                    {dejaVuHints.map((hint) => (
+                      <div
+                        key={hint.id}
+                        className="flex items-start justify-between gap-3 px-3 py-2.5"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-xs font-mono font-semibold text-text-main break-all">
+                              {hint.pattern}
+                            </span>
+                            <Badge variant="default" size="sm">
+                              {hint.hitCount ?? 0} hits
+                            </Badge>
+                          </div>
+                          <div className="text-xs text-text-muted">Cause: {hint.cause}</div>
+                          <div className="text-xs text-text-main">Fix: {hint.fix}</div>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          icon="delete"
+                          loading={dejaVuBusy === `del:${hint.id}`}
+                          disabled={Boolean(dejaVuBusy)}
+                          onClick={() => removeDejaVuHint(hint.id)}
+                        >
+                          Delete
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </Card>
+
+          <Card padding="none">
+            <button
+              type="button"
+              onClick={() => toggleSection("canary")}
+              aria-expanded={openSections.canary}
+              className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-surface-2/40 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                <span className="material-symbols-outlined text-[18px] text-primary">
+                  health_and_safety
+                </span>
+                <h3 className="text-sm font-semibold text-text-main">
+                  Canary Health Guard
+                </h3>
+                {canaryResult && (
+                  <Badge variant={canaryResult.breached ? "error" : "success"} size="sm">
+                    {canaryResult.breached ? "Breached" : "Healthy"}
+                  </Badge>
+                )}
+                {(!canaryResult || canaryResult.dryRun) && (
+                  <Badge variant="default" size="sm">
+                    Dry-Run
+                  </Badge>
+                )}
+              </div>
+              <span className="material-symbols-outlined text-[18px] text-text-muted shrink-0">
+                {openSections.canary ? "expand_more" : "chevron_right"}
+              </span>
+            </button>
+
+            {openSections.canary && (
+              <div className="p-4 border-t border-border-subtle space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                  <label className="block space-y-1 sm:col-span-2">
+                    <span className="text-[11px] font-medium text-text-muted">healthUrl</span>
+                    <input
+                      type="text"
+                      value={canaryHealthUrl}
+                      onChange={(e) => setCanaryHealthUrl(e.target.value)}
+                      placeholder="http://127.0.0.1:20128/api/health"
+                      aria-label="Canary health URL"
+                      className="w-full h-8 px-2.5 text-xs font-mono rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-text-muted">sampleCount</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={canarySampleCount}
+                      onChange={(e) => setCanarySampleCount(e.target.value)}
+                      placeholder="3"
+                      aria-label="Canary sample count"
+                      className="w-full h-8 px-2.5 text-xs font-mono rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-text-muted">maxRssMb</span>
+                    <input
+                      type="number"
+                      min={1}
+                      value={canaryMaxRssMb}
+                      onChange={(e) => setCanaryMaxRssMb(e.target.value)}
+                      placeholder="1024"
+                      aria-label="Canary max RSS MB"
+                      className="w-full h-8 px-2.5 text-xs font-mono rounded-[8px] border border-border bg-surface text-text-main placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    icon="monitor_heart"
+                    loading={canaryBusy}
+                    disabled={canaryBusy}
+                    onClick={() => runCanaryCheck("probe")}
+                  >
+                    Probe /api/health
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    icon="shield"
+                    loading={canaryBusy}
+                    disabled={canaryBusy}
+                    onClick={() => runCanaryCheck("watch")}
+                  >
+                    Run Canary Watch
+                  </Button>
+                </div>
+
+                {canaryError && (
+                  <p className="text-xs text-red-500">{canaryError}</p>
+                )}
+
+                {canaryResult && (
+                  <div className="rounded-[8px] border border-border-subtle bg-surface-2/30 p-3 space-y-2">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      <div className="rounded-[8px] border border-border-subtle bg-surface px-3 py-2">
+                        <span className="text-[11px] text-text-muted block">PID / Restarts</span>
+                        <span className="text-xs font-mono font-semibold text-text-main">
+                          {canaryResult.telemetry?.pid ?? canaryResult.latestSample?.pid ?? "-"} / {canaryResult.metrics?.observedRestarts ?? 0}
+                        </span>
+                      </div>
+                      <div className="rounded-[8px] border border-border-subtle bg-surface px-3 py-2">
+                        <span className="text-[11px] text-text-muted block">5xx Count / Rate</span>
+                        <span className="text-xs font-mono font-semibold text-text-main">
+                          {canaryResult.telemetry?.status5xx ?? canaryResult.metrics?.total5xx ?? 0} ({canaryResult.metrics?.observed5xxRate ?? 0})
+                        </span>
+                      </div>
+                      <div className="rounded-[8px] border border-border-subtle bg-surface px-3 py-2">
+                        <span className="text-[11px] text-text-muted block">RSS MB</span>
+                        <span className="text-xs font-mono font-semibold text-text-main">
+                          {canaryResult.telemetry?.rssMb ?? canaryResult.metrics?.maxRssMb ?? 0} MB
+                        </span>
+                      </div>
+                      <div className="rounded-[8px] border border-border-subtle bg-surface px-3 py-2">
+                        <span className="text-[11px] text-text-muted block">Status / Slope</span>
+                        <span className="text-xs font-mono font-semibold text-text-main">
+                          {canaryResult.breached ? "Breached" : "Healthy"} ({canaryResult.metrics?.rssSlopeMb ?? 0} MB)
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 flex-wrap text-xs">
+                      <span className="text-[11px] text-text-muted">reasons:</span>
+                      {Array.isArray(canaryResult.reasons) && canaryResult.reasons.length > 0 ? (
+                        canaryResult.reasons.map((reason) => (
+                          <Badge key={reason} variant="error" size="sm">
+                            {reason}
+                          </Badge>
+                        ))
+                      ) : (
+                        <span className="text-xs text-text-muted font-mono">none</span>
+                      )}
+                    </div>
+                  </div>
                 )}
               </div>
             )}

@@ -2,6 +2,7 @@ import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import { GEMINI_ROLE, OPENAI_FINISH, GEMINI_FINISH } from "../schema/index.js";
 import { extractReasoningText } from "../concerns/reasoning.js";
+import { buildToolTruncationErrorPayload, isInvalidToolJson } from "../../utils/streamHelpers.js";
 
 // Convert OpenAI SSE chunk to Antigravity SSE format
 // Real Antigravity format:
@@ -60,19 +61,27 @@ export function openaiToAntigravityResponse(chunk, state) {
 
   // On finish, emit accumulated tool calls as complete functionCall parts
   if (finishReason) {
+    const isLengthTruncated = finishReason === OPENAI_FINISH.LENGTH || finishReason === "max_tokens";
+    const truncatedTools = [];
     const indices = Object.keys(state._toolCallAccum);
     for (const idx of indices) {
       const accum = state._toolCallAccum[idx];
+      const originalName = state.toolNameMap?.get(accum.name) || accum.name;
+      if (isLengthTruncated && isInvalidToolJson(accum.arguments)) {
+        truncatedTools.push(originalName || "tool");
+        continue;
+      }
       let args = {};
       try { args = JSON.parse(accum.arguments); } catch { /* empty */ }
-      // Restore original tool name if it was prefixed during cloaking
-      const originalName = state.toolNameMap?.get(accum.name) || accum.name;
       parts.push({
         functionCall: {
           name: originalName,
           args
         }
       });
+    }
+    if (truncatedTools.length > 0) {
+      return { error: buildToolTruncationErrorPayload(truncatedTools) };
     }
   }
 

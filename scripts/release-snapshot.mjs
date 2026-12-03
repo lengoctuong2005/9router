@@ -14,7 +14,7 @@ const DEFAULT_EXCLUDES = new Set([
   ".maintenance-stage",
 ]);
 
-const EXCLUDE_PREFIXES = ["app.bak-", "cli.js.bak-", ".maintenance-ready-", ".env."];
+const EXCLUDE_PREFIXES = ["app.bak-", "cli.js.bak-", "src.bak-", ".maintenance-ready-", ".env."];
 const EXCLUDE_SUFFIXES = [".log", ".map"];
 
 function isExcludedName(name, relPath = "") {
@@ -124,7 +124,9 @@ async function backupSqliteOnline(srcPath, destPath, options = {}) {
   } finally {
     normalizeDb.close();
   }
-  fs.chmodSync(destPath, 0o600);
+  if (process.platform !== "win32") {
+    fs.chmodSync(destPath, 0o600);
+  }
   const quickCheck = await verifySqliteQuickCheck(destPath);
   return { quickCheck, bytes: fs.statSync(destPath).size, sha256: sha256File(destPath) };
 }
@@ -231,7 +233,9 @@ function copyTreeToBundle({
         fs.copyFileSync(srcPath, destPath);
         const origMode = lst.mode & 0o777;
         const bundleMode = (origMode & 0o111) !== 0 ? 0o700 : 0o600;
-        fs.chmodSync(destPath, bundleMode);
+        if (process.platform !== "win32") {
+          fs.chmodSync(destPath, bundleMode);
+        }
         entries.push({
           relPath: bundleRel,
           type: "file",
@@ -279,11 +283,13 @@ function copySingleArtifact({
     throw new Error(`Expected file artifact at ${srcPath}`);
   }
   const origMode = lst.mode & 0o777;
-  if (requireExecutable && (origMode & 0o111) === 0) {
+  if (requireExecutable && process.platform !== "win32" && (origMode & 0o111) === 0) {
     throw new Error(`Artifact is not executable: ${srcPath}`);
   }
   fs.copyFileSync(srcPath, destPath);
-  fs.chmodSync(destPath, (origMode & 0o111) !== 0 ? 0o700 : 0o600);
+  if (process.platform !== "win32") {
+    fs.chmodSync(destPath, (origMode & 0o111) !== 0 ? 0o700 : 0o600);
+  }
   entries.push({
     relPath: bundleRel,
     type: "file",
@@ -350,7 +356,9 @@ export async function createReleaseSnapshot(options = {}) {
 
   fs.mkdirSync(snapshotRoot, { recursive: true, mode: 0o700 });
   fs.mkdirSync(bundleDir, { mode: 0o700 });
-  fs.chmodSync(bundleDir, 0o700);
+  if (process.platform !== "win32") {
+    fs.chmodSync(bundleDir, 0o700);
+  }
 
   const entries = [];
   const env = options.env || process.env;
@@ -487,6 +495,30 @@ export async function createReleaseSnapshot(options = {}) {
     entries,
   });
 
+  const agentBoardShareDir = path.dirname(pythonHookPath);
+  for (const companionName of [
+    "9router-agent-mcp",
+    "9router-mcp-hub",
+    "9router-activity-hook",
+    "9router-pretool-guard",
+    "9router-post-verifier",
+    "9router-guide-hook",
+    "9router-auto-mode",
+    "9router-agents-rs",
+    "9router-cas",
+    "agent-board-mcp.mjs",
+  ]) {
+    const companionPath = path.join(agentBoardShareDir, companionName);
+    if (!fs.existsSync(companionPath)) continue;
+    copySingleArtifact({
+      srcPath: companionPath,
+      bundleRoot: bundleDir,
+      bundleRel: `hooks/companion/${companionName}`,
+      scopeRoot: agentBoardShareDir,
+      entries,
+    });
+  }
+
   const systemdDir = options.systemdDir
     ? path.resolve(options.systemdDir)
     : path.join(homeDir, ".config", "systemd", "user");
@@ -522,10 +554,14 @@ export async function createReleaseSnapshot(options = {}) {
   const manifestPath = path.join(bundleDir, "manifest.json");
   const manifestShaPath = path.join(bundleDir, "manifest.sha256");
   fs.writeFileSync(manifestPath, manifestJson, { mode: 0o600 });
-  fs.chmodSync(manifestPath, 0o600);
+  if (process.platform !== "win32") {
+    fs.chmodSync(manifestPath, 0o600);
+  }
   const manifestDigest = crypto.createHash("sha256").update(manifestJson).digest("hex");
   fs.writeFileSync(manifestShaPath, `${manifestDigest}  manifest.json\n`, { mode: 0o600 });
-  fs.chmodSync(manifestShaPath, 0o600);
+  if (process.platform !== "win32") {
+    fs.chmodSync(manifestShaPath, 0o600);
+  }
 
   await verifyReleaseSnapshot(bundleDir);
   return { manifest, manifestDigest };
@@ -636,7 +672,7 @@ export async function restoreReleaseSnapshot(bundleDir, restoreRoot) {
   const manifest = JSON.parse(fs.readFileSync(path.join(resolvedBundle, "manifest.json"), "utf8"));
 
   const realRestore = resolveRealPath(resolvedRestore);
-  if (realRestore === "/" || realRestore === fs.realpathSync(os.homedir())) {
+  if (path.parse(realRestore).root === realRestore || realRestore === fs.realpathSync(os.homedir())) {
     throw new Error(`Refusing restore to unsafe root: ${resolvedRestore}`);
   }
   const forbidden = [
@@ -670,13 +706,15 @@ export async function restoreReleaseSnapshot(bundleDir, restoreRoot) {
     assertNoSymlinkAncestors(resolvedRestore, destPath);
     fs.mkdirSync(path.dirname(destPath), { recursive: true, mode: 0o700 });
     fs.copyFileSync(srcPath, destPath);
-    fs.chmodSync(destPath, entry.mode);
+    if (process.platform !== "win32") {
+      fs.chmodSync(destPath, entry.mode);
+    }
     const actualHash = sha256File(destPath);
     if (actualHash !== entry.sha256) {
       throw new Error(`Restored SHA-256 mismatch at ${entry.relPath}`);
     }
     const actualMode = fs.statSync(destPath).mode & 0o777;
-    if (actualMode !== entry.mode) {
+    if (process.platform !== "win32" && actualMode !== entry.mode) {
       throw new Error(`Restored mode mismatch at ${entry.relPath}: ${actualMode.toString(8)} != ${entry.mode.toString(8)}`);
     }
     if (entry.type === "sqlite") {

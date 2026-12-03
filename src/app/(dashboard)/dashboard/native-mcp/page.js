@@ -124,6 +124,8 @@ export default function NativeMcpPage() {
   const [controlAuto, setControlAuto] = useState(null);
   const [ultraLeanBusy, setUltraLeanBusy] = useState(false);
   const [bannerNotice, setBannerNotice] = useState("");
+  const [toolCallCounts, setToolCallCounts] = useState({});
+  const [serverCallCounts, setServerCallCounts] = useState({});
 
   const mountedRef = useRef(false);
   const pendingRef = useRef(false);
@@ -228,9 +230,10 @@ export default function NativeMcpPage() {
 
   const loadBannerMeta = useCallback(async () => {
     try {
-      const [hygieneRes, controlRes] = await Promise.all([
+      const [hygieneRes, controlRes, autopsyRes] = await Promise.all([
         fetch("/api/native-hygiene", { method: "GET", cache: "no-store", headers: { Accept: "application/json" } }),
         fetch("/api/native-control", { method: "GET", cache: "no-store", headers: { Accept: "application/json" } }),
+        fetch("/api/usage/token-autopsy?limit=120", { method: "GET", cache: "no-store", headers: { Accept: "application/json" } }),
       ]);
       if (!mountedRef.current) return;
       if (hygieneRes.ok) {
@@ -248,6 +251,17 @@ export default function NativeMcpPage() {
             autoReapOnSwitch: c.auto.autoReapOnSwitch !== false,
             ultraLeanMcp: Boolean(c.auto.ultraLeanMcp),
           });
+        }
+      }
+      if (autopsyRes.ok) {
+        const a = await autopsyRes.json().catch(() => null);
+        if (a && mountedRef.current) {
+          setToolCallCounts(a.toolCalls && typeof a.toolCalls === "object" ? a.toolCalls : {});
+          const serverMap = {};
+          for (const srv of Array.isArray(a.mcpServers) ? a.mcpServers : []) {
+            if (srv?.server) serverMap[srv.server.toLowerCase()] = srv;
+          }
+          setServerCallCounts(serverMap);
         }
       }
     } catch {}
@@ -1355,6 +1369,14 @@ export default function NativeMcpPage() {
                         >
                           {group.enabledInServer} / {group.totalInServer}
                         </Badge>
+                        {serverCallCounts[group.server] && (
+                          <Badge
+                            variant={serverCallCounts[group.server].calls === 0 ? "warning" : "default"}
+                            size="sm"
+                          >
+                            {serverCallCounts[group.server].calls} calls · ~{serverCallCounts[group.server].maxSchemaTokens} tok
+                          </Badge>
+                        )}
                       </button>
 
                       <button
@@ -1411,6 +1433,18 @@ export default function NativeMcpPage() {
                                   <Badge variant={tool.enabled ? "success" : "default"} size="sm" dot>
                                     {tool.enabled ? "Enabled" : "Disabled"}
                                   </Badge>
+                                  {(() => {
+                                    const calls =
+                                      toolCallCounts[tool.name] ??
+                                      toolCallCounts[tool.id] ??
+                                      toolCallCounts[`mcp__${tool.server}__${tool.name}`];
+                                    if (typeof calls !== "number") return null;
+                                    return (
+                                      <Badge variant={calls === 0 ? "warning" : "default"} size="sm">
+                                        {calls} {calls === 1 ? "call" : "calls"}
+                                      </Badge>
+                                    );
+                                  })()}
                                 </div>
                                 {tool.description && (
                                   <p className="text-xs text-text-muted mt-0.5 truncate">

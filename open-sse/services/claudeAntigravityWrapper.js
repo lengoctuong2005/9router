@@ -1,8 +1,13 @@
 const COMPACT_PAYLOAD_THRESHOLD_BYTES = 780000;
+const HARD_PAYLOAD_LIMIT_BYTES = 3500000;
 const MAX_DEFERRED_TOOL_UNPRUNED_COUNT = 36;
 const MIDDLE_RESULT_CHAR_LIMIT = 12000;
 const MIDDLE_RESULT_HEAD_CHARS = 8000;
 const MIDDLE_RESULT_TAIL_CHARS = 2000;
+const TIGHT_RESULT_CHAR_LIMIT = 3000;
+const TIGHT_RESULT_HEAD_CHARS = 2000;
+const TIGHT_RESULT_TAIL_CHARS = 500;
+const DATA_IMAGE_URL_MIN_CHARS = 1024;
 
 function isClaudeMessagesPayload(body, headers = {}) {
   if (!body || typeof body !== "object" || !Array.isArray(body.messages)) return false;
@@ -71,30 +76,70 @@ function normalizeClaudeTools(tools, referencedTools) {
   });
 }
 
-function truncateLongToolText(text) {
-  if (typeof text !== "string" || text.length <= MIDDLE_RESULT_CHAR_LIMIT) return text;
-  const omitted = text.length - MIDDLE_RESULT_HEAD_CHARS - MIDDLE_RESULT_TAIL_CHARS;
-  return `${text.slice(0, MIDDLE_RESULT_HEAD_CHARS)}\n...[truncated ${omitted} chars from historical tool output]...\n${text.slice(-MIDDLE_RESULT_TAIL_CHARS)}`;
+function truncateLongToolText(text, charLimit = MIDDLE_RESULT_CHAR_LIMIT, headChars = MIDDLE_RESULT_HEAD_CHARS, tailChars = MIDDLE_RESULT_TAIL_CHARS) {
+  if (typeof text !== "string" || text.length <= charLimit) return text;
+  const omitted = text.length - headChars - tailChars;
+  return `${text.slice(0, headChars)}\n...[truncated ${omitted} chars from historical tool output]...\n${text.slice(-tailChars)}`;
 }
 
-function compactHistoricalToolResults(messages) {
-  if (!Array.isArray(messages) || messages.length <= 6) return messages;
-  const cutoff = messages.length - 6;
+function compactHistoricalMediaBlock(block) {
+  if (!block || typeof block !== "object") return null;
+  if (
+    (block.type === "image" || block.type === "document")
+    && block.source
+    && (block.source.type === "base64" || typeof block.source.data === "string")
+  ) {
+    const mediaType = block.source.media_type || "unknown";
+    const dataLen = typeof block.source.data === "string" ? block.source.data.length : 0;
+    const approxKb = Math.max(1, Math.round(dataLen / 1024));
+    return { type: "text", text: `[omitted historical ${block.type}: ${mediaType}, ~${approxKb}KB]` };
+  }
+  if (
+    block.type === "image_url"
+    && typeof block.image_url?.url === "string"
+    && block.image_url.url.startsWith("data:")
+    && block.image_url.url.length > DATA_IMAGE_URL_MIN_CHARS
+  ) {
+    return { type: "text", text: "[omitted historical image_url]" };
+  }
+  return null;
+}
+
+function compactHistoricalMessages(messages, options = {}) {
+  const {
+    keepTail = 6,
+    includeFirst = false,
+    charLimit = MIDDLE_RESULT_CHAR_LIMIT,
+    headChars = MIDDLE_RESULT_HEAD_CHARS,
+    tailChars = MIDDLE_RESULT_TAIL_CHARS,
+  } = options;
+  if (!Array.isArray(messages) || messages.length <= keepTail) return messages;
+  const cutoff = messages.length - keepTail;
   return messages.map((msg, idx) => {
-    if (idx === 0 || idx >= cutoff || !Array.isArray(msg?.content)) return msg;
+    if ((!includeFirst && idx === 0) || idx >= cutoff || !Array.isArray(msg?.content)) return msg;
     let mutated = false;
     const nextContent = msg.content.map((block) => {
-      if (!block || block.type !== "tool_result") return block;
-      if (typeof block.content === "string" && block.content.length > MIDDLE_RESULT_CHAR_LIMIT) {
+      const mediaStub = compactHistoricalMediaBlock(block);
+      if (mediaStub) {
         mutated = true;
-        return { ...block, content: truncateLongToolText(block.content) };
+        return mediaStub;
+      }
+      if (!block || block.type !== "tool_result") return block;
+      if (typeof block.content === "string" && block.content.length > charLimit) {
+        mutated = true;
+        return { ...block, content: truncateLongToolText(block.content, charLimit, headChars, tailChars) };
       }
       if (Array.isArray(block.content)) {
         let innerMutated = false;
         const inner = block.content.map((sub) => {
-          if (sub?.type === "text" && typeof sub.text === "string" && sub.text.length > MIDDLE_RESULT_CHAR_LIMIT) {
+          const subMediaStub = compactHistoricalMediaBlock(sub);
+          if (subMediaStub) {
             innerMutated = true;
-            return { ...sub, text: truncateLongToolText(sub.text) };
+            return subMediaStub;
+          }
+          if (sub?.type === "text" && typeof sub.text === "string" && sub.text.length > charLimit) {
+            innerMutated = true;
+            return { ...sub, text: truncateLongToolText(sub.text, charLimit, headChars, tailChars) };
           }
           return sub;
         });
@@ -116,9 +161,20 @@ export function normalizeClaudeCodePayload(body, headers = {}) {
     body.tools = normalizeClaudeTools(body.tools, referencedTools);
   }
   try {
-    const byteLen = Buffer.byteLength(JSON.stringify(body));
+    let byteLen = Buffer.byteLength(JSON.stringify(body));
     if (byteLen > COMPACT_PAYLOAD_THRESHOLD_BYTES) {
-      body.messages = compactHistoricalToolResults(body.messages);
+      body.messages = compactHistoricalMessages(body.messages);
+      byteLen = Buffer.byteLength(JSON.stringify(body));
+    }
+    const hardLimit = Number.parseInt(process.env.CLAUDE_MAX_REQUEST_BYTES || "", 10) || HARD_PAYLOAD_LIMIT_BYTES;
+    if (byteLen > hardLimit) {
+      body.messages = compactHistoricalMessages(body.messages, {
+        keepTail: 2,
+        includeFirst: true,
+        charLimit: TIGHT_RESULT_CHAR_LIMIT,
+        headChars: TIGHT_RESULT_HEAD_CHARS,
+        tailChars: TIGHT_RESULT_TAIL_CHARS,
+      });
     }
   } catch {
     return body;

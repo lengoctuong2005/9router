@@ -810,5 +810,107 @@ describe("Workspace permission overrides & ordered evaluation", () => {
       "allow"
     );
   });
+
+  it("exposes workspace.getProfile/setProfile behind admin auth and enforces workspace deny in dryRun and conflict.check", async () => {
+    const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-ws-api-"));
+    try {
+      const unauthSet = await POST(
+        makeTrustedHttpsRequest("/api/native-permissions", {
+          method: "POST",
+          headers: { origin: ADMIN_ORIGIN, "content-type": "application/json" },
+          body: { action: "workspace.setProfile", cwd: workspaceDir, rules: [{ resource: "**/.env", action: "deny" }] },
+        })
+      );
+      assert.equal(unauthSet.status, 401);
+
+      const setRes = await POST(
+        makeTrustedHttpsRequest("/api/native-permissions", {
+          method: "POST",
+          headers: {
+            origin: ADMIN_ORIGIN,
+            cookie: `auth_token=${validSessionCookie}`,
+            "content-type": "application/json",
+          },
+          body: {
+            action: "workspace.setProfile",
+            cwd: workspaceDir,
+            rules: [
+              { resource: "src/**", action: "allow" },
+              { resource: "**/.env", action: "deny" },
+            ],
+          },
+        })
+      );
+      assert.equal(setRes.status, 200);
+      const setData = await setRes.json();
+      assert.equal(setData.workspaceProfile.rules.length, 2);
+
+      const getRes = await POST(
+        makeTrustedHttpsRequest("/api/native-permissions", {
+          method: "POST",
+          headers: {
+            origin: ADMIN_ORIGIN,
+            cookie: `auth_token=${validSessionCookie}`,
+            "content-type": "application/json",
+          },
+          body: { action: "workspace.getProfile", cwd: workspaceDir },
+        })
+      );
+      assert.equal(getRes.status, 200);
+      const getData = await getRes.json();
+      assert.equal(getData.workspaceProfile.exists, true);
+      assert.equal(getData.workspaceProfile.rules.length, 2);
+
+      const dryDenyRes = await POST(
+        makeTrustedHttpsRequest("/api/native-permissions", {
+          method: "POST",
+          headers: {
+            origin: ADMIN_ORIGIN,
+            cookie: `auth_token=${validSessionCookie}`,
+            "content-type": "application/json",
+          },
+          body: { action: "dryRun.evaluate", cwd: workspaceDir, targetPath: "config/.env" },
+        })
+      );
+      assert.equal(dryDenyRes.status, 200);
+      const dryDenyData = await dryDenyRes.json();
+      assert.equal(dryDenyData.dryRunResult.verdict, "deny");
+      assert.equal(dryDenyData.dryRunResult.workspaceDecision, "deny");
+
+      const prevAgentsOrigin = process.env.NATIVE_AGENTS_ADMIN_ORIGIN;
+      process.env.NATIVE_AGENTS_ADMIN_ORIGIN = ADMIN_ORIGIN;
+      try {
+        const { POST: agentsPOST } = await import("../../src/app/api/native-agents/route.js");
+        const conflictRes = await agentsPOST(
+          makeTrustedHttpsRequest("/api/native-agents", {
+            method: "POST",
+            headers: {
+              origin: ADMIN_ORIGIN,
+              cookie: `auth_token=${validSessionCookie}`,
+              "content-type": "application/json",
+            },
+            body: {
+              action: "conflict.check",
+              cwd: workspaceDir,
+              paths: ["config/.env"],
+            },
+          })
+        );
+        assert.equal(conflictRes.status, 200);
+        const conflictData = await conflictRes.json();
+        assert.equal(conflictData.policy, "block");
+        assert.equal(conflictData.workspaceDenied, true);
+        assert.equal(conflictData.conflicts.some((c) => c.reason === "workspace_permission_deny"), true);
+      } finally {
+        if (prevAgentsOrigin === undefined) {
+          delete process.env.NATIVE_AGENTS_ADMIN_ORIGIN;
+        } else {
+          process.env.NATIVE_AGENTS_ADMIN_ORIGIN = prevAgentsOrigin;
+        }
+      }
+    } finally {
+      fs.rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
 });
 

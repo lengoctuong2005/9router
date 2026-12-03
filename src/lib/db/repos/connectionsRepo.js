@@ -393,3 +393,59 @@ export async function migratePlaintextConnectionsToEncrypted() {
 
   return { total, migrated, skipped };
 }
+
+const OAUTH_REFRESH_LOCK_SCOPE = "oauth_refresh_lock";
+
+export async function acquireProviderRefreshLease(connectionId, owner, ttlMs = 30_000, nowMs = Date.now()) {
+  if (!connectionId || !owner) return { acquired: false, reason: "invalid-args" };
+  const db = await getAdapter();
+  const safeTtlMs = Math.max(1000, Number(ttlMs) || 30_000);
+  const expiresAtMs = nowMs + safeTtlMs;
+  let outcome = { acquired: false, retryAfterMs: 50, holderExpiresAtMs: expiresAtMs };
+
+  db.transaction(() => {
+    const row = db.get(
+      `SELECT value FROM kv WHERE scope = ? AND key = ?`,
+      [OAUTH_REFRESH_LOCK_SCOPE, connectionId]
+    );
+    const current = row?.value ? parseJson(row.value, null) : null;
+    if (current && current.owner !== owner && Number(current.expiresAtMs) > nowMs) {
+      outcome = {
+        acquired: false,
+        retryAfterMs: Math.min(250, Math.max(25, Number(current.expiresAtMs) - nowMs)),
+        holderExpiresAtMs: Number(current.expiresAtMs),
+      };
+      return;
+    }
+    const payload = stringifyJson({ owner, expiresAtMs, updatedAtMs: nowMs });
+    db.run(
+      `INSERT INTO kv (scope, key, value) VALUES (?, ?, ?)
+       ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value`,
+      [OAUTH_REFRESH_LOCK_SCOPE, connectionId, payload]
+    );
+    outcome = { acquired: true, owner, expiresAtMs };
+  });
+
+  return outcome;
+}
+
+export async function releaseProviderRefreshLease(connectionId, owner) {
+  if (!connectionId || !owner) return false;
+  const db = await getAdapter();
+  let released = false;
+  db.transaction(() => {
+    const row = db.get(
+      `SELECT value FROM kv WHERE scope = ? AND key = ?`,
+      [OAUTH_REFRESH_LOCK_SCOPE, connectionId]
+    );
+    const current = row?.value ? parseJson(row.value, null) : null;
+    if (current?.owner === owner) {
+      db.run(
+        `DELETE FROM kv WHERE scope = ? AND key = ?`,
+        [OAUTH_REFRESH_LOCK_SCOPE, connectionId]
+      );
+      released = true;
+    }
+  });
+  return released;
+}

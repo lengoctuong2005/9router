@@ -20,6 +20,7 @@ const DEFAULT_VERIFY_RESERVE_PCT = 0.15;
 const DEFAULT_RPM_LIMIT = 60;
 const DEFAULT_ERROR_REPEAT_LIMIT = 4;
 const BUSY_WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+const _ensuredBudgetAdapters = new WeakSet();
 
 function createLedgerState() {
   return {
@@ -254,7 +255,8 @@ function runImmediateTx(db, fn) {
   return db.transaction ? db.transaction(fn) : fn();
 }
 
-function ensureBudgetTables(db) {
+export function ensureBudgetTables(db) {
+  if (!db || _ensuredBudgetAdapters.has(db)) return;
   const ddl = [
     `CREATE TABLE IF NOT EXISTS atomic_budget_reservations (id TEXT PRIMARY KEY, dateKey TEXT NOT NULL, keyId TEXT NOT NULL, sessionId TEXT, reservedCostUsd REAL NOT NULL, createdAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL, pid INTEGER)`,
     `CREATE TABLE IF NOT EXISTS atomic_budget_ledger (dateKey TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, costUsd REAL NOT NULL, PRIMARY KEY(dateKey, scope, key))`,
@@ -274,6 +276,7 @@ function ensureBudgetTables(db) {
           else db.run(alterSql);
         }
       }
+      _ensuredBudgetAdapters.add(db);
       return;
     } catch (err) {
       if (isSqliteBusyError(err) && attempt < 59) {
@@ -519,70 +522,98 @@ function updateSessionSpendIfNotStale(db, sessionId, settleDate, deltaCost) {
   persistSessionSpend(db, sessionId, settleDate, Math.max(0, base + deltaCost));
 }
 
-export function syncUsageToBudgetLedger({ dateKey, apiKey, costUsd = 0, sessionId = null, adapter = null, budgetReservationId = null }) {
+export function syncUsageToBudgetLedgerInTx(db, {
+  dateKey,
+  apiKey,
+  costUsd = 0,
+  sessionId = null,
+  isExternalAdapter = true,
+  budgetReservationId = null,
+} = {}) {
+  if (!db) return;
+  const targetDate = dateKey || getLocalDateKey();
+  const cost = Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0;
+  const keyId = normalizeApiKeyId(apiKey);
+  if (!(cost > 0 || (isExternalAdapter && budgetReservationId))) return;
+
+  if (!isExternalAdapter) {
+    incrementLedgerSpend(db, targetDate, keyId, cost);
+    if (sessionId) {
+      updateSessionSpendIfNotStale(db, sessionId, targetDate, cost);
+    }
+    return;
+  }
+
+  if (budgetReservationId) {
+    const resRow = db.get(
+      `SELECT id, dateKey, keyId, sessionId FROM atomic_budget_reservations WHERE id = ?`,
+      [budgetReservationId]
+    );
+    if (resRow) {
+      db.run(`DELETE FROM atomic_budget_reservations WHERE id = ?`, [budgetReservationId]);
+    }
+    const existing = db.get(
+      `SELECT dateKey, keyId, sessionId, costUsd, usageSynced FROM atomic_budget_settled WHERE reservationId = ?`,
+      [budgetReservationId]
+    );
+    if (existing) {
+      if (!existing.usageSynced) {
+        const settleDate = existing.dateKey || targetDate;
+        const prior = Number(existing.costUsd || 0);
+        if (prior > 0) {
+          incrementLedgerSpend(db, settleDate, existing.keyId || keyId, -prior);
+        }
+        const targetSess = existing.sessionId || sessionId;
+        if (targetSess) {
+          updateSessionSpendIfNotStale(db, targetSess, settleDate, cost - prior);
+        }
+        db.run(
+          `UPDATE atomic_budget_settled SET usageSynced = 1, costUsd = ? WHERE reservationId = ?`,
+          [cost, budgetReservationId]
+        );
+      }
+    } else {
+      const settleDate = resRow?.dateKey || targetDate;
+      const settleKey = resRow?.keyId || keyId;
+      const settleSess = resRow?.sessionId || sessionId || null;
+      db.run(
+        `INSERT INTO atomic_budget_settled(reservationId, dateKey, keyId, sessionId, costUsd, usageSynced, createdAt) VALUES(?, ?, ?, ?, ?, 1, ?)`,
+        [budgetReservationId, settleDate, settleKey, settleSess, cost, Date.now()]
+      );
+      if (settleSess && cost > 0) {
+        updateSessionSpendIfNotStale(db, settleSess, settleDate, cost);
+      }
+    }
+    return;
+  }
+
+  if (sessionId && cost > 0) {
+    updateSessionSpendIfNotStale(db, sessionId, targetDate, cost);
+  }
+}
+
+export function finalizeUsageBudgetSync(db, {
+  dateKey,
+  apiKey,
+  costUsd = 0,
+  sessionId = null,
+  isExternalAdapter = true,
+  budgetReservationId = null,
+} = {}) {
   const state = getState();
   const today = getLocalDateKey();
   const targetDate = dateKey || today;
   const cost = Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0;
   const keyId = normalizeApiKeyId(apiKey);
-  const db = adapter || state.adapter;
 
-  if (db && (cost > 0 || (adapter && budgetReservationId))) {
-    ensureBudgetTables(db);
-    runImmediateTx(db, () => {
-      if (!adapter) {
-        incrementLedgerSpend(db, targetDate, keyId, cost);
-        if (sessionId) {
-          updateSessionSpendIfNotStale(db, sessionId, targetDate, cost);
-        }
-      } else if (budgetReservationId) {
-        const resRow = db.get(
-          `SELECT id, dateKey, keyId, sessionId FROM atomic_budget_reservations WHERE id = ?`,
-          [budgetReservationId]
-        );
-        if (resRow) {
-          db.run(`DELETE FROM atomic_budget_reservations WHERE id = ?`, [budgetReservationId]);
-          state.reservations.delete(budgetReservationId);
-        }
-        const existing = db.get(
-          `SELECT dateKey, keyId, sessionId, costUsd, usageSynced FROM atomic_budget_settled WHERE reservationId = ?`,
-          [budgetReservationId]
-        );
-        if (existing) {
-          if (!existing.usageSynced) {
-            const settleDate = existing.dateKey || targetDate;
-            const prior = Number(existing.costUsd || 0);
-            if (prior > 0) {
-              incrementLedgerSpend(db, settleDate, existing.keyId || keyId, -prior);
-            }
-            const targetSess = existing.sessionId || sessionId;
-            if (targetSess) {
-              updateSessionSpendIfNotStale(db, targetSess, settleDate, cost - prior);
-            }
-            db.run(
-              `UPDATE atomic_budget_settled SET usageSynced = 1, costUsd = ? WHERE reservationId = ?`,
-              [cost, budgetReservationId]
-            );
-          }
-        } else {
-          const settleDate = resRow?.dateKey || targetDate;
-          const settleKey = resRow?.keyId || keyId;
-          const settleSess = resRow?.sessionId || sessionId || null;
-          db.run(
-            `INSERT INTO atomic_budget_settled(reservationId, dateKey, keyId, sessionId, costUsd, usageSynced, createdAt) VALUES(?, ?, ?, ?, ?, 1, ?)`,
-            [budgetReservationId, settleDate, settleKey, settleSess, cost, Date.now()]
-          );
-          if (settleSess && cost > 0) {
-            updateSessionSpendIfNotStale(db, settleSess, settleDate, cost);
-          }
-        }
-      } else if (sessionId && cost > 0) {
-        updateSessionSpendIfNotStale(db, sessionId, targetDate, cost);
-      }
-      const refreshDate = targetDate === today ? today : (state.date || today);
-      refreshStateFromDb(db, state, refreshDate);
-    });
-  } else if (!state.hydrated || (adapter && state.adapter !== adapter) || state.date !== targetDate) {
+  if (budgetReservationId) {
+    state.reservations.delete(budgetReservationId);
+  }
+
+  if (db && (cost > 0 || (isExternalAdapter && budgetReservationId))) {
+    const refreshDate = targetDate === today ? today : (state.date || today);
+    refreshStateFromDb(db, state, refreshDate);
+  } else if (!state.hydrated || (isExternalAdapter && db && state.adapter !== db) || state.date !== targetDate) {
     if (targetDate === today) {
       state.hydrated = false;
     }
@@ -596,6 +627,38 @@ export function syncUsageToBudgetLedger({ dateKey, apiKey, costUsd = 0, sessionI
     win.push({ ts: now, costUsd: cost });
     state.costWindows.set(scopeKey, win.filter((e) => now - e.ts < WINDOW_MS));
   }
+}
+
+export function syncUsageToBudgetLedger({ dateKey, apiKey, costUsd = 0, sessionId = null, adapter = null, budgetReservationId = null }) {
+  const state = getState();
+  const today = getLocalDateKey();
+  const targetDate = dateKey || today;
+  const cost = Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0;
+  const db = adapter || state.adapter;
+  const isExternalAdapter = Boolean(adapter);
+
+  if (db && (cost > 0 || (isExternalAdapter && budgetReservationId))) {
+    ensureBudgetTables(db);
+    runImmediateTx(db, () => {
+      syncUsageToBudgetLedgerInTx(db, {
+        dateKey: targetDate,
+        apiKey,
+        costUsd: cost,
+        sessionId,
+        isExternalAdapter,
+        budgetReservationId,
+      });
+    });
+  }
+
+  finalizeUsageBudgetSync(db, {
+    dateKey: targetDate,
+    apiKey,
+    costUsd: cost,
+    sessionId,
+    isExternalAdapter,
+    budgetReservationId,
+  });
 }
 
 function checkLayerCap({ layer, limit, spent, pending, estimatedCost, isVerify, reservePct }) {
@@ -1107,6 +1170,26 @@ export function checkRunawayGuard({
   }
 
   return { tripped: false, scopeKey };
+}
+
+export function rollbackRunawayGuardSample({ apiKey = null, sessionId = null, body = null } = {}) {
+  const state = getState();
+  const scopeKey = sessionId || normalizeApiKeyId(apiKey);
+  const win = state.rpmWindows.get(scopeKey);
+  if (Array.isArray(win) && win.length > 0) {
+    win.pop();
+    if (win.length === 0) state.rpmWindows.delete(scopeKey);
+    else state.rpmWindows.set(scopeKey, win);
+  }
+  if (body) {
+    const rawSig = extractTrailingToolErrorSignature(body);
+    const sig = rawSig == null ? "" : String(rawSig).trim();
+    const streak = sig ? state.errorStreaks.get(scopeKey) : null;
+    if (streak && streak.signature === sig) {
+      if (streak.consecutive <= 1) state.errorStreaks.delete(scopeKey);
+      else state.errorStreaks.set(scopeKey, { ...streak, consecutive: streak.consecutive - 1 });
+    }
+  }
 }
 
 export function getAtomicBudgetSnapshot() {

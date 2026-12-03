@@ -553,56 +553,26 @@ function normalizeMemoryOperation(operation) {
   throw makeHttpError(400, "Invalid operation: must be add, replace, or remove");
 }
 
-function writeJsonAtomic0600(filePath, data) {
+function writeTextAtomic0600(filePath, text) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(
     dir,
     `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`
   );
-  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+  fs.writeFileSync(tmpPath, text, { encoding: "utf8", mode: 0o600 });
   fs.chmodSync(tmpPath, 0o600);
   fs.renameSync(tmpPath, filePath);
 }
 
-function readPendingProposals(pendingPath) {
-  try {
-    if (!fs.existsSync(pendingPath)) return [];
-    const parsed = JSON.parse(fs.readFileSync(pendingPath, "utf8"));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+function writeJsonAtomic0600(filePath, data) {
+  writeTextAtomic0600(filePath, `${JSON.stringify(data, null, 2)}\n`);
 }
 
-export function listPendingMemory(env = process.env) {
-  const paths = resolveHarnessPaths(env);
-  const pendingPath = path.join(paths.routerDataDir, "memory-pending.json");
-  const proposals = readPendingProposals(pendingPath);
-  return {
-    pendingPath,
-    count: proposals.length,
-    proposals,
-  };
-}
-
-export function proposeBoundedMemoryWrite(
-  { target, operation, content = "", oldSubstring = "" } = {},
-  env = process.env
-) {
+function applyBoundedMemoryOperation({ target, operation, content = "", oldSubstring = "" }, current = "") {
   const normalizedTarget = normalizeMemoryTarget(target);
   const normalizedOp = normalizeMemoryOperation(operation);
   const cap = MEMORY_CAPS[normalizedTarget];
-
-  const paths = resolveHarnessPaths(env);
-  const targetPath = path.join(paths.hermesRoot, "memories", normalizedTarget);
-  let current = "";
-  try {
-    if (fs.existsSync(targetPath)) {
-      current = fs.readFileSync(targetPath, "utf8");
-    }
-  } catch {}
-
   const cleanContent = redactSecrets(String(content || "")).trim();
   const cleanOld = String(oldSubstring || "").trim();
   let projected = current;
@@ -634,26 +604,73 @@ export function proposeBoundedMemoryWrite(
     projected = current.replace(needle, "").replace(/\n*§\s*§\n*/g, "\n§\n").trim();
   }
 
-  if (projected.length > cap) {
+  const safeProjected = redactSecrets(projected);
+  if (safeProjected.length > cap) {
     throw makeHttpError(
       422,
-      `Projected ${normalizedTarget} length (${projected.length}) exceeds cap (${cap})`
+      `Projected ${normalizedTarget} length (${safeProjected.length}) exceeds cap (${cap})`
     );
   }
 
+  return {
+    normalizedTarget,
+    normalizedOp,
+    cap,
+    cleanContent,
+    cleanOld,
+    projected: safeProjected,
+  };
+}
+
+function readPendingProposals(pendingPath) {
+  try {
+    if (!fs.existsSync(pendingPath)) return [];
+    const parsed = JSON.parse(fs.readFileSync(pendingPath, "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function listPendingMemory(env = process.env) {
+  const paths = resolveHarnessPaths(env);
+  const pendingPath = path.join(paths.routerDataDir, "memory-pending.json");
+  const proposals = readPendingProposals(pendingPath);
+  return {
+    pendingPath,
+    count: proposals.length,
+    proposals,
+  };
+}
+
+export function proposeBoundedMemoryWrite(
+  { target, operation, content = "", oldSubstring = "" } = {},
+  env = process.env
+) {
+  const normalizedTarget = normalizeMemoryTarget(target);
+  const paths = resolveHarnessPaths(env);
+  const targetPath = path.join(paths.hermesRoot, "memories", normalizedTarget);
+  let current = "";
+  try {
+    if (fs.existsSync(targetPath)) {
+      current = fs.readFileSync(targetPath, "utf8");
+    }
+  } catch {}
+
+  const applied = applyBoundedMemoryOperation({ target: normalizedTarget, operation, content, oldSubstring }, current);
   const pendingPath = path.join(paths.routerDataDir, "memory-pending.json");
   const proposals = readPendingProposals(pendingPath);
   const proposal = {
     id: crypto.randomUUID(),
     ts: new Date().toISOString(),
     status: "pending",
-    target: normalizedTarget,
-    operation: normalizedOp,
-    content: normalizedOp === "remove" ? "" : cleanContent,
-    oldSubstring: cleanOld,
+    target: applied.normalizedTarget,
+    operation: applied.normalizedOp,
+    content: applied.normalizedOp === "remove" ? "" : applied.cleanContent,
+    oldSubstring: applied.cleanOld,
     currentChars: current.length,
-    projectedChars: projected.length,
-    cap,
+    projectedChars: applied.projected.length,
+    cap: applied.cap,
   };
   proposals.push(proposal);
   writeJsonAtomic0600(pendingPath, proposals);
@@ -663,5 +680,84 @@ export function proposeBoundedMemoryWrite(
     pendingPath,
     pendingCount: proposals.length,
     proposal,
+  };
+}
+
+export function approvePendingMemory(proposalId, env = process.env) {
+  const id = String(proposalId || "").trim();
+  if (!id) {
+    throw makeHttpError(400, "proposalId is required");
+  }
+
+  const paths = resolveHarnessPaths(env);
+  const pendingPath = path.join(paths.routerDataDir, "memory-pending.json");
+  const proposals = readPendingProposals(pendingPath);
+  const idx = proposals.findIndex((p) => p && String(p.id) === id);
+  if (idx === -1) {
+    throw makeHttpError(404, `Pending memory proposal not found: ${id}`);
+  }
+
+  const proposal = proposals[idx];
+  const normalizedTarget = normalizeMemoryTarget(proposal.target);
+  const targetPath = path.join(paths.hermesRoot, "memories", normalizedTarget);
+  let current = "";
+  try {
+    if (fs.existsSync(targetPath)) {
+      current = fs.readFileSync(targetPath, "utf8");
+    }
+  } catch {}
+
+  const applied = applyBoundedMemoryOperation(
+    {
+      target: normalizedTarget,
+      operation: proposal.operation,
+      content: proposal.content || "",
+      oldSubstring: proposal.oldSubstring || "",
+    },
+    current
+  );
+
+  writeTextAtomic0600(targetPath, applied.projected);
+  proposals.splice(idx, 1);
+  writeJsonAtomic0600(pendingPath, proposals);
+
+  return {
+    ok: true,
+    action: "approved",
+    proposalId: proposal.id,
+    target: applied.normalizedTarget,
+    targetPath,
+    chars: applied.projected.length,
+    cap: applied.cap,
+    pendingCount: proposals.length,
+    approvedAt: new Date().toISOString(),
+  };
+}
+
+export function rejectPendingMemory(proposalId, { reason = "" } = {}, env = process.env) {
+  const id = String(proposalId || "").trim();
+  if (!id) {
+    throw makeHttpError(400, "proposalId is required");
+  }
+
+  const paths = resolveHarnessPaths(env);
+  const pendingPath = path.join(paths.routerDataDir, "memory-pending.json");
+  const proposals = readPendingProposals(pendingPath);
+  const idx = proposals.findIndex((p) => p && String(p.id) === id);
+  if (idx === -1) {
+    throw makeHttpError(404, `Pending memory proposal not found: ${id}`);
+  }
+
+  const [removed] = proposals.splice(idx, 1);
+  writeJsonAtomic0600(pendingPath, proposals);
+
+  return {
+    ok: true,
+    action: "rejected",
+    proposalId: removed.id,
+    target: removed.target,
+    reason: redactSecrets(String(reason || "")).trim().slice(0, 512),
+    rejectedAt: new Date().toISOString(),
+    pendingCount: proposals.length,
   };
 }

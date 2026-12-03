@@ -9,6 +9,107 @@ import { createRequestLogger } from "../utils/requestLogger.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
 import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
+
+function truncateHistoricalText(value, limit = 3000) {
+  if (typeof value !== "string" || value.length <= limit) return value;
+  const head = Math.floor(limit * 0.65);
+  const tail = Math.floor(limit * 0.25);
+  return `${value.slice(0, head)}\n...[truncated]...\n${value.slice(-tail)}`;
+}
+
+export function compactBodyFor413Retry(body) {
+  if (!body || typeof body !== "object") return false;
+  let mutated = false;
+
+  if (Array.isArray(body.messages)) {
+    const keepCutoff = Math.max(0, body.messages.length - 2);
+    for (let i = 0; i < keepCutoff; i++) {
+      const msg = body.messages[i];
+      if (!msg || typeof msg !== "object") continue;
+      if (typeof msg.content === "string") {
+        if (msg.content.length > 3000 && (msg.role === "tool" || msg.content.length > 3000)) {
+          msg.content = truncateHistoricalText(msg.content, 3000);
+          mutated = true;
+        }
+      } else if (Array.isArray(msg.content)) {
+        for (let j = 0; j < msg.content.length; j++) {
+          const block = msg.content[j];
+          if (!block || typeof block !== "object") continue;
+          if (block.type === "image_url" && typeof block.image_url?.url === "string" && block.image_url.url.startsWith("data:")) {
+            msg.content[j] = { type: "text", text: "[omitted historical image]" };
+            mutated = true;
+          } else if ((block.type === "image" || block.type === "document") && block.source?.type === "base64") {
+            msg.content[j] = { type: "text", text: `[omitted historical ${block.type}]` };
+            mutated = true;
+          } else if (block.type === "tool_result") {
+            if (typeof block.content === "string" && block.content.length > 3000) {
+              block.content = truncateHistoricalText(block.content, 3000);
+              mutated = true;
+            } else if (Array.isArray(block.content)) {
+              for (let k = 0; k < block.content.length; k++) {
+                const sub = block.content[k];
+                if (!sub || typeof sub !== "object") continue;
+                if ((sub.type === "image" || sub.type === "document") && sub.source?.type === "base64") {
+                  block.content[k] = { type: "text", text: `[omitted historical ${sub.type}]` };
+                  mutated = true;
+                } else if (sub.type === "text" && typeof sub.text === "string" && sub.text.length > 3000) {
+                  sub.text = truncateHistoricalText(sub.text, 3000);
+                  mutated = true;
+                }
+              }
+            }
+          } else if (block.type === "text" && typeof block.text === "string" && block.text.length > 3000) {
+            block.text = truncateHistoricalText(block.text, 3000);
+            mutated = true;
+          }
+        }
+      }
+    }
+    if (!mutated && body.messages.length > 4) {
+      body.messages.splice(1, body.messages.length - 4);
+      mutated = true;
+    }
+  }
+
+  const contents = Array.isArray(body.contents)
+    ? body.contents
+    : (Array.isArray(body.request?.contents) ? body.request.contents : null);
+  if (contents) {
+    const keepCutoff = Math.max(0, contents.length - 2);
+    for (let i = 0; i < keepCutoff; i++) {
+      const parts = contents[i]?.parts;
+      if (!Array.isArray(parts)) continue;
+      for (let j = 0; j < parts.length; j++) {
+        const part = parts[j];
+        if (!part || typeof part !== "object") continue;
+        if (part.inlineData) {
+          parts[j] = { text: "[omitted historical media]" };
+          mutated = true;
+        } else if (typeof part.text === "string" && part.text.length > 3000) {
+          part.text = truncateHistoricalText(part.text, 3000);
+          mutated = true;
+        } else if (part.functionResponse?.response != null) {
+          if (typeof part.functionResponse.response === "string" && part.functionResponse.response.length > 3000) {
+            part.functionResponse.response = truncateHistoricalText(part.functionResponse.response, 3000);
+            mutated = true;
+          } else if (typeof part.functionResponse.response === "object") {
+            const serialized = JSON.stringify(part.functionResponse.response);
+            if (serialized.length > 3000) {
+              part.functionResponse.response = { result: truncateHistoricalText(serialized, 3000) };
+              mutated = true;
+            }
+          }
+        }
+      }
+    }
+    if (!mutated && contents.length > 4) {
+      contents.splice(1, contents.length - 4);
+      mutated = true;
+    }
+  }
+
+  return mutated;
+}
 import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
@@ -34,12 +135,15 @@ import {
   peekStreamForFilterInterruption,
 } from "../services/antigravityFilterBypass.js";
 import { reconstructStream } from "../services/emptyFailover.js";
-import { compressMessages, formatRtkLog } from "../rtk/index.js";
+import { compressMessages, formatRtkLog, pruneSupersededFileReads } from "../rtk/index.js";
+import { optimizeVisionPayload } from "../rtk/visionTileOptimizer.js";
+import { injectDejaVuHints } from "../rtk/dejaVuHint.js";
 import { compressWithHeadroom, formatHeadroomLog, formatHeadroomSizeLog, isHeadroomPhantomSavings } from "../rtk/headroom.js";
 import { compressWithPxpipe } from "../rtk/pxpipe.js";
 import { recordStageCompression, recordCacheRoiOutcome, shouldBypassStageForProvider } from "../rtk/cacheRoi.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { detectUnsupportedMediaBlocks, runCrossModalCoprocessor } from "../services/capacityAdapter.js";
+import { compactAtCleanBoundary } from "../services/cleanBoundaryCompact.js";
 import { injectDynamicTailSystemPrompt } from "../rtk/systemInject.js";
 import { consumeSteeringDirectives, formatOperatorSteeringBlock, peekSteeringDirectives } from "../services/runtimeSteering.js";
 import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
@@ -163,11 +267,9 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // shapes 1:1 — keep the post-translate pass there so those providers are
   // untouched (and a retry never re-compresses an already-compressed body).
   const rtkBypassed = shouldBypassStageForProvider(provider, "rtk");
-  const preTranslateRtk = provider === "cursor"
-    ? compressMessages(body, tokenSaverEnabled && rtkEnabled && !rtkBypassed)
-    : null;
-  const preTranslateRtkLine = formatRtkLog(preTranslateRtk);
-  if (preTranslateRtkLine) console.log(preTranslateRtkLine);
+  const surgicalPruneBypassed = shouldBypassStageForProvider(provider, "surgical-prune");
+  const surgicalPruneEnabled = tokenSaverEnabled && settings?.surgicalPruningEnabled === true && !surgicalPruneBypassed;
+  const rtkShouldRun = tokenSaverEnabled && rtkEnabled && !rtkBypassed;
 
   const clientRequestedStreaming = body.stream === true || sourceFormat === FORMATS.ANTIGRAVITY || sourceFormat === FORMATS.GEMINI || sourceFormat === FORMATS.GEMINI_CLI;
   const providerRequiresStreaming = PROVIDERS[provider]?.forceStream === true;
@@ -208,11 +310,32 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Expose raw client headers to translators/executors for session-id resolution
   if (credentials) credentials.rawHeaders = clientRawRequest?.headers || {};
 
+  let bodyCloned = false;
+  let preTranslateRtk = null;
+  if (provider === "cursor" && rtkShouldRun) {
+    body = structuredClone(body);
+    bodyCloned = true;
+    preTranslateRtk = compressMessages(body, true);
+    const preTranslateRtkLine = formatRtkLog(preTranslateRtk);
+    if (preTranslateRtkLine) console.log(preTranslateRtkLine);
+  }
+  let pruneStats = { prunedCount: 0, bytesSaved: 0, entries: [] };
+  if (surgicalPruneEnabled) {
+    if (!bodyCloned) {
+      body = structuredClone(body);
+      bodyCloned = true;
+    }
+    pruneStats = pruneSupersededFileReads(body, { enabled: true });
+  }
+
   // Auto-strip media blocks the model can't read (vision/audio/pdf) before translation.
   if (!passthrough) {
     const caps = getCapabilitiesForModel(provider, model);
     if (detectUnsupportedMediaBlocks(body, sourceFormat, caps).length > 0) {
-      body = structuredClone(body);
+      if (!bodyCloned) {
+        body = structuredClone(body);
+        bodyCloned = true;
+      }
       const coproc = await runCrossModalCoprocessor(body, { format: sourceFormat, targetCaps: caps, settings });
       if (coproc?.convertedCount > 0) {
         log?.debug?.("MODALITY", `virtual co-processor converted ${coproc.convertedCount} block(s) for ${provider}/${model}`);
@@ -315,6 +438,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   const activeRoiStages = [];
 
+  if (pruneStats?.prunedCount > 0 && pruneStats.bytesSaved > 0) {
+    const pruneTokensSaved = Math.round(pruneStats.bytesSaved / 4);
+    recordStageCompression({ provider, stage: "surgical-prune", tokensSaved: pruneTokensSaved });
+    activeRoiStages.push({ name: "surgical-prune", tokensSaved: pruneTokensSaved });
+  }
+
   // RTK: compress tool_result content. Skipped when already done pre-translate.
   const rtkStats = preTranslateRtk || compressMessages(translatedBody, tokenSaverEnabled && rtkEnabled && !rtkBypassed);
   if (rtkStats?.hits?.length) {
@@ -343,6 +472,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Token-saver flags accumulator for the single "⚙" log line below.
   const xf = [];
 
+  if (pruneStats?.prunedCount > 0) xf.push(`PRUNE:${pruneStats.prunedCount}`);
   if (rtkStats?.hits?.length) xf.push(`RTK:${rtkStats.hits.length}`);
 
   // REA allow: strip built-in security-policy paragraphs, then inject REA guidance for every client.
@@ -387,9 +517,41 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     try { onPxpipeEvent?.({ provider, model, ...pxpipeSummary }); } catch { /* stats must not break requests */ }
   }
 
+  if (tokenSaverEnabled && settings?.dejaVuHintsEnabled !== false && settings?.dejaVuHintEnabled !== false) {
+    try {
+      const dejaVuRes = injectDejaVuHints(translatedBody);
+      if (dejaVuRes?.injectedCount > 0) xf.push(`DEJAVU:${dejaVuRes.injectedCount}`);
+    } catch {}
+  }
+
+  if (tokenSaverEnabled && settings?.visionTileOptimizerEnabled !== false) {
+    try {
+      const visionRes = await optimizeVisionPayload(translatedBody, {
+        provider,
+        maxDimension: settings?.visionMaxDimension,
+      });
+      if ((visionRes?.imagesInspected || 0) + (visionRes?.cacheHits || 0) > 0) {
+        xf.push(`VISION:${visionRes.cacheHits}c/${visionRes.imagesInspected}i`);
+      }
+    } catch {}
+  }
+
+  let cleanCompacted = false;
+  if (tokenSaverEnabled && settings?.cleanBoundaryCompaction === true) {
+    const capsForClean = getCapabilitiesForModel(provider, model);
+    const cleanResult = compactAtCleanBoundary(translatedBody, capsForClean?.contextWindow || 200000);
+    if (cleanResult.compacted) {
+      translatedBody = cleanResult.body;
+      cleanCompacted = true;
+      xf.push("CLEANCOMPACT");
+    }
+  }
+
   // Pin cache breakpoints to the final body — every saver above can reshape
   // system/tools/messages, and a stale anchor costs a full prefix rewrite.
-  if (passthrough && clientTool === "claude") anchorClaudeCache(translatedBody);
+  if ((passthrough && clientTool === "claude") || (cleanCompacted && finalFormat === FORMATS.CLAUDE)) {
+    anchorClaudeCache(translatedBody);
+  }
 
   const steeringSessionId = sessionId || sessionSeed;
   const pendingSteering = steeringSessionId ? peekSteeringDirectives(steeringSessionId) : [];
@@ -410,28 +572,33 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const msgCount = translatedBody.messages?.length || translatedBody.input?.length || translatedBody.contents?.length || translatedBody.request?.contents?.length || 0;
   log?.debug?.("REQUEST", `${provider.toUpperCase()} | ${model} | ${msgCount} msgs`);
 
+  let detachExternalSignal = () => {};
   const streamController = createStreamController({
     onDisconnect: (reason) => {
+      detachExternalSignal();
       trackPendingRequest(model, provider, connectionId, false);
       if (onDisconnect) onDisconnect(reason);
     },
-    onError: () => trackPendingRequest(model, provider, connectionId, false),
+    onError: () => {
+      detachExternalSignal();
+      trackPendingRequest(model, provider, connectionId, false);
+    },
     log, provider, model, reqTag
   });
+  const onExternalAbort = () => {
+    streamController.abort?.();
+    streamController.handleError(new Error("Request aborted"));
+  };
+  detachExternalSignal = () => {
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+  };
   if (externalSignal) {
     if (externalSignal.aborted) {
       streamController.abort?.();
       streamController.handleError(new Error("Request aborted"));
       return createErrorResult(499, "Request aborted");
     }
-    externalSignal.addEventListener(
-      "abort",
-      () => {
-        streamController.abort?.();
-        streamController.handleError(new Error("Request aborted"));
-      },
-      { once: true }
-    );
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
   }
 
   const proxyOptions = {
@@ -473,6 +640,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // Execute request
   let providerResponse, providerUrl, providerHeaders, finalBody;
+  let upstreamTtfbMs = null;
   // Most executors return their registry format. Cursor AgentService is an
   // exception: it is decoded by the executor into OpenAI-compatible output.
   let providerResponseFormat = targetFormat;
@@ -494,6 +662,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     providerHeaders = result.headers;
     finalBody = result.transformedBody;
     providerResponseFormat = result.responseFormat || targetFormat;
+    upstreamTtfbMs = Number.isFinite(result.upstreamTtfbMs) ? result.upstreamTtfbMs : null;
     const renamedToolNames = takeRenamedToolNames(translatedBody);
     if (renamedToolNames?.size) {
       toolNameMap = new Map([...(toolNameMap || []), ...renamedToolNames]);
@@ -514,6 +683,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }, { clientRawRequest })).catch(() => { });
 
     if (error.name === "AbortError") {
+      detachExternalSignal();
       streamController.handleError(error);
       return createErrorResult(499, "Request aborted");
     }
@@ -521,7 +691,38 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     if (log?.errorLine) {
       log.errorLine(reqTag, "✗", `ERROR 502 · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`);
     }
+    detachExternalSignal();
+    streamController.handleComplete();
     return createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg);
+  }
+
+  if (providerResponse?.status === 413 && translatedBody && typeof translatedBody === "object") {
+    if (compactBodyFor413Retry(translatedBody)) {
+      await providerResponse.body?.cancel?.().catch(() => {});
+      try {
+        const retryResult = await executor.execute({
+          model,
+          body: translatedBody,
+          stream,
+          credentials,
+          providerSessionId: sessionSeed,
+          clientTool,
+          signal: streamController.signal,
+          log,
+          proxyOptions,
+          providerOverrides,
+        });
+        providerResponse = retryResult.response;
+        providerUrl = retryResult.url;
+        providerHeaders = retryResult.headers;
+        finalBody = retryResult.transformedBody;
+        providerResponseFormat = retryResult.responseFormat || targetFormat;
+        if (Number.isFinite(retryResult.upstreamTtfbMs)) upstreamTtfbMs = retryResult.upstreamTtfbMs;
+        reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
+      } catch (retryError) {
+        log?.warn?.("413_RETRY", `${provider.toUpperCase()} | retry after compaction failed: ${retryError.message}`);
+      }
+    }
   }
 
   let skipForbiddenRefresh = false;
@@ -602,7 +803,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
     filterBypassRetried = true;
     const retryBody = applyFilterBypassDirective(translatedBody, finalFormat);
-    if (passthrough && clientTool === "claude") anchorClaudeCache(retryBody);
+    if ((passthrough && clientTool === "claude") || (cleanCompacted && finalFormat === FORMATS.CLAUDE)) anchorClaudeCache(retryBody);
     if (log?.line) log.line(reqTag, "🔄", `FILTER-BYPASS · ${provider}/${model}`);
     else log?.warn?.("FILTER-BYPASS", `Retrying interrupted request for ${provider}/${model}`);
     try {
@@ -624,6 +825,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         providerHeaders = retryResult.headers;
         finalBody = retryResult.transformedBody;
         providerResponseFormat = retryResult.responseFormat || targetFormat;
+        if (Number.isFinite(retryResult.upstreamTtfbMs)) upstreamTtfbMs = retryResult.upstreamTtfbMs;
         const renamedRetryTools = takeRenamedToolNames(retryBody);
         if (renamedRetryTools?.size) {
           toolNameMap = new Map([...(toolNameMap || []), ...renamedRetryTools]);
@@ -675,6 +877,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
       }
       reqLogger.logError(new Error(message), finalBody || translatedBody);
+      detachExternalSignal();
+      streamController.handleComplete();
       return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
     }
   }
@@ -692,8 +896,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const recordRoiFromUsage = (usage) => {
     if (!usage || activeRoiStages.length === 0) return;
     const cacheCreation = usage.cache_creation_input_tokens || 0;
-    const cacheRead = usage.cached_tokens ?? usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? 0;
-    const cacheMissPenaltyUsd = cacheCreation > 0 && cacheRead === 0 && hasPriorAssistantTurn ? cacheCreation * 0.00000375 : 0;
+    const cacheMissPenaltyUsd = cacheCreation > 0 && hasPriorAssistantTurn ? cacheCreation * 0.00000375 : 0;
     for (const stage of activeRoiStages) {
       recordCacheRoiOutcome({
         provider,
@@ -734,6 +937,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     const result = await renderForced(providerResponse, providerResponseFormat, finalBody);
     if (result) {
       const finalResult = await maybeRetryJsonResult(result, renderForced);
+      detachExternalSignal();
       streamController.handleComplete();
       return finalResult;
     }
@@ -743,39 +947,80 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     const renderNonStream = (res, fmt, nextFinalBody, nextRawReq = sharedCtx.clientRawRequest) => handleNonStreamingResponse({ ...sharedCtx, clientRawRequest: nextRawReq, finalBody: nextFinalBody, providerResponse: res, sourceFormat, targetFormat: fmt, reqLogger, toolNameMap, customToolNames, trackDone, appendLog });
     const result = await renderNonStream(providerResponse, providerResponseFormat, finalBody);
     const finalResult = await maybeRetryJsonResult(result, renderNonStream);
+    detachExternalSignal();
     streamController.handleComplete();
     return finalResult;
   }
 
   const { onStreamComplete: baseOnStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
   const onStreamComplete = (contentObj, usage, ttftAt) => {
+    detachExternalSignal();
     recordRoiFromUsage(usage);
     return baseOnStreamComplete(contentObj, usage, ttftAt);
   };
   const streamResult = await handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, credentials });
+  const withTtfb = (res) => (
+    res && Number.isFinite(upstreamTtfbMs) && res.upstreamTtfbMs === undefined
+      ? { ...res, upstreamTtfbMs }
+      : res
+  );
   if (!antigravityFilterBypassEnabled || filterBypassRetried || !streamResult?.success || !streamResult.response?.body) {
-    return streamResult;
+    if (!streamResult?.success) {
+      detachExternalSignal();
+      streamController.handleComplete();
+    }
+    return withTtfb(streamResult);
   }
 
-  const peeked = await peekStreamForFilterInterruption(streamResult.response.body);
+  const peeked = await peekStreamForFilterInterruption(streamResult.response.body, { signal: streamController.signal });
+  if (peeked.aborted || externalSignal?.aborted) {
+    peeked.pendingRead?.catch?.(() => {});
+    peeked.reader?.cancel?.(externalSignal?.reason)?.catch?.(() => {});
+    detachExternalSignal();
+    streamController.handleError(new Error("Request aborted"));
+    return createErrorResult(499, "Request aborted");
+  }
   if (!peeked.interrupted) {
-    return {
+    return withTtfb({
       ...streamResult,
       response: new Response(reconstructStream(peeked.head, peeked.reader, peeked.pendingRead), {
         status: streamResult.response.status,
         headers: streamResult.response.headers,
       }),
-    };
+    });
   }
 
+  detachExternalSignal();
+  streamController.handleComplete();
+
+  let detachRetryExternalSignal = () => {};
   const retryStreamController = createStreamController({
     onDisconnect: (reason) => {
+      detachRetryExternalSignal();
       trackDone();
       if (onDisconnect) onDisconnect(reason);
     },
-    onError: () => trackDone(),
+    onError: () => {
+      detachRetryExternalSignal();
+      trackDone();
+    },
     log, provider, model, reqTag,
   });
+  const onRetryExternalAbort = () => {
+    retryStreamController.abort?.();
+    retryStreamController.handleError(new Error("Request aborted"));
+  };
+  detachRetryExternalSignal = () => {
+    if (externalSignal) externalSignal.removeEventListener("abort", onRetryExternalAbort);
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      retryStreamController.abort?.();
+      retryStreamController.handleError(new Error("Request aborted"));
+    } else {
+      externalSignal.addEventListener("abort", onRetryExternalAbort, { once: true });
+    }
+  }
   const retryExec = await executeFilterBypassRetry(retryStreamController.signal);
   if (retryExec?.response?.ok) {
     peeked.reader.cancel().catch(() => {});
@@ -788,10 +1033,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     };
     const { onStreamComplete: baseRetryComplete, streamDetailId: retryDetailId } = buildOnStreamComplete(retryCtx);
     const retryComplete = (contentObj, usage, ttftAt) => {
+      detachRetryExternalSignal();
       recordRoiFromUsage(usage);
       return baseRetryComplete(contentObj, usage, ttftAt);
     };
-    return handleStreamingResponse({
+    const retryRes = await handleStreamingResponse({
       ...retryCtx,
       providerResponse: retryExec.response,
       sourceFormat,
@@ -805,8 +1051,15 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       streamDetailId: retryDetailId,
       credentials,
     });
+    if (!retryRes?.success) {
+      detachRetryExternalSignal();
+      retryStreamController.handleComplete();
+    }
+    return retryRes;
   }
 
+  detachRetryExternalSignal();
+  retryStreamController.handleComplete();
   const replayBody = new ReadableStream({
     start(controller) {
       for (const chunk of peeked.head) controller.enqueue(chunk);

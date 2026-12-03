@@ -1,4 +1,4 @@
-import { loadState, generateShortId } from "../shared/state.js";
+import { loadState, generateShortId, assertExternalAccessHardened } from "../shared/state.js";
 import { startFunnel, stopFunnel, isTailscaleRunning, isTailscaleRunningStrict, isTailscaleLoggedIn, isTailscaleLoggedInStrict, startLogin, startDaemonWithPassword, provisionCert } from "./tailscale.js";
 import { waitForHealth } from "./healthCheck.js";
 import { HEALTH_CHECK } from "./config.js";
@@ -22,6 +22,8 @@ function throwIfCancelled(token) {
 }
 
 export async function enableTailscale(localPort = 20128) {
+  const settings = await getSettings();
+  assertExternalAccessHardened(settings, "Tailscale funnel");
   console.log(`[Tailscale] enable start (port=${localPort})`);
   svc.cancelToken = { cancelled: false };
   svc.activeLocalPort = localPort;

@@ -72,7 +72,7 @@ export default function MemoryCuratorPanel({ refreshNonce = 0, onBanner, onOverv
 
   const runCuratorPost = useCallback(
     async (payload, successMsg) => {
-      const key = `${payload.action}:${payload.assetId || payload.opId || ""}`;
+      const key = `${payload.action}:${payload.assetId || payload.opId || payload.proposalId || ""}`;
       setMutatingKey(key);
       try {
         const res = await fetch("/api/native-knowledge", {
@@ -132,6 +132,20 @@ export default function MemoryCuratorPanel({ refreshNonce = 0, onBanner, onOverv
     runCuratorPost(
       { action: "curator.rollback", opId: entry.opId },
       `Rolled back operation ${entry.opId}`
+    );
+  };
+
+  const handleApproveMemory = (proposal) => {
+    runCuratorPost(
+      { action: "memory.approvePending", proposalId: proposal.id },
+      `Approved memory write to ${proposal.target}`
+    );
+  };
+
+  const handleRejectMemory = (proposal) => {
+    runCuratorPost(
+      { action: "memory.rejectPending", proposalId: proposal.id },
+      `Rejected memory proposal for ${proposal.target}`
     );
   };
 
@@ -316,28 +330,51 @@ export default function MemoryCuratorPanel({ refreshNonce = 0, onBanner, onOverv
             </div>
           ) : (
             <div className="divide-y divide-border-subtle">
-              {proposals.map((p) => (
-                <div key={p.id} className="p-3.5 space-y-1.5 min-w-0">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <Badge variant="info" size="sm">{p.target}</Badge>
-                      <Badge variant="default" size="sm">{p.operation}</Badge>
-                      <Badge variant="warning" size="sm">{p.status || "pending"}</Badge>
+              {proposals.map((p) => {
+                const approveMemKey = `memory.approvePending:${p.id}`;
+                const rejectMemKey = `memory.rejectPending:${p.id}`;
+                const isMutatingMem = mutatingKey === approveMemKey || mutatingKey === rejectMemKey;
+                return (
+                  <div key={p.id} className="p-3.5 space-y-1.5 min-w-0">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <Badge variant="info" size="sm">{p.target}</Badge>
+                        <Badge variant="default" size="sm">{p.operation}</Badge>
+                        <Badge variant="warning" size="sm">{p.status || "pending"}</Badge>
+                      </div>
+                      <span className="text-[11px] font-mono text-text-muted tabular-nums">
+                        {p.currentChars} &rarr; {p.projectedChars}/{p.cap} chars
+                      </span>
                     </div>
-                    <span className="text-[11px] font-mono text-text-muted tabular-nums">
-                      {p.currentChars} &rarr; {p.projectedChars}/{p.cap} chars
-                    </span>
+                    {(p.content || p.oldSubstring) && (
+                      <pre className="p-2 rounded-lg bg-bg border border-border-subtle text-[11px] font-mono text-text-main whitespace-pre-wrap break-words">
+                        {p.content || p.oldSubstring}
+                      </pre>
+                    )}
+                    <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
+                      <span className="text-[10px] font-mono text-text-muted">{p.ts || ""}</span>
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isMutatingMem}
+                          onClick={() => handleApproveMemory(p)}
+                          className="px-2.5 py-1 rounded-lg bg-primary text-white text-[11px] font-medium hover:bg-primary/90 cursor-pointer disabled:opacity-50"
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isMutatingMem}
+                          onClick={() => handleRejectMemory(p)}
+                          className="px-2.5 py-1 rounded-lg border border-red-500/40 text-red-600 dark:text-red-400 hover:bg-red-500/10 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    </div>
                   </div>
-                  {(p.content || p.oldSubstring) && (
-                    <pre className="p-2 rounded-lg bg-bg border border-border-subtle text-[11px] font-mono text-text-main whitespace-pre-wrap break-words">
-                      {p.content || p.oldSubstring}
-                    </pre>
-                  )}
-                  {p.ts && (
-                    <div className="text-[10px] font-mono text-text-muted">{p.ts}</div>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </Card>

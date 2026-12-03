@@ -183,6 +183,15 @@ describe("P0-2 edge secret redactor", () => {
     expect(redactedJson).not.toContain(opaqueAt);
     expect(redactedJson).not.toContain(opaqueRt2);
     expect(redactedJson).toContain('"ok":"keep"');
+
+    const tgSecret = j("AAH", "1234567890", "abcdefghij", "klmnopqrst", "uvwxyz12");
+    const tgToken = `123456789:${tgSecret}`;
+    const tgUrl = `https://api.telegram.org/bot${tgToken}/getUpdates`;
+    const redactedTgUrl = redactSecretText(tgUrl);
+    expect(redactedTgUrl).toBe("https://api.telegram.org/bot[REDACTED]/getUpdates");
+    expect(redactedTgUrl).not.toContain(tgSecret);
+    const redactedTgBare = redactSecretText(`token=${tgToken} bare ${tgToken}`);
+    expect(redactedTgBare).not.toContain(tgSecret);
   });
 
   it("redacts secrets across all requestLogger stages written to temp cwd/logs", async () => {

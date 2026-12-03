@@ -276,6 +276,7 @@ describe("/api/native-hooks", () => {
       securityEnabled: 1,
       missingTimeout: 2,
       missingScript: 1,
+      dryRun: 0,
     });
 
     const secHook = body.hooks.find((h) => h.source === "claude" && h.event === "PreToolUse");
@@ -646,6 +647,47 @@ describe("/api/native-hooks", () => {
         })
       );
       assert.equal(toggleRes.status, 404);
+
+      const dryRunSingleRes = await POST(
+        makeTrustedHttpsRequest("/api/native-hooks", {
+          method: "POST",
+          headers: {
+            origin: ADMIN_ORIGIN,
+            cookie: `auth_token=${validSessionCookie}`,
+            "content-type": "application/json",
+          },
+          body: { id: shellGuard.id, dryRun: true },
+        })
+      );
+      assert.equal(dryRunSingleRes.status, 404);
+
+      const claudeHook = body.hooks.find((h) => h.source === "claude" && h.toggleable !== false);
+      const dryRunBatchRes = await POST(
+        makeTrustedHttpsRequest("/api/native-hooks", {
+          method: "POST",
+          headers: {
+            origin: ADMIN_ORIGIN,
+            cookie: `auth_token=${validSessionCookie}`,
+            "content-type": "application/json",
+          },
+          body: { ids: [claudeHook.id, shellGuard.id, gatewayHook.id], dryRun: true },
+        })
+      );
+      assert.equal(dryRunBatchRes.status, 200);
+      const dryRunBatchBody = await dryRunBatchRes.json();
+      assert.equal(dryRunBatchBody.updated.length, 1);
+      assert.equal(dryRunBatchBody.updated[0].id, claudeHook.id);
+      assert.deepEqual(dryRunBatchBody.notFound, [shellGuard.id, gatewayHook.id]);
+
+      const afterRes = await GET(
+        makeTrustedHttpsRequest("/api/native-hooks", {
+          headers: { cookie: `auth_token=${validSessionCookie}` },
+        })
+      );
+      const afterBody = await afterRes.json();
+      assert.equal(afterBody.summary.dryRun, 1);
+      assert.equal(afterBody.hooks.find((h) => h.id === shellGuard.id).dryRun, false);
+
       assert.equal(fs.readFileSync(configPath, "utf8"), configYaml);
       assert.equal(fs.readFileSync(hookYamlPath, "utf8"), hookYaml);
     } finally {

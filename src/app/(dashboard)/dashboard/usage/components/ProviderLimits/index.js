@@ -28,6 +28,7 @@ import {
   reconcileConnectionsPage,
   getQuotaCache,
   setQuotaCache,
+  buildBurnRateForecast,
   QUOTA_CACHE_KEY,
   REFRESH_INTERVAL_MS,
   CLAUDE_REFRESH_INTERVAL_MS,
@@ -232,6 +233,10 @@ export default function ProviderLimits() {
   const [showEditModal, setShowEditModal] = useState(false);
   const [selectedConnection, setSelectedConnection] = useState(null);
   const [proxyPools, setProxyPools] = useState([]);
+  const [burnRateStats, setBurnRateStats] = useState(null);
+  const [parkedSessions, setParkedSessions] = useState([]);
+  const [parkBusy, setParkBusy] = useState(false);
+  const [parkError, setParkError] = useState("");
   // Initialize providerFilter from URL ?provider= param so the page
   // can be bookmarked / deep-linked to a specific provider (#4217).
   const [providerFilter, _setProviderFilter] = useState(
@@ -319,7 +324,7 @@ export default function ProviderLimits() {
         return [];
       }
     },
-    [accountFilter, expiringFirst, page, pageSize, providerFilter],
+    [accountFilter, page, pageSize, providerFilter],
   );
 
   // Fetch quota for a specific connection
@@ -581,6 +586,20 @@ export default function ProviderLimits() {
     };
   }, []);
 
+  const fetchBurnRateStats = useCallback(async () => {
+    try {
+      const res = await fetch("/api/usage/stats?period=24h", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (data && typeof data === "object") {
+        setBurnRateStats({
+          burnRate15m: data.burnRate15m || null,
+          concurrency: data.concurrency || null,
+        });
+      }
+    } catch {}
+  }, []);
+
   const refreshAll = useCallback(async (force = false) => {
     if (refreshingAll) return;
 
@@ -604,11 +623,12 @@ export default function ProviderLimits() {
         filterQuotaStateByConnections(prev, visibleConnections),
       );
 
-      await Promise.all(
-        visibleConnections
+      await Promise.all([
+        fetchBurnRateStats(),
+        ...visibleConnections
           .filter(shouldFetch)
           .map((conn) => fetchQuota(conn.id, conn.provider)),
-      );
+      ]);
 
       setLastUpdated(new Date());
     } catch (error) {
@@ -616,7 +636,85 @@ export default function ProviderLimits() {
     } finally {
       setRefreshingAll(false);
     }
-  }, [refreshingAll, fetchConnections, fetchQuota, page]);
+  }, [refreshingAll, fetchBurnRateStats, fetchConnections, fetchQuota, page]);
+
+  useEffect(() => {
+    fetchBurnRateStats();
+  }, [fetchBurnRateStats]);
+
+  const refreshParked = useCallback(async () => {
+    try {
+      const res = await fetch("/api/quota/park", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (Array.isArray(data?.sessions)) {
+        setParkedSessions(data.sessions);
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch("/api/quota/park", { cache: "no-store" });
+        if (!res.ok || cancelled) return;
+        const data = await res.json().catch(() => null);
+        if (!cancelled && Array.isArray(data?.sessions)) {
+          setParkedSessions(data.sessions);
+        }
+      } catch {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleParkReconcile = useCallback(async () => {
+    if (parkBusy) return;
+    setParkBusy(true);
+    setParkError("");
+    try {
+      const res = await fetch("/api/quota/park", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reconcile" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setParkError(data?.error || `Failed to reconcile parked sessions (${res.status})`);
+        return;
+      }
+      await refreshParked();
+    } catch (err) {
+      setParkError(err?.message || "Failed to reconcile parked sessions");
+    } finally {
+      setParkBusy(false);
+    }
+  }, [parkBusy, refreshParked]);
+
+  const handleParkClaim = useCallback(async (sessionId) => {
+    if (parkBusy || !sessionId) return;
+    setParkBusy(true);
+    setParkError("");
+    try {
+      const res = await fetch("/api/quota/park", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "claim", sessionId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setParkError(data?.error || `Failed to claim parked session (${res.status})`);
+        return;
+      }
+      await refreshParked();
+    } catch (err) {
+      setParkError(err?.message || "Failed to claim parked session");
+    } finally {
+      setParkBusy(false);
+    }
+  }, [parkBusy, refreshParked]);
 
   useEffect(() => {
     const initializeData = async () => {
@@ -910,6 +1008,17 @@ export default function ProviderLimits() {
     bulkSetActive(ids, true);
   };
 
+  const burnForecast = useMemo(
+    () =>
+      buildBurnRateForecast({
+        connections: sortedConnections,
+        quotaData,
+        burnRate15m: burnRateStats?.burnRate15m || null,
+        concurrency: burnRateStats?.concurrency || null,
+      }),
+    [sortedConnections, quotaData, burnRateStats],
+  );
+
   const selectedProviderLabel =
     providerFilter === "all" ? "All providers" : providerLabel(providerFilter);
   const hasEligibleConnections = totals.eligibleConnections > 0;
@@ -1201,6 +1310,100 @@ export default function ProviderLimits() {
         </div>
       )}
 
+      {burnForecast.activeConnections > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-black/10 bg-black/[0.02] px-3 py-2 text-xs dark:border-white/10 dark:bg-white/[0.03]">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="inline-flex items-center gap-1 font-medium text-text-primary">
+              <span className="material-symbols-outlined text-[15px] text-primary">speed</span>
+              15m Burn: {burnForecast.tokensPerMin.toLocaleString()} tok/min · {burnForecast.requestsPerMin} req/min
+            </span>
+            <span className="text-text-muted">
+              Safe parallel agents:{" "}
+              <strong className="text-text-primary">{burnForecast.recommendedMaxParallel}</strong>
+              {" "}({burnForecast.totalAvailableSlots} free slots)
+            </span>
+            {burnForecast.throttledConnections > 0 && (
+              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                {burnForecast.throttledConnections} throttled
+              </span>
+            )}
+          </div>
+          {burnForecast.earliestDepletionLabel && (
+            <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-semibold text-primary">
+              Earliest 5h ETA: ~{burnForecast.earliestDepletionLabel}
+            </span>
+          )}
+        </div>
+      )}
+
+      {parkedSessions.length > 0 && (
+        <div className="rounded-xl border border-black/10 bg-black/[0.02] px-3 py-2 text-xs dark:border-white/10 dark:bg-white/[0.03]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-medium text-text-primary">
+              <span className="material-symbols-outlined text-[15px] text-amber-500">pause_circle</span>
+              Parked Background Sessions ({parkedSessions.length})
+            </span>
+            <button
+              type="button"
+              onClick={handleParkReconcile}
+              disabled={parkBusy}
+              className="flex h-7 items-center gap-1 rounded-lg border border-black/10 px-2.5 text-xs text-text-primary transition-colors hover:bg-black/5 disabled:opacity-50 dark:border-white/10 dark:hover:bg-white/5"
+            >
+              <span className={`material-symbols-outlined text-[14px] ${parkBusy ? "animate-spin" : ""}`}>
+                sync
+              </span>
+              Reconcile
+            </button>
+          </div>
+          {parkError && (
+            <div role="alert" className="mt-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-500">
+              {parkError}
+            </div>
+          )}
+          <div className="mt-2 flex flex-col gap-1.5">
+            {parkedSessions.map((session) => {
+              const isReady = session.status === "ready_to_resume";
+              const isResumed = session.status === "resumed";
+              const statusClass = isReady
+                ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                : isResumed
+                  ? "bg-surface-2 text-text-muted"
+                  : "bg-amber-500/15 text-amber-600 dark:text-amber-400";
+              return (
+                <div
+                  key={session.sessionId}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-black/5 bg-surface/50 px-2.5 py-1.5 dark:border-white/5"
+                >
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="truncate font-mono text-[11px] font-medium text-text-primary">
+                      {session.sessionId}
+                    </span>
+                    {session.provider && (
+                      <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
+                        {providerLabel(session.provider)}
+                      </span>
+                    )}
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${statusClass}`}>
+                      {session.status}
+                    </span>
+                  </div>
+                  {!isResumed && (
+                    <button
+                      type="button"
+                      onClick={() => handleParkClaim(session.sessionId)}
+                      disabled={parkBusy}
+                      className="flex h-6 items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-2 text-[11px] font-medium text-primary transition-colors hover:bg-primary/20 disabled:opacity-50"
+                    >
+                      Claim
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {sortedConnections.map((conn) => {
           const quota = quotaData[conn.id];
@@ -1255,6 +1458,11 @@ export default function ProviderLimits() {
                       <h3 className="text-sm font-semibold text-text-primary truncate">
                         {providerLabel(conn.provider)}
                       </h3>
+                      {burnForecast.etaByConnection[conn.id]?.etaLabel && (
+                        <span className="inline-block mt-0.5 rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                          5h ETA ~{burnForecast.etaByConnection[conn.id].etaLabel}
+                        </span>
+                      )}
                       {getConnectionLabel(conn) ? (
                         <p className="text-xs text-text-muted truncate">
                           {getConnectionLabel(conn)}

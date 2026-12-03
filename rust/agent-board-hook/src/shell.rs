@@ -399,6 +399,11 @@ pub fn extract_tool_targets(payload: &JsonValue) -> (Vec<String>, Option<String>
         .unwrap_or_default()
         .trim()
         .to_string();
+    let normalized_tool = if tool_name.starts_with("mcp__") {
+        tool_name.rsplit("__").next().unwrap_or(tool_name.as_str())
+    } else {
+        tool_name.as_str()
+    };
     let tool_input = get_tool_input(payload);
     let cwd = payload
         .get("cwd")
@@ -406,6 +411,66 @@ pub fn extract_tool_targets(payload: &JsonValue) -> (Vec<String>, Option<String>
         .unwrap_or_default()
         .trim()
         .to_string();
+
+    if normalized_tool == "file_batch" {
+        let mut paths = Vec::new();
+        if let Some(ops) = tool_input
+            .and_then(|ti| ti.get("operations"))
+            .and_then(|v| v.as_array())
+        {
+            for op in ops {
+                if let Some(s) = op.get("path").and_then(|v| v.as_str()) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        paths.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        let deduped = dedup_preserve(paths);
+        let op_kind = if deduped.is_empty() {
+            None
+        } else {
+            Some("edit".to_string())
+        };
+        return (deduped, op_kind, tool_name);
+    }
+
+    if matches!(normalized_tool, "file_patch" | "file_insert") {
+        if let Some(ti) = tool_input {
+            if let Some(s) = ti.get("path").and_then(|v| v.as_str()) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return (
+                        vec![trimmed.to_string()],
+                        Some("edit".to_string()),
+                        tool_name,
+                    );
+                }
+            }
+        }
+        return (Vec::new(), None, tool_name);
+    }
+
+    if normalized_tool == "file_write" {
+        if let Some(ti) = tool_input {
+            if let Some(s) = ti.get("path").and_then(|v| v.as_str()) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return (
+                        vec![trimmed.to_string()],
+                        Some("write".to_string()),
+                        tool_name,
+                    );
+                }
+            }
+        }
+        return (Vec::new(), None, tool_name);
+    }
+
+    if normalized_tool == "file_read" {
+        return (Vec::new(), None, tool_name);
+    }
 
     if matches!(
         tool_name.as_str(),

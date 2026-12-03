@@ -1,7 +1,10 @@
 const inFlightByConnection = (globalThis._9routerAccountInFlight ??= new Map());
 const circuitByKey = (globalThis._9routerAccountCircuit ??= new Map());
 const aimdByConnection = (globalThis._9routerAccountAimd ??= new Map());
+const waitersByConnection = (globalThis._9routerAccountWaiters ??= new Map());
 const DEFAULT_MAX_CONCURRENT_PER_ACCOUNT = 6;
+const DEFAULT_ACCOUNT_SLOT_WAIT_MS = 20000;
+const DEFAULT_UNCONSUMED_SLOT_TIMEOUT_MS = 5000;
 const CIRCUIT_FAILURE_THRESHOLD = 3;
 const CIRCUIT_OPEN_MS = 30000;
 const AIMD_ALPHA = 0.3;
@@ -16,11 +19,23 @@ export function resolveAccountConcurrencyLimit(settings = null) {
   return parsed <= 0 ? 0 : parsed;
 }
 
+export function resolveAccountSlotWaitMs(settings = null) {
+  const raw = settings?.accountSlotWaitMs ?? process.env.ACCOUNT_SLOT_WAIT_MS;
+  if (raw === undefined || raw === null || raw === "") return DEFAULT_ACCOUNT_SLOT_WAIT_MS;
+  const parsed = Number.parseInt(String(raw), 10);
+  if (!Number.isFinite(parsed)) return DEFAULT_ACCOUNT_SLOT_WAIT_MS;
+  return parsed <= 0 ? 0 : parsed;
+}
+
 export function getActiveAccountCount(connectionId) {
   return inFlightByConnection.get(connectionId) || 0;
 }
 
 export function resetAccountConcurrency() {
+  for (const queue of [...waitersByConnection.values()]) {
+    for (const waiter of [...queue]) waiter.cancel?.();
+  }
+  waitersByConnection.clear();
   inFlightByConnection.clear();
   circuitByKey.clear();
   aimdByConnection.clear();
@@ -86,13 +101,36 @@ export function getAdaptiveConcurrencyStats() {
 }
 
 export function getAccountConcurrencySnapshot(now = Date.now()) {
+  const defaultLimit = resolveAccountConcurrencyLimit();
   let totalActive = 0;
   const accounts = [];
+  const seenIds = new Set();
   for (const [connectionId, active] of inFlightByConnection.entries()) {
     if (active > 0) {
       totalActive += active;
-      accounts.push({ connectionId, active });
+      const effectiveLimit = getEffectiveAccountLimit(connectionId);
+      const aimd = aimdByConnection.get(connectionId);
+      accounts.push({
+        connectionId,
+        active,
+        effectiveLimit,
+        availableSlots: effectiveLimit > 0 ? Math.max(0, effectiveLimit - active) : null,
+        ewmaMs: aimd?.ewmaMs ?? null,
+      });
+      seenIds.add(connectionId);
     }
+  }
+
+  for (const [connectionId, aimd] of aimdByConnection.entries()) {
+    if (seenIds.has(connectionId)) continue;
+    const effectiveLimit = getEffectiveAccountLimit(connectionId);
+    accounts.push({
+      connectionId,
+      active: 0,
+      effectiveLimit,
+      availableSlots: effectiveLimit > 0 ? effectiveLimit : null,
+      ewmaMs: aimd?.ewmaMs ?? null,
+    });
   }
 
   const openCircuits = [];
@@ -110,6 +148,7 @@ export function getAccountConcurrencySnapshot(now = Date.now()) {
   }
 
   return {
+    defaultLimit,
     totalActive,
     accounts,
     openCircuits,
@@ -156,6 +195,25 @@ export function recordCircuitFailure(key, now = Date.now(), openMs = CIRCUIT_OPE
   return { opened: false, strikes: entry.strikes };
 }
 
+function notifyAccountWaiters(connectionId) {
+  while (true) {
+    const queue = waitersByConnection.get(connectionId);
+    if (!queue || queue.length === 0) return;
+    const waiter = queue.shift();
+    if (queue.length === 0) waitersByConnection.delete(connectionId);
+    if (waiter.settled) continue;
+    const slot = acquireAccountSlot(connectionId, waiter.getLimit(connectionId));
+    if (slot.acquired) {
+      waiter.resolve(connectionId, slot);
+      continue;
+    }
+    const nextQueue = waitersByConnection.get(connectionId) || [];
+    nextQueue.unshift(waiter);
+    waitersByConnection.set(connectionId, nextQueue);
+    return;
+  }
+}
+
 export function acquireAccountSlot(connectionId, limit = DEFAULT_MAX_CONCURRENT_PER_ACCOUNT) {
   if (!connectionId || connectionId === "noauth" || !Number.isFinite(limit) || limit <= 0) {
     return { acquired: true, active: 0, limit: 0, release: () => {} };
@@ -173,51 +231,151 @@ export function acquireAccountSlot(connectionId, limit = DEFAULT_MAX_CONCURRENT_
     const remaining = (inFlightByConnection.get(connectionId) || 1) - 1;
     if (remaining <= 0) inFlightByConnection.delete(connectionId);
     else inFlightByConnection.set(connectionId, remaining);
+    notifyAccountWaiters(connectionId);
   };
   return { acquired: true, active: nextActive, limit, release };
 }
 
-export function attachSlotToResponse(response, release) {
+export function waitForAccountSlot(
+  connectionIds,
+  { getLimit = () => DEFAULT_MAX_CONCURRENT_PER_ACCOUNT, timeoutMs = DEFAULT_ACCOUNT_SLOT_WAIT_MS, signal = null } = {}
+) {
+  const ids = [...new Set((Array.isArray(connectionIds) ? connectionIds : [connectionIds]).filter((id) => id && id !== "noauth"))];
+  if (ids.length === 0) {
+    return Promise.resolve({ acquired: false, timedOut: false, aborted: false });
+  }
+  const limitOf = typeof getLimit === "function" ? getLimit : () => getLimit;
+  for (const id of ids) {
+    const slot = acquireAccountSlot(id, limitOf(id));
+    if (slot.acquired) {
+      return Promise.resolve({ acquired: true, connectionId: id, slot });
+    }
+  }
+  if (signal?.aborted) {
+    return Promise.resolve({ acquired: false, timedOut: false, aborted: true });
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return Promise.resolve({ acquired: false, timedOut: true, aborted: false });
+  }
+
+  return new Promise((resolvePromise) => {
+    let timer = null;
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal) signal.removeEventListener("abort", onAbort);
+      for (const id of ids) {
+        const queue = waitersByConnection.get(id);
+        if (!queue) continue;
+        const idx = queue.indexOf(waiter);
+        if (idx !== -1) queue.splice(idx, 1);
+        if (queue.length === 0) waitersByConnection.delete(id);
+      }
+    };
+    const finish = (payload) => {
+      if (waiter.settled) return;
+      waiter.settled = true;
+      cleanup();
+      resolvePromise(payload);
+    };
+    const onAbort = () => finish({ acquired: false, timedOut: false, aborted: true });
+    const waiter = {
+      settled: false,
+      getLimit: limitOf,
+      resolve: (connectionId, slot) => finish({ acquired: true, connectionId, slot }),
+      cancel: () => finish({ acquired: false, timedOut: true, aborted: false }),
+    };
+
+    for (const id of ids) {
+      const queue = waitersByConnection.get(id) || [];
+      queue.push(waiter);
+      waitersByConnection.set(id, queue);
+    }
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => finish({ acquired: false, timedOut: true, aborted: false }), timeoutMs);
+    timer.unref?.();
+  });
+}
+
+export function attachSlotToResponse(response, release, options = {}) {
   if (typeof release !== "function") return response;
+  const { signal = null, unconsumedTimeoutMs = DEFAULT_UNCONSUMED_SLOT_TIMEOUT_MS } = options || {};
   if (!response?.body || typeof response.body.getReader !== "function") {
     release();
     return response;
   }
-  let started = false;
-  const idleTimer = setImmediate(() => {
-    if (!started) release();
-  });
-  idleTimer.unref?.();
+  if (signal?.aborted) {
+    release();
+    response.body.cancel(signal.reason).catch(() => {});
+    return response;
+  }
   const reader = response.body.getReader();
-  const wrappedBody = new ReadableStream({
-    async pull(controller) {
+  let started = false;
+  let released = false;
+  let unconsumedTimer = null;
+  const onAbort = () => {
+    releaseOnce();
+    reader.cancel(signal?.reason).catch(() => {});
+  };
+  const releaseOnce = () => {
+    if (released) return;
+    released = true;
+    if (unconsumedTimer) {
+      clearTimeout(unconsumedTimer);
+      unconsumedTimer = null;
+    }
+    if (signal) signal.removeEventListener("abort", onAbort);
+    release();
+  };
+  if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  if (Number.isFinite(unconsumedTimeoutMs) && unconsumedTimeoutMs > 0) {
+    const isEventStream = (response.headers?.get?.("content-type") || "").toLowerCase().includes("text/event-stream");
+    unconsumedTimer = setTimeout(() => {
+      unconsumedTimer = null;
       if (!started) {
-        started = true;
-        clearImmediate(idleTimer);
-      }
-      try {
-        const { done, value } = await reader.read();
-        if (done) {
-          release();
-          controller.close();
-          return;
+        releaseOnce();
+        if (isEventStream) {
+          reader.cancel("unconsumed_timeout").catch(() => {});
         }
-        controller.enqueue(value);
-      } catch (err) {
-        release();
-        controller.error(err);
       }
+    }, unconsumedTimeoutMs);
+    unconsumedTimer.unref?.();
+  }
+  const wrappedBody = new ReadableStream(
+    {
+      async pull(controller) {
+        if (!started) {
+          started = true;
+          if (unconsumedTimer) {
+            clearTimeout(unconsumedTimer);
+            unconsumedTimer = null;
+          }
+        }
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            releaseOnce();
+            controller.close();
+            return;
+          }
+          controller.enqueue(value);
+        } catch (err) {
+          releaseOnce();
+          controller.error(err);
+        }
+      },
+      async cancel(reason) {
+        started = true;
+        releaseOnce();
+        try {
+          await reader.cancel(reason);
+        } catch {}
+      },
     },
-    async cancel(reason) {
-      started = true;
-      clearImmediate(idleTimer);
-      try {
-        await reader.cancel(reason);
-      } finally {
-        release();
-      }
-    },
-  });
+    { highWaterMark: 0 }
+  );
   return new Response(wrappedBody, {
     status: response.status,
     statusText: response.statusText,

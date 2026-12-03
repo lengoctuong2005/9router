@@ -596,6 +596,275 @@ export async function restartMcpBridge() {
 const WORKSPACE_PERMISSION_ACTIONS = new Set(["allow", "ask", "deny"]);
 const MAX_WORKSPACE_RULES = 200;
 const MAX_WORKSPACE_RESOURCE_LEN = 256;
+const JIT_PERMISSION_SCOPES = new Set(["shell", "write", "install"]);
+const JIT_SESSION_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function getJitPermissionsPath(baseHome = getBaseHome()) {
+  return path.join(baseHome, ".9router", "jit-permissions.json");
+}
+
+function normalizeJitLeases(rawList, now = Date.now()) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList.filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    const exp = Number(item.expiresAt);
+    const rem = Number(item.usesRemaining);
+    return Number.isFinite(exp) && exp > now && Number.isFinite(rem) && rem > 0;
+  });
+}
+
+export function listJitPermissions(now = Date.now()) {
+  const filePath = getJitPermissionsPath();
+  const res = readJsonFileSafe(filePath);
+  if (!res.exists || !res.data || typeof res.data !== "object") return [];
+  const raw = Array.isArray(res.data.leases) ? res.data.leases : [];
+  const active = normalizeJitLeases(raw, now);
+  if (active.length !== raw.length) {
+    try {
+      writeJsonAtomic(filePath, { version: 1, leases: active }, res.mode ?? 0o600);
+    } catch {}
+  }
+  return active;
+}
+
+export async function grantJitPermission({
+  sessionId,
+  scope = "shell",
+  target,
+  ttlMinutes = 15,
+  maxUses = 3,
+  reason = "",
+} = {}) {
+  const cleanSession = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!JIT_SESSION_RE.test(cleanSession)) {
+    throw new Error("Invalid sessionId");
+  }
+  if (!JIT_PERMISSION_SCOPES.has(scope)) {
+    throw new Error("Invalid JIT permission scope");
+  }
+  const cleanTarget = typeof target === "string" ? target.trim() : "";
+  if (!cleanTarget || cleanTarget.length > MAX_WORKSPACE_RESOURCE_LEN || /[\0\r\n]/.test(cleanTarget)) {
+    throw new Error("Invalid JIT permission target");
+  }
+  const ttl = Number(ttlMinutes);
+  const uses = Number(maxUses);
+  if (!Number.isInteger(ttl) || ttl < 1 || ttl > 60) {
+    throw new Error("ttlMinutes must be an integer between 1 and 60");
+  }
+  if (!Number.isInteger(uses) || uses < 1 || uses > 20) {
+    throw new Error("maxUses must be an integer between 1 and 20");
+  }
+  const cleanReason = typeof reason === "string" ? reason.replace(/[\0\r\n]/g, " ").trim().slice(0, 160) : "";
+
+  return enqueueWrite(() => {
+    const now = Date.now();
+    const filePath = getJitPermissionsPath();
+    const res = readJsonFileSafe(filePath);
+    const active = normalizeJitLeases(res.data?.leases, now);
+    const lease = {
+      id: crypto.randomBytes(8).toString("hex"),
+      sessionId: cleanSession,
+      scope,
+      target: cleanTarget,
+      reason: cleanReason,
+      createdAt: now,
+      expiresAt: now + ttl * 60 * 1000,
+      ttlMinutes: ttl,
+      maxUses: uses,
+      usesRemaining: uses,
+    };
+    const next = [...active.slice(-49), lease];
+    writeJsonAtomic(filePath, { version: 1, leases: next }, res.mode ?? 0o600);
+    return lease;
+  });
+}
+
+export async function revokeJitPermission(id) {
+  const cleanId = typeof id === "string" ? id.trim() : "";
+  if (!/^[a-f0-9]{16}$/.test(cleanId)) {
+    throw new Error("Invalid JIT lease id");
+  }
+  return enqueueWrite(() => {
+    const now = Date.now();
+    const filePath = getJitPermissionsPath();
+    const res = readJsonFileSafe(filePath);
+    const active = normalizeJitLeases(res.data?.leases, now);
+    const next = active.filter((item) => item.id !== cleanId);
+    const removed = next.length !== active.length;
+    if (res.exists || removed) {
+      writeJsonAtomic(filePath, { version: 1, leases: next }, res.mode ?? 0o600);
+    }
+    return { removed, leases: next };
+  });
+}
+
+export async function consumeJitPermissionUse(id) {
+  const cleanId = typeof id === "string" ? id.trim() : "";
+  if (!/^[a-f0-9]{16}$/.test(cleanId)) return { ok: false };
+  return enqueueWrite(() => {
+    const now = Date.now();
+    const filePath = getJitPermissionsPath();
+    const res = readJsonFileSafe(filePath);
+    const active = normalizeJitLeases(res.data?.leases, now);
+    let updatedLease = null;
+    const next = [];
+    for (const item of active) {
+      if (item.id === cleanId) {
+        const rem = item.usesRemaining - 1;
+        updatedLease = { ...item, usesRemaining: rem };
+        if (rem > 0) next.push(updatedLease);
+      } else {
+        next.push(item);
+      }
+    }
+    writeJsonAtomic(filePath, { version: 1, leases: next }, res.mode ?? 0o600);
+    return { ok: Boolean(updatedLease), lease: updatedLease };
+  });
+}
+
+function matchesJitTarget(pattern, candidate, { allowSlash = false } = {}) {
+  if (!pattern || !candidate) return false;
+  if (pattern === "*") return true;
+  if (pattern.includes("*") || pattern.includes("?")) {
+    if (allowSlash) {
+      const escaped = String(pattern)
+        .trim()
+        .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+        .replace(/\*/g, ".*")
+        .replace(/\?/g, ".");
+      return new RegExp(`^${escaped}$`).test(candidate);
+    }
+    const re = globToRegExp(pattern);
+    return re ? re.test(candidate) : false;
+  }
+  return candidate === pattern || candidate.startsWith(pattern);
+}
+
+function toWorkspaceRelativeTargets(workspaceCwd, targets) {
+  const out = [];
+  for (const raw of targets) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const trimmed = raw.trim();
+    if (path.isAbsolute(trimmed)) {
+      let resolved = trimmed;
+      try {
+        resolved = fs.realpathSync(trimmed);
+      } catch {
+        resolved = path.resolve(trimmed);
+      }
+      const rel = path.relative(workspaceCwd, resolved).replace(/\\/g, "/");
+      out.push(rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel : trimmed.replace(/\\/g, "/"));
+    } else {
+      out.push(trimmed.replace(/\\/g, "/"));
+    }
+  }
+  return out;
+}
+
+export async function evaluatePermissionDryRun({ command = "", targetPath = "", sessionId = "", cwd = "" } = {}) {
+  const cleanCommand = typeof command === "string" ? command.trim() : "";
+  const cleanTarget = typeof targetPath === "string" ? targetPath.trim() : "";
+  const cleanSession = typeof sessionId === "string" ? sessionId.trim() : "";
+  const cleanCwd = typeof cwd === "string" ? cwd.trim() : "";
+
+  const baseHome = getBaseHome();
+  const claudeFile = readJsonFileSafe(path.join(baseHome, ".claude", "settings.json"));
+  const claudeDeny = Array.isArray(claudeFile.data?.permissions?.deny)
+    ? claudeFile.data.permissions.deny.filter((r) => typeof r === "string")
+    : [];
+
+  let shellClassification = null;
+  if (cleanCommand) {
+    const { classifyShellCommand } = await import("@/lib/agents/shellGuard.js");
+    const findings = classifyShellCommand(cleanCommand, { cwd: process.cwd() });
+    const list = Array.isArray(findings) ? findings : [];
+    shellClassification = {
+      tier: list.some((f) => f.requires2fa || f.worktreeLevel)
+        ? "high"
+        : list.length > 0
+          ? "guarded"
+          : "safe",
+      needs2FA: list.length > 0,
+      ops: list.map((f) => f.op).filter(Boolean),
+      reasons: list.map((f) => f.reason).filter(Boolean),
+      targets: list.flatMap((f) => (Array.isArray(f.paths) ? f.paths : [])),
+    };
+  }
+
+  const matchedDenyRules = [];
+  for (const rule of claudeDeny) {
+    const bashMatch = rule.match(/^Bash\((.+)\)$/);
+    if (bashMatch && cleanCommand && matchesJitTarget(bashMatch[1], cleanCommand, { allowSlash: true })) {
+      matchedDenyRules.push(rule);
+    }
+    const readMatch = rule.match(/^(?:Read|Write|Edit)\((.+)\)$/);
+    const pathCandidates = [
+      ...(cleanTarget ? [cleanTarget] : []),
+      ...(shellClassification?.targets || []),
+    ];
+    if (readMatch && pathCandidates.some((p) => matchesJitTarget(readMatch[1], p, { allowSlash: true }))) {
+      matchedDenyRules.push(rule);
+    }
+  }
+
+  const activeLeases = listJitPermissions();
+  const candidateTargets = [
+    ...(cleanTarget ? [cleanTarget] : []),
+    ...(cleanCommand ? [cleanCommand] : []),
+  ];
+  const matchedJitLease = cleanSession
+    ? activeLeases.find(
+        (lease) =>
+          lease.sessionId === cleanSession &&
+          candidateTargets.some((c) => matchesJitTarget(lease.target, c, { allowSlash: true }))
+      ) || null
+    : null;
+
+  let workspaceDecision = null;
+  if (cleanCwd) {
+    const wsProfile = getWorkspacePermissionProfile(cleanCwd);
+    if (wsProfile.exists && wsProfile.rules.length > 0) {
+      const rawTargets = [
+        ...(cleanTarget ? [cleanTarget] : []),
+        ...(shellClassification?.targets || []),
+      ];
+      const wsTargets = toWorkspaceRelativeTargets(wsProfile.cwd, rawTargets);
+      if (wsTargets.length > 0) {
+        workspaceDecision = evaluateOrderedPermissions(wsProfile.rules, wsTargets);
+      }
+    }
+  }
+
+  let verdict = "allow";
+  let reason = "No deny rule or destructive shell action triggered";
+  if (matchedDenyRules.length > 0) {
+    verdict = "deny";
+    reason = `Matched Claude deny rule: ${matchedDenyRules[0]}`;
+  } else if (workspaceDecision === "deny") {
+    verdict = "deny";
+    reason = "Denied by workspace permission profile";
+  } else if (shellClassification?.needs2FA) {
+    if (matchedJitLease) {
+      verdict = "allow_via_jit";
+      reason = `Permitted temporarily by JIT lease ${matchedJitLease.id} (${matchedJitLease.usesRemaining} uses left)`;
+    } else {
+      verdict = "require_approval";
+      reason = `Shell guard flagged: ${(shellClassification.reasons || []).join(", ") || "destructive/network action"}`;
+    }
+  } else if (workspaceDecision === "ask") {
+    verdict = "require_approval";
+    reason = "Workspace permission profile requires approval";
+  }
+
+  return {
+    verdict,
+    reason,
+    matchedDenyRules,
+    matchedJitLease,
+    shellClassification,
+    ...(workspaceDecision ? { workspaceDecision } : {}),
+  };
+}
 
 function resolveWorkspaceBaseHome(env = process.env) {
   const source = env && typeof env === "object" ? env : process.env;

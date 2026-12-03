@@ -11,6 +11,8 @@ import {
 } from "../config/runtimeConfig.js";
 import { dbg } from "./debugLog.js";
 import { ensureClaudeCliVersion, applyClaudeCliVersion } from "./claudeCliVersion.js";
+import { preConnectTarget, recordActiveOrigin } from "./preConnectPool.js";
+import { assertPublicUrlResolved } from "../../src/shared/utils/ssrfGuard.js";
 
 const CLAUDE_UA_PROBE = /claude-cli\/\d/;
 function hasClaudeCliHeader(headers) {
@@ -383,8 +385,14 @@ async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = fals
     return forceFreshSocket ? getFreshRetryDispatcher(insecure) : getDirectDispatcher(insecure);
   }
 
+  const { keepAliveTimeout, keepAliveMaxTimeout } = forceFreshSocket
+    ? {
+        keepAliveTimeout: FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
+        keepAliveMaxTimeout: FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
+      }
+    : resolveKeepAliveTimeouts();
   const connectTimeoutMs = resolveUpstreamConnectTimeoutMs();
-  const key = `${normalized}::${insecure ? "insecure" : "secure"}::${connectTimeoutMs}`;
+  const key = `${normalized}::${insecure ? "insecure" : "secure"}::${forceFreshSocket ? "fresh" : "pooled"}::${keepAliveTimeout}::${keepAliveMaxTimeout}::${connectTimeoutMs}`;
   if (!proxyDispatchers.has(key)) {
     evictOldest(proxyDispatchers);
     const { ProxyAgent } = await import("undici");
@@ -392,6 +400,8 @@ async function getDispatcher(proxyUrl, insecure = false, forceFreshSocket = fals
       uri: normalized,
       connect: { ...EYEBALLS_CONNECT, timeout: connectTimeoutMs },
       requestTls: { ecdhCurve: TLS_ECDH_CURVE, ...(insecure ? { rejectUnauthorized: false } : {}) },
+      keepAliveTimeout,
+      keepAliveMaxTimeout,
     });
     proxyDispatchers.set(key, dispatcher);
   }
@@ -409,7 +419,9 @@ async function fetchWithTlsFallback(url, options, proxyUrl, forceFreshSocket = f
     // Protocol adapters may need Node's HTTP/1 transport on the direct path.
     // Keep proxy/no-proxy resolution and strict-proxy enforcement here.
     if (!proxyUrl && options.directFetch) return await options.directFetch(url, options);
-    const dispatcher = await getDispatcher(proxyUrl, false, forceFreshSocket);
+    const dispatcher = !proxyUrl && options.dispatcher
+      ? options.dispatcher
+      : await getDispatcher(proxyUrl, false, forceFreshSocket);
     return await rawFetch(url, { ...options, dispatcher });
   } catch (err) {
     const isStrictSsl = options.strictTls === true || process.env.STRICT_SSL === "true" || process.env.STRICT_SSL === "1";
@@ -567,6 +579,16 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
   const envProxyUrl = connectionProxyUrl ? null : normalizeProxyUrl(getEnvProxyUrl(targetUrl));
   const proxyUrl = connectionProxyUrl || envProxyUrl;
   const forceFreshSocket = proxyOptions?.forceFreshSocket === true || options?.forceFreshSocket === true;
+  const proxyIntended = Boolean(
+    proxyOptions?.proxyPoolId
+      || proxyOptions?.enabled === true
+      || proxyOptions?.connectionProxyEnabled === true
+      || normalizeString(proxyOptions?.url ?? proxyOptions?.connectionProxyUrl)
+  );
+  if (!proxyUrl && proxyOptions?.strictProxy === true && proxyIntended) {
+    throw new Error("[ProxyFetch] Proxy required but none resolved (strictProxy=true)");
+  }
+  recordActiveOrigin(targetUrl, proxyOptions);
 
   // Protocol adapters that own their transport (wreq-js TLS impersonation)
   // cannot use an undici dispatcher: they must drive the proxy themselves.
@@ -632,27 +654,70 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
     }
   }
 
-  // Strict mode means "never leave over the direct IP". Reaching here with a
-  // proxy configured but unresolved is exactly that case — an inactive or
-  // empty pool, or every proxy removed — so refuse instead of silently
-  // exposing the real address (#4333). The catch blocks above only cover a
-  // proxy that was actually tried.
-  //
-  // Gate on a proxy being *intended*: callers like the Qoder executor set
-  // strictProxy to mean "do not replay this request directly if the proxy
-  // fails" (a replayed COSY signature returns 403), not "a proxy is required".
-  // With nothing configured they must keep working.
-  const proxyIntended = proxyOptions?.proxyPoolId
-    || proxyOptions?.enabled === true
-    || proxyOptions?.connectionProxyEnabled === true
-    || !!normalizeString(proxyOptions?.url ?? proxyOptions?.connectionProxyUrl);
-  if (proxyOptions?.strictProxy === true && proxyIntended) {
-    throw new Error("[ProxyFetch] Proxy required but none resolved (strictProxy=true)");
-  }
-
   // got-scraping disabled — use native fetch directly
   // (Re-enable per-host by wrapping with tryGotScrapingFetch when needed)
   return fetchWithTlsFallback(url, options, null, forceFreshSocket);
+}
+
+export async function warmProxyTarget(url, proxyOptions = null, options = {}) {
+  const targetUrl = typeof url === "string" ? url : url.toString();
+  if (options.allowPrivate !== true && options.allowLoopback !== true) {
+    await assertPublicUrlResolved(targetUrl);
+  }
+  const connectionProxyUrl = resolveConnectionProxyUrl(targetUrl, proxyOptions);
+  if (
+    connectionProxyUrl
+    && options.allowPrivateProxy !== true
+    && options.allowPrivate !== true
+    && options.allowLoopback !== true
+  ) {
+    await assertPublicUrlResolved(connectionProxyUrl);
+  }
+  const envProxyUrl = connectionProxyUrl ? null : normalizeProxyUrl(getEnvProxyUrl(targetUrl));
+  const proxyUrl = connectionProxyUrl || envProxyUrl;
+  const proxyIntended = Boolean(
+    proxyOptions?.proxyPoolId
+      || proxyOptions?.enabled === true
+      || proxyOptions?.connectionProxyEnabled === true
+      || normalizeString(proxyOptions?.url ?? proxyOptions?.connectionProxyUrl)
+      || normalizeString(proxyOptions?.vercelRelayUrl)
+  );
+  if ((proxyOptions?.strictProxy === true && proxyIntended && !proxyUrl) || (proxyOptions?.strictProxy === true && proxyUrl)) {
+    return await preConnectTarget(targetUrl, {
+      ...options,
+      proxyOptions,
+      warmWithDispatcher: async (origin) => {
+        if (!proxyUrl) return { ok: false, skipped: "strict_proxy" };
+        const dispatcher = await getDispatcher(proxyUrl, false, false);
+        const res = await rawFetch(origin, {
+          method: "HEAD",
+          dispatcher,
+          redirect: "manual",
+          signal: AbortSignal.timeout(Math.max(500, Math.min(8000, Number(options.timeoutMs) || resolveUpstreamConnectTimeoutMs()))),
+        });
+        try { await res.body?.cancel?.(); } catch {}
+        return { ok: true, proxied: true, status: res.status };
+      },
+    });
+  }
+  if (proxyUrl) {
+    return await preConnectTarget(targetUrl, {
+      ...options,
+      proxyOptions,
+      warmWithDispatcher: async (origin) => {
+        const dispatcher = await getDispatcher(proxyUrl, false, false);
+        const res = await rawFetch(origin, {
+          method: "HEAD",
+          dispatcher,
+          redirect: "manual",
+          signal: AbortSignal.timeout(Math.max(500, Math.min(8000, Number(options.timeoutMs) || resolveUpstreamConnectTimeoutMs()))),
+        });
+        try { await res.body?.cancel?.(); } catch {}
+        return { ok: true, proxied: true, status: res.status };
+      },
+    });
+  }
+  return await preConnectTarget(targetUrl, { ...options, proxyOptions });
 }
 
 /**

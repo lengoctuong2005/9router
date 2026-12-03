@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const { spawn, exec, execSync } = require("child_process");
+const { spawn, exec, execSync, execFileSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const https = require("https");
@@ -126,6 +126,156 @@ if (args[0] === "chaos") {
   return;
 }
 
+if (args[0] === "upgrade") {
+  runUpgradeCommand(args.slice(1))
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      console.error(`❌ ${err?.message || err}`);
+      process.exit(1);
+    });
+  return;
+}
+
+async function runUpgradeCommand(subArgs = []) {
+  const { pathToFileURL } = require("url");
+  const opts = {
+    snapshot: false,
+    verify: false,
+    rollback: null,
+    confirm: false,
+    json: false,
+    to: null,
+    dataDir: null,
+    port: 20128,
+    version: null,
+  };
+
+  for (let i = 0; i < subArgs.length; i++) {
+    const a = subArgs[i];
+    if (a === "--snapshot") opts.snapshot = true;
+    else if (a === "--verify") opts.verify = true;
+    else if (a === "--confirm") opts.confirm = true;
+    else if (a === "--json") opts.json = true;
+    else if (a === "--rollback") {
+      if (i + 1 >= subArgs.length) throw new Error("Option --rollback requires a snapshot directory");
+      opts.rollback = subArgs[++i];
+    } else if (a.startsWith("--rollback=")) {
+      opts.rollback = a.slice("--rollback=".length);
+    } else if (a === "--to") {
+      if (i + 1 >= subArgs.length) throw new Error("Option --to requires a directory");
+      opts.to = subArgs[++i];
+    } else if (a === "--data-dir") {
+      if (i + 1 >= subArgs.length) throw new Error("Option --data-dir requires a value");
+      opts.dataDir = subArgs[++i];
+    } else if (a === "--port" || a === "-p") {
+      if (i + 1 >= subArgs.length) throw new Error(`Option ${a} requires a value`);
+      opts.port = parseInt(subArgs[++i], 10) || 20128;
+    } else if (a === "--version") {
+      if (i + 1 >= subArgs.length) throw new Error("Option --version requires a value");
+      opts.version = subArgs[++i];
+    } else if (a === "-h" || a === "--help") {
+      console.log("Usage: 9router upgrade [--snapshot] [--verify] [--rollback <snapshotDir>] [--confirm] [--to <restoreDir>] [--data-dir <dir>] [--port <port>] [--json]");
+      return 0;
+    } else {
+      throw new Error(`Unknown upgrade option: ${a}`);
+    }
+  }
+
+  if (!opts.snapshot && !opts.verify && !opts.rollback) {
+    opts.verify = true;
+  }
+
+  const scriptsDir = fs.existsSync(path.join(__dirname, "..", "scripts", "release-snapshot.mjs"))
+    ? path.join(__dirname, "..", "scripts")
+    : path.join(__dirname, "app", "scripts");
+  const snapshotMod = await import(pathToFileURL(path.join(scriptsDir, "release-snapshot.mjs")).href);
+  const canaryMod = await import(pathToFileURL(path.join(scriptsDir, "canary-health-guard.mjs")).href);
+  const { runDoctor } = require("./src/cli/commands/doctor");
+
+  const dataDir = opts.dataDir || getAppDataDir();
+  const report = { ok: true };
+
+  if (opts.snapshot) {
+    const snap = await snapshotMod.createReleaseSnapshot({
+      dataDir,
+      version: opts.version || undefined,
+      cliDir: __dirname,
+    });
+    report.snapshot = {
+      version: snap.manifest.version,
+      bundleDir: snap.manifest.bundleDir,
+      entries: snap.manifest.entries.length,
+      manifestDigest: snap.manifestDigest,
+    };
+  }
+
+  if (opts.verify) {
+    const doctor = await runDoctor({ dataDir, port: opts.port, probeNetwork: false });
+    const snapshotVerify = report.snapshot
+      ? await snapshotMod.verifyReleaseSnapshot(report.snapshot.bundleDir)
+      : null;
+    const canary = await canaryMod.runCanaryWatch({
+      healthUrl: `http://127.0.0.1:${opts.port}/api/health?telemetry=1`,
+      thresholds: { sampleCount: 2, sampleIntervalMs: 300 },
+      dryRun: true,
+    });
+    report.verify = {
+      doctorOk: doctor.ok,
+      doctorSummary: doctor.summary,
+      snapshotVerify,
+      canaryOk: canary.ok,
+      canaryReasons: canary.reasons,
+    };
+    const canaryReachable = Array.isArray(canary.samples) && canary.samples.some((s) => s && s.ok);
+    if (!doctor.ok || (snapshotVerify && !snapshotVerify.ok) || (canaryReachable && !canary.ok)) {
+      report.ok = false;
+    }
+  }
+
+  if (opts.rollback) {
+    const verification = await snapshotMod.verifyReleaseSnapshot(opts.rollback);
+    const restoreTarget = opts.to || path.join(os.tmpdir(), `9router-rollback-${Date.now()}`);
+    if (!opts.confirm) {
+      report.rollback = {
+        dryRun: true,
+        snapshotDir: path.resolve(opts.rollback),
+        restoreTarget,
+        verification,
+      };
+    } else {
+      const restored = await snapshotMod.restoreReleaseSnapshot(opts.rollback, restoreTarget);
+      report.rollback = {
+        dryRun: false,
+        snapshotDir: path.resolve(opts.rollback),
+        restoreTarget: restored.restoreRoot,
+        restoredCount: restored.restoredCount,
+        verification,
+      };
+    }
+  }
+
+  if (opts.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    if (report.snapshot) {
+      console.log(`Snapshot created: ${report.snapshot.bundleDir} (${report.snapshot.entries} entries)`);
+    }
+    if (report.verify) {
+      console.log(`Doctor: ${report.verify.doctorOk ? "PASS" : "FAIL"} (${report.verify.doctorSummary.pass} pass, ${report.verify.doctorSummary.warn} warn, ${report.verify.doctorSummary.fail} fail)`);
+      console.log(`Canary: ${report.verify.canaryOk ? "HEALTHY" : `DEGRADED (${report.verify.canaryReasons.join(", ")})`}`);
+    }
+    if (report.rollback) {
+      if (report.rollback.dryRun) {
+        console.log(`Rollback dry-run verified (${report.rollback.snapshotDir} -> ${report.rollback.restoreTarget}). Pass --confirm to apply.`);
+      } else {
+        console.log(`Rollback restored ${report.rollback.restoredCount} entries to ${report.rollback.restoreTarget}`);
+      }
+    }
+  }
+
+  return report.ok ? 0 : 1;
+}
+
 // Self-heal SQLite runtime deps (sql.js + better-sqlite3) into ~/.9router/runtime
 // so the server can resolve them via NODE_PATH. Best-effort — sql.js is required,
 // better-sqlite3 is optional. Logs to stderr only on failure.
@@ -174,12 +324,28 @@ let showLog = false;
 let trayMode = false;
 let threeProc = process.env.NINEROUTER_TOPOLOGY === "3proc";
 
+function isValidHost(value) {
+  if (typeof value !== "string" || value.length === 0 || value.length > 253) return false;
+  if (/[\s"'`$&|;<>()\\]/.test(value)) return false;
+  const ipv4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+  if (ipv4.test(value)) return true;
+  const unbracketed = value.startsWith("[") && value.endsWith("]") ? value.slice(1, -1) : value;
+  if (net.isIPv6(unbracketed)) return true;
+  const rfc1123 = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
+  return rfc1123.test(value);
+}
+
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--port" || args[i] === "-p") {
     port = parseInt(args[i + 1], 10) || DEFAULT_PORT;
     i++;
   } else if (args[i] === "--host" || args[i] === "-H") {
-    host = args[i + 1] || DEFAULT_HOST;
+    const nextHost = args[i + 1];
+    if (!nextHost || !isValidHost(nextHost)) {
+      console.error(`❌ Invalid host: ${nextHost || "(missing)"}`);
+      process.exit(1);
+    }
+    host = nextHost;
     i++;
   } else if (args[i] === "--no-browser" || args[i] === "-n") {
     noBrowser = true;
@@ -248,6 +414,9 @@ function compareVersions(a, b) {
 
 // Get app data dir (matches app/src/lib/dataDir.js convention)
 function getAppDataDir() {
+  if (process.env.DATA_DIR && process.env.DATA_DIR.trim() !== "") {
+    return path.resolve(process.env.DATA_DIR);
+  }
   return process.platform === "win32"
     ? path.join(process.env.APPDATA || "", "9router")
     : path.join(os.homedir(), ".9router");
@@ -455,16 +624,27 @@ function killProcessOnPort(port) {
 
       if (platform === "win32") {
         try {
-          const output = execSync(`netstat -ano | findstr :${port}`, {
-            encoding: 'utf8',
-            shell: true,
+          const output = execFileSync("netstat", ["-ano"], {
+            encoding: "utf8",
             windowsHide: true,
-            timeout: 5000
-          }).trim();
-          const lines = output.split('\n').filter(l => l.includes('LISTENING'));
-          if (lines.length > 0) {
-            pid = lines[0].trim().split(/\s+/).pop();
-            execSync(`taskkill /F /PID ${pid} 2>nul`, { stdio: 'ignore', shell: true, windowsHide: true, timeout: 3000 });
+            timeout: 5000,
+          });
+          const portSuffix = `:${port}`;
+          for (const rawLine of output.split(/\r?\n/)) {
+            const parts = rawLine.trim().split(/\s+/);
+            if (parts.length < 5) continue;
+            const localAddr = parts[1] || "";
+            const state = parts[3] || "";
+            const candidatePid = parts[4] || "";
+            if (localAddr.endsWith(portSuffix) && state === "LISTENING" && /^\d+$/.test(candidatePid)) {
+              pid = candidatePid;
+              execFileSync("taskkill", ["/F", "/PID", pid], {
+                stdio: "ignore",
+                windowsHide: true,
+                timeout: 3000,
+              });
+              break;
+            }
           }
         } catch (e) {
           // Port is free or error
@@ -560,22 +740,36 @@ function checkForUpdate() {
 
 // Open browser
 function openBrowser(url) {
-  const platform = process.platform;
-  let cmd;
-
-  if (platform === "darwin") {
-    cmd = `open "${url}"`;
-  } else if (platform === "win32") {
-    cmd = `start "" "${url}"`;
-  } else {
-    cmd = `xdg-open "${url}"`;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    console.log(`Open browser manually: ${url}`);
+    return;
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    console.log(`Open browser manually: ${url}`);
+    return;
+  }
+  const safeUrl = parsed.toString();
+  const platform = process.platform;
+  const [bin, cmdArgs] =
+    platform === "darwin"
+      ? ["open", [safeUrl]]
+      : platform === "win32"
+        ? ["cmd.exe", ["/c", "start", "", safeUrl]]
+        : ["xdg-open", [safeUrl]];
 
-  exec(cmd, { windowsHide: true }, (err) => {
-    if (err) {
-      console.log(`Open browser manually: ${url}`);
-    }
+  const child = spawn(bin, cmdArgs, {
+    stdio: "ignore",
+    detached: true,
+    shell: false,
+    windowsHide: true,
   });
+  child.on("error", () => {
+    console.log(`Open browser manually: ${safeUrl}`);
+  });
+  child.unref();
 }
 
 // Find standalone server (bundled in bin/app for published package).
@@ -617,6 +811,30 @@ async function stopPreviousInstance(appPort) {
 }
 
 // Show progress immediately; run update check in parallel (not on the critical path).
+function enforceExternalBindPreflight() {
+  const bindCheckerPath = fs.existsSync(customServerPath)
+    ? customServerPath
+    : path.join(__dirname, "..", "custom-server.js");
+  if (!fs.existsSync(bindCheckerPath)) return;
+  try {
+    const { assertExternalBindAllowed } = require(bindCheckerPath);
+    if (typeof assertExternalBindAllowed === "function") {
+      const bindCheck = assertExternalBindAllowed(host, getAppDataDir());
+      if (!bindCheck.ok) {
+        console.error(`\x1b[31m❌ ${bindCheck.message}\x1b[0m`);
+        process.exit(1);
+      }
+    }
+  } catch (err) {
+    const normalized = String(host || "127.0.0.1").trim().toLowerCase();
+    if (normalized && normalized !== "127.0.0.1" && normalized !== "localhost" && normalized !== "::1") {
+      console.error(`\x1b[31m❌ Refusing non-loopback bind (${host}): failed security preflight (${err?.message || err})\x1b[0m`);
+      process.exit(1);
+    }
+  }
+}
+
+enforceExternalBindPreflight();
 const startupSpinner = createSpinner(`Starting ${APP_NAME} v${pkg.version}...`).start();
 const updatePromise = checkForUpdate();
 stopPreviousInstance(port).then(() => {
@@ -673,7 +891,8 @@ const MAX_RESTARTS = 2;
 const RESTART_RESET_MS = 30000; // Reset counter if alive > 30s
 
 function startServer(updatePromise) {
-  // Accept either a Promise (parallel update check) or a resolved value.
+  enforceExternalBindPreflight();
+
   const latestVersionPromise = Promise.resolve(updatePromise);
   const displayHost = getDisplayHost();
   const url = `http://${displayHost}:${port}/dashboard`;
@@ -692,7 +911,9 @@ function startServer(updatePromise) {
   function spawnServer() {
     serverStartTime = Date.now();
     crashLog = [];
-    const child = spawn(RUNTIME, ["--max-old-space-size=6144", serverPath], {
+    const hasHeapFlag = /(?:^|\s)--max-old-space-size(?:=|\s|$)/.test(String(process.env.NODE_OPTIONS || ""));
+    const runtimeArgs = hasHeapFlag ? [serverPath] : ["--max-old-space-size=6144", serverPath];
+    const child = spawn(RUNTIME, runtimeArgs, {
       cwd: standaloneDir,
       stdio: showLog ? "inherit" : ["ignore", "ignore", "pipe"],
       detached: true,
@@ -719,18 +940,22 @@ function startServer(updatePromise) {
 
   let server = null;
   let threeProcSupervisor = null;
+  let threeProcStartupPromise = null;
+  let isShuttingDown = false;
+  let isCleaningUp = false;
 
   if (threeProc) {
     const { pathToFileURL } = require("url");
     const bundledSupervisor = path.join(standaloneDir, "src", "lib", "ipc", "topologySupervisor.js");
     const repoSupervisor = path.join(__dirname, "..", "src", "lib", "ipc", "topologySupervisor.js");
     const supervisorPath = fs.existsSync(bundledSupervisor) ? bundledSupervisor : repoSupervisor;
-    import(pathToFileURL(supervisorPath).href)
+    threeProcStartupPromise = import(pathToFileURL(supervisorPath).href)
       .then(({ createThreeProcessSupervisor }) =>
         createThreeProcessSupervisor({
           dataDir: getAppDataDir(),
           dataPort: port,
           host,
+          cwd: standaloneDir,
           controlEntry: serverPath,
           dataEntry: serverPath,
           stdio: showLog ? "inherit" : "ignore",
@@ -738,6 +963,9 @@ function startServer(updatePromise) {
         })
       )
       .then((supervisor) => {
+        if (isShuttingDown || isCleaningUp) {
+          return supervisor.stopAll().catch(() => {}).then(() => null);
+        }
         threeProcSupervisor = supervisor;
         const st = supervisor.getStatus();
         try {
@@ -748,8 +976,10 @@ function startServer(updatePromise) {
             exe: path.basename(RUNTIME),
           });
         } catch {}
+        return supervisor;
       })
       .catch((err) => {
+        if (isShuttingDown || isCleaningUp) return null;
         console.error("Failed to start 3-process supervisor:", err?.message || err);
         process.exit(1);
       });
@@ -758,12 +988,12 @@ function startServer(updatePromise) {
   }
   const bootSpinner = createSpinner("Starting server...");
 
-  let isCleaningUp = false;
   function cleanup() {
-    if (isCleaningUp) return;
+    if (isCleaningUp) return Promise.resolve();
     isCleaningUp = true;
     bootSpinner.stop();
     removePidRecordIfOwner(launcherPidFile, process.pid);
+    let supervisorStop = Promise.resolve();
     try {
       try {
         const { killTray } = require("./src/cli/tray/tray");
@@ -772,17 +1002,32 @@ function startServer(updatePromise) {
       killProxyByPidFile();
       killTunnelByPidFile();
       if (threeProcSupervisor) {
-        threeProcSupervisor.stopAll().catch(() => {});
+        supervisorStop = threeProcSupervisor.stopAll().catch(() => {});
+      } else if (threeProcStartupPromise) {
+        supervisorStop = threeProcStartupPromise
+          .then((sup) => (threeProcSupervisor || sup)?.stopAll?.())
+          .catch(() => {});
       }
       if (server && server.pid) {
-        process.kill(server.pid, "SIGKILL");
-        process.kill(-server.pid, "SIGKILL");
+        if (process.platform !== "win32") {
+          try { process.kill(-server.pid, "SIGKILL"); } catch {}
+        }
+        try { process.kill(server.pid, "SIGKILL"); } catch {}
       }
     } catch (e) { }
+    return supervisorStop;
+  }
+
+  function shutdownAndExit(code = 0) {
+    const timer = setTimeout(() => process.exit(code), 1600);
+    if (typeof timer.unref === "function") timer.unref();
+    Promise.resolve(cleanup()).finally(() => {
+      clearTimeout(timer);
+      process.exit(code);
+    });
   }
 
   // Suppress all errors during shutdown (systray lib throws JSON parse errors)
-  let isShuttingDown = false;
   process.on("uncaughtException", (err) => {
     if (isShuttingDown) return;
     console.error("Error:", err.message);
@@ -793,20 +1038,17 @@ function startServer(updatePromise) {
     if (isShuttingDown) return;
     isShuttingDown = true;
     console.log("\nExiting...");
-    cleanup();
-    setTimeout(() => process.exit(0), 100);
+    shutdownAndExit(0);
   });
   process.on("SIGTERM", () => {
     if (isShuttingDown) return;
     isShuttingDown = true;
-    cleanup();
-    setTimeout(() => process.exit(0), 100);
+    shutdownAndExit(0);
   });
   process.on("SIGHUP", () => {
     if (isShuttingDown) return;
     isShuttingDown = true;
-    cleanup();
-    setTimeout(() => process.exit(0), 100);
+    shutdownAndExit(0);
   });
 
   // Initialize tray icon (runs alongside TUI)
@@ -829,6 +1071,93 @@ function startServer(updatePromise) {
       if (typeof callbacks.onError === "function") callbacks.onError(err);
     }
   };
+
+  function attachServerEvents() {
+    server.on("error", (err) => {
+      console.error("Failed to start server:", err.message);
+      if (!isShuttingDown) tryRestart();
+      else { cleanup(); process.exit(1); }
+    });
+
+    server.on("close", (code) => {
+      if (isShuttingDown || code === 0) {
+        process.exit(code || 0);
+        return;
+      }
+      tryRestart(code);
+    });
+  }
+
+  let mitmDisabledFallbackUsed = false;
+
+  function disableMitmInDb() {
+    const dataDir = getAppDataDir();
+    const sqlitePath = path.join(dataDir, "db", "data.sqlite");
+    if (fs.existsSync(sqlitePath)) {
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(sqlitePath);
+      try {
+        const row = db.prepare("SELECT data FROM settings WHERE id = 1").get();
+        if (row && typeof row.data === "string") {
+          const parsed = JSON.parse(row.data);
+          if (parsed && typeof parsed === "object") {
+            parsed.mitmEnabled = false;
+            db.prepare("UPDATE settings SET data = ? WHERE id = 1").run(JSON.stringify(parsed));
+          }
+        }
+      } finally {
+        db.close();
+      }
+      return;
+    }
+    const legacyDbPath = path.join(dataDir, "db.json");
+    if (fs.existsSync(legacyDbPath)) {
+      const db = JSON.parse(fs.readFileSync(legacyDbPath, "utf-8"));
+      if (db.settings) db.settings.mitmEnabled = false;
+      fs.writeFileSync(legacyDbPath, JSON.stringify(db, null, 2));
+    }
+  }
+
+  function tryRestart(code) {
+    const aliveMs = Date.now() - serverStartTime;
+    if (aliveMs >= RESTART_RESET_MS) {
+      restartCount = 0;
+      mitmDisabledFallbackUsed = false;
+    }
+
+    if (restartCount >= MAX_RESTARTS) {
+      if (mitmDisabledFallbackUsed) {
+        console.error(`\n❌ Server keeps crashing after disabling MITM. Giving up.`);
+        shutdownAndExit(1);
+        return;
+      }
+      mitmDisabledFallbackUsed = true;
+      console.error(`\n⚠️  Server crashed ${MAX_RESTARTS} times. Disabling MITM and restarting...`);
+      try {
+        disableMitmInDb();
+      } catch {}
+      restartCount = 0;
+      server = spawnServer();
+      attachServerEvents();
+      return;
+    }
+
+    restartCount++;
+    const delay = Math.min(1000 * restartCount, 10000);
+    console.error(`\n⚠️  Server exited (code=${code ?? "unknown"}). Restarting in ${delay / 1000}s... (${restartCount}/${MAX_RESTARTS})`);
+    if (crashLog.length) {
+      console.error("\n--- Server crash log ---");
+      crashLog.forEach(l => console.error(l));
+      console.error("--- End crash log ---\n");
+    }
+
+    setTimeout(() => {
+      server = spawnServer();
+      attachServerEvents();
+    }, delay);
+  }
+
+  if (server) attachServerEvents();
 
   // Tray-only mode: no TUI, just tray icon
   if (trayMode) {
@@ -924,7 +1253,9 @@ function startServer(updatePromise) {
           // Windows/Linux: spawn detached bgProcess (systray works fine in child)
           console.log(`\n⏳ Starting background process... (tray icon will appear in ~3s)`);
 
-          const bgProcess = spawn(process.execPath, [__filename, "--tray", "--skip-update", "-p", port.toString()], {
+          const bgArgs = [__filename, "--tray", "--skip-update", "-H", host, "-p", port.toString()];
+          if (threeProc) bgArgs.push("--3proc");
+          const bgProcess = spawn(process.execPath, bgArgs, {
             detached: true,
             stdio: "ignore",
             windowsHide: true,
@@ -936,14 +1267,11 @@ function startServer(updatePromise) {
           console.log(`   Server: http://${displayHost}:${port}`);
           console.log(`\n💡 You can close this terminal. Right-click tray icon to quit.\n`);
 
-          // cleanup() kills server so bgProcess can claim the port fresh
-          cleanup();
-          process.exit(0);
+          shutdownAndExit(0);
         } else if (choice === "exit") {
           isShuttingDown = true;
           console.log("\nExiting...");
-          cleanup();
-          setTimeout(() => process.exit(0), 100);
+          shutdownAndExit(0);
         }
       }
     } catch (err) {
@@ -952,58 +1280,4 @@ function startServer(updatePromise) {
       process.exit(1);
     }
   });
-
-  function attachServerEvents() {
-    server.on("error", (err) => {
-      console.error("Failed to start server:", err.message);
-      if (!isShuttingDown) tryRestart();
-      else { cleanup(); process.exit(1); }
-    });
-
-    server.on("close", (code) => {
-      if (isShuttingDown || code === 0) {
-        process.exit(code || 0);
-        return;
-      }
-      tryRestart(code);
-    });
-  }
-
-  function tryRestart(code) {
-    const aliveMs = Date.now() - serverStartTime;
-    // Reset counter if last run was stable
-    if (aliveMs >= RESTART_RESET_MS) restartCount = 0;
-
-    if (restartCount >= MAX_RESTARTS) {
-      console.error(`\n⚠️  Server crashed ${MAX_RESTARTS} times. Disabling MIT and restarting...`);
-      try {
-        const dbPath = path.join(os.homedir(), process.platform === "win32" ? path.join("AppData", "Roaming", "9router", "db.json") : path.join(".9router", "db.json"));
-        if (fs.existsSync(dbPath)) {
-          const db = JSON.parse(fs.readFileSync(dbPath, "utf-8"));
-          if (db.settings) db.settings.mitmEnabled = false;
-          fs.writeFileSync(dbPath, JSON.stringify(db, null, 2));
-        }
-      } catch { /* best effort */ }
-      restartCount = 0;
-      server = spawnServer();
-      attachServerEvents();
-      return;
-    }
-
-    restartCount++;
-    const delay = Math.min(1000 * restartCount, 10000);
-    console.error(`\n⚠️  Server exited (code=${code ?? "unknown"}). Restarting in ${delay / 1000}s... (${restartCount}/${MAX_RESTARTS})`);
-    if (crashLog.length) {
-      console.error("\n--- Server crash log ---");
-      crashLog.forEach(l => console.error(l));
-      console.error("--- End crash log ---\n");
-    }
-
-    setTimeout(() => {
-      server = spawnServer();
-      attachServerEvents();
-    }, delay);
-  }
-
-  if (server) attachServerEvents();
 }

@@ -2,6 +2,7 @@ import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { getModelMeta } from "../config/providerModels.js";
 import { parseVertexSaJson, refreshVertexToken, refreshGoogleToken } from "../services/tokenRefresh.js";
+import { withCredentialRefreshLock } from "../services/oauthCredentialManager.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 
 // Cache project IDs resolved from raw API keys { apiKey → projectId }
@@ -130,10 +131,12 @@ export class VertexExecutor extends BaseExecutor {
     const saJson = parseVertexSaJson(credentials?.apiKey);
     if (!saJson) return null;
 
-    const result = await refreshVertexToken(saJson, log);
-    if (!result) return null;
+    return withCredentialRefreshLock(this.provider, credentials, async () => {
+      const result = await refreshVertexToken(saJson, log);
+      if (!result) return null;
 
-    return { accessToken: result.accessToken, expiresAt: result.expiresAt };
+      return { accessToken: result.accessToken, expiresAt: result.expiresAt };
+    });
   }
 
   async execute({ model, body, stream, credentials, signal, log, proxyOptions = null }) {

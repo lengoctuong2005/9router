@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import PropTypes from "prop-types";
 import { Badge, Button, Card } from "@/shared/components";
 import {
@@ -212,7 +212,7 @@ DeskStation.propTypes = {
 };
 
 function WorkerAvatar({ worker, isSelected, onSelect }) {
-  const { sessionId, harness, theme, activity, x, y, compact, dense } = worker;
+  const { sessionId, harness, theme, activity, telemetry, x, y, compact, dense } = worker;
   const mode = activity.mode;
   const meta = ACTIVITY_META[mode] || ACTIVITY_META.thinking;
   const isWorking = mode === "coding" || mode === "terminal";
@@ -222,6 +222,12 @@ function WorkerAvatar({ worker, isSelected, onSelect }) {
   const isWaiting = mode === "waiting";
   const isOrphaned = mode === "orphaned";
   const isDesk = !compact;
+  const contextPct = Number(telemetry?.contextPct || 0);
+  const contextTone = telemetry?.contextTone || "#10b981";
+  const ringR = isDesk ? 23.5 : 21;
+  const ringCy = isDesk ? -14 : -2;
+  const ringCirc = 2 * Math.PI * ringR;
+  const ringFill = (Math.min(100, Math.max(0, contextPct)) / 100) * ringCirc;
 
   const maxPillWidth = isDesk ? 138 : dense ? 66 : 82;
   const maxBubbleChars = isDesk ? 20 : dense ? 8 : 11;
@@ -255,6 +261,31 @@ function WorkerAvatar({ worker, isSelected, onSelect }) {
         onClick={() => onSelect(sessionId)}
         onKeyDown={handleKeyDown}
       >
+        {contextPct > 0 && (
+          <g>
+            <circle
+              cx={0}
+              cy={ringCy}
+              r={ringR}
+              fill="none"
+              stroke="var(--color-border)"
+              strokeOpacity={0.35}
+              strokeWidth={2}
+            />
+            <circle
+              cx={0}
+              cy={ringCy}
+              r={ringR}
+              fill="none"
+              stroke={contextTone}
+              strokeWidth={2.2}
+              strokeLinecap="round"
+              strokeDasharray={`${ringFill} ${ringCirc}`}
+              transform={`rotate(-90 0 ${ringCy})`}
+            />
+          </g>
+        )}
+
         {isSelected && (
           <circle
             cx={0}
@@ -453,6 +484,31 @@ function WorkerAvatar({ worker, isSelected, onSelect }) {
       onClick={() => onSelect(sessionId)}
       onKeyDown={handleKeyDown}
     >
+      {contextPct > 0 && (
+        <g>
+          <circle
+            cx={0}
+            cy={ringCy}
+            r={ringR}
+            fill="none"
+            stroke="var(--color-border)"
+            strokeOpacity={0.35}
+            strokeWidth={2}
+          />
+          <circle
+            cx={0}
+            cy={ringCy}
+            r={ringR}
+            fill="none"
+            stroke={contextTone}
+            strokeWidth={2.2}
+            strokeLinecap="round"
+            strokeDasharray={`${ringFill} ${ringCirc}`}
+            transform={`rotate(-90 0 ${ringCy})`}
+          />
+        </g>
+      )}
+
       {isSelected && (
         <circle
           cx={0}
@@ -650,12 +706,90 @@ WorkerAvatar.propTypes = {
   onSelect: PropTypes.func.isRequired,
 };
 
-export default function AgentOfficeStage({ agents, claims, events, conflicts, rooms, now }) {
+export default function AgentOfficeStage({
+  agents,
+  claims,
+  events,
+  conflicts,
+  rooms,
+  now,
+  onAction = null,
+  shadowBackups = [],
+  selectedProject = "",
+}) {
   const [selectedId, setSelectedId] = useState(null);
+  const [selectedBeamId, setSelectedBeamId] = useState(null);
   const [showFinished, setShowFinished] = useState(false);
   const [demoMode, setDemoMode] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [tickNow, setTickNow] = useState(() => now || Date.now());
+  const [steeringText, setSteeringText] = useState("");
+  const [modelInput, setModelInput] = useState("");
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionFeedback, setActionFeedback] = useState("");
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [queueTasks, setQueueTasks] = useState([]);
+  const [queueTitle, setQueueTitle] = useState("");
+  const [queueAllowedDirs, setQueueAllowedDirs] = useState("");
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [queueStatusMsg, setQueueStatusMsg] = useState("");
+
+  const loadQueue = useCallback(async () => {
+    try {
+      const qs = selectedProject ? `?projectRoot=${encodeURIComponent(selectedProject)}` : "";
+      const res = await fetch(`/api/native-agents/queue${qs}`, {
+        cache: "no-store",
+        headers: { Accept: "application/json" },
+      });
+      if (!res.ok) return;
+      const body = await res.json().catch(() => null);
+      if (Array.isArray(body?.tasks)) {
+        setQueueTasks(body.tasks);
+      }
+    } catch {
+    }
+  }, [selectedProject]);
+
+  useEffect(() => {
+    const id = setTimeout(() => {
+      loadQueue();
+    }, 0);
+    return () => clearTimeout(id);
+  }, [loadQueue]);
+
+  const runQueueAction = async (payload, okMsg) => {
+    if (queueBusy) return;
+    setQueueBusy(true);
+    setQueueStatusMsg("");
+    try {
+      const res = await fetch("/api/native-agents/queue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        setQueueStatusMsg(body?.error || `HTTP ${res.status}`);
+        return;
+      }
+      if (payload.action === "claim") {
+        if (body?.paused) {
+          setQueueStatusMsg(`Queue paused (${body.reason || "verify_fast_failed"}).`);
+        } else if (body?.claimed && body?.task) {
+          setQueueStatusMsg(`Claimed: ${body.task.title}`);
+        } else {
+          setQueueStatusMsg("Queue empty.");
+        }
+      } else {
+        setQueueStatusMsg(okMsg);
+      }
+      await loadQueue();
+    } catch {
+      setQueueStatusMsg("Queue request failed.");
+    } finally {
+      setQueueBusy(false);
+    }
+  };
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -701,9 +835,68 @@ export default function AgentOfficeStage({ agents, claims, events, conflicts, ro
     [scene.workers, selectedId]
   );
 
+  const selectedBeam = useMemo(
+    () => scene.conflictBeams.find((b) => b.id === selectedBeamId) || null,
+    [scene.conflictBeams, selectedBeamId]
+  );
+
+  const conflictPairCount = scene.counts.conflictPairs || scene.counts.conflict;
+
   const handleSelectWorker = (sessionId) => {
+    setSelectedBeamId(null);
+    setActionFeedback("");
+    setSteeringText("");
+    setModelInput("");
     setSelectedId((prev) => (prev === sessionId ? null : sessionId));
   };
+
+  const handleSelectBeam = (beamId) => {
+    setSelectedId(null);
+    setActionFeedback("");
+    setSelectedBeamId((prev) => (prev === beamId ? null : beamId));
+  };
+
+  const runCockpitAction = async (payload, successMsg) => {
+    if (demoMode) {
+      setActionFeedback("Simulated preview mode. Exit Preview to control live agents.");
+      return false;
+    }
+    if (typeof onAction !== "function" || actionBusy) return false;
+    setActionBusy(true);
+    setActionFeedback("");
+    try {
+      const res = await onAction(payload);
+      if (res?.ok) {
+        setActionFeedback(successMsg);
+        return true;
+      }
+      setActionFeedback(res?.error || "Action failed.");
+      return false;
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const selectedWorkerBackups = useMemo(() => {
+    if (!selectedWorker || !Array.isArray(shadowBackups)) return [];
+    return shadowBackups.filter(
+      (b) =>
+        b?.sessionId === selectedWorker.sessionId ||
+        b?.session_id === selectedWorker.sessionId ||
+        b?.causalEnvelope?.session_id === selectedWorker.sessionId
+    );
+  }, [shadowBackups, selectedWorker]);
+
+  const selectedBeamProjectRoot = useMemo(() => {
+    if (!selectedBeam) return "";
+    const list = Array.isArray(activeSource.agents) ? activeSource.agents : [];
+    const match = list.find(
+      (a) =>
+        (a?.session_id || a?.sessionId) === selectedBeam.sessionA ||
+        (a?.session_id || a?.sessionId) === selectedBeam.sessionB
+    );
+    return match?.project_root || match?.projectRoot || match?.cwd || "";
+  }, [selectedBeam, activeSource.agents]);
 
   const selectedClaimList = useMemo(() => {
     if (!selectedWorker) return [];
@@ -735,7 +928,8 @@ export default function AgentOfficeStage({ agents, claims, events, conflicts, ro
           </Badge>
           {scene.counts.conflict > 0 && (
             <Badge variant="error" size="sm">
-              {scene.counts.conflict} Conflict
+              {conflictPairCount} {conflictPairCount === 1 ? "Conflict" : "Conflicts"}
+              {scene.counts.conflict > conflictPairCount ? ` · ${scene.counts.conflict} agents` : ""}
             </Badge>
           )}
           {demoMode && (
@@ -764,6 +958,10 @@ export default function AgentOfficeStage({ agents, claims, events, conflicts, ro
             size="xs"
             onClick={() => {
               setSelectedId(null);
+              setSelectedBeamId(null);
+              setActionFeedback("");
+              setSteeringText("");
+              setModelInput("");
               setDemoMode((prev) => !prev);
             }}
           >
@@ -879,17 +1077,17 @@ export default function AgentOfficeStage({ agents, claims, events, conflicts, ro
             )}
 
             <rect
-              x={748}
+              x={772}
               y={26}
-              width={96}
+              width={82}
               height={12}
               rx={2.5}
               fill="var(--color-surface-2)"
               stroke="var(--color-border)"
               strokeWidth={1}
             />
-            <line x1={760} y1={30.5} x2={822} y2={30.5} stroke="var(--color-primary)" strokeWidth={1.4} opacity={0.7} />
-            <line x1={760} y1={34} x2={804} y2={34} stroke="var(--color-text-muted)" strokeWidth={1.1} opacity={0.55} />
+            <line x1={782} y1={30.5} x2={836} y2={30.5} stroke="var(--color-primary)" strokeWidth={1.4} opacity={0.7} />
+            <line x1={782} y1={34} x2={822} y2={34} stroke="var(--color-text-muted)" strokeWidth={1.1} opacity={0.55} />
 
             <ellipse
               cx={796}
@@ -956,7 +1154,7 @@ export default function AgentOfficeStage({ agents, claims, events, conflicts, ro
               </g>
             )}
 
-            <g transform="translate(668, 282)">
+            <g transform="translate(734, 283)">
               <rect
                 x={0}
                 y={2}
@@ -986,7 +1184,7 @@ export default function AgentOfficeStage({ agents, claims, events, conflicts, ro
               />
             </g>
 
-            <g transform="translate(752, 274)">
+            <g transform="translate(788, 274)">
               <rect
                 x={0}
                 y={6}
@@ -1017,43 +1215,19 @@ export default function AgentOfficeStage({ agents, claims, events, conflicts, ro
             </g>
 
             {scene.conflictBeams.map((beam) => {
-              const mx = Math.round((beam.x1 + beam.x2) / 2);
-              const my = Math.round((beam.y1 + beam.y2) / 2);
-              const fileLabel = shortFileBase(beam.file);
-              const boxWidth = Math.min(144, Math.max(64, fileLabel.length * 6 + 20));
+              const cx = Number.isFinite(beam.controlX) ? beam.controlX : Math.round((beam.x1 + beam.x2) / 2);
+              const cy = Number.isFinite(beam.controlY) ? beam.controlY : Math.round((beam.y1 + beam.y2) / 2);
               return (
-                <g key={beam.id}>
-                  <line
-                    x1={beam.x1}
-                    y1={beam.y1}
-                    x2={beam.x2}
-                    y2={beam.y2}
-                    stroke="#ef4444"
-                    strokeWidth={2.2}
-                    strokeDasharray="6 6"
-                    className="agent-office-beam"
-                  />
-                  <g transform={`translate(${mx}, ${my})`}>
-                    <rect
-                      x={-boxWidth / 2}
-                      y={-10}
-                      width={boxWidth}
-                      height={18}
-                      rx={9}
-                      fill="#ef4444"
-                    />
-                    <text
-                      x={0}
-                      y={2.5}
-                      textAnchor="middle"
-                      fontSize="9"
-                      fontWeight="700"
-                      fill="#ffffff"
-                    >
-                      {fileLabel.slice(0, 22)}
-                    </text>
-                  </g>
-                </g>
+                <path
+                  key={`${beam.id}-arc`}
+                  d={`M ${beam.x1} ${beam.y1} Q ${cx} ${cy} ${beam.x2} ${beam.y2}`}
+                  fill="none"
+                  stroke="#ef4444"
+                  strokeWidth={selectedBeamId === beam.id ? 3 : 2.2}
+                  strokeDasharray="6 6"
+                  className="agent-office-beam cursor-pointer"
+                  onClick={() => handleSelectBeam(beam.id)}
+                />
               );
             })}
 
@@ -1065,6 +1239,52 @@ export default function AgentOfficeStage({ agents, claims, events, conflicts, ro
                 onSelect={handleSelectWorker}
               />
             ))}
+
+            {scene.conflictBeams.map((beam) => {
+              const lx = Number.isFinite(beam.labelX) ? beam.labelX : Math.round((beam.x1 + beam.x2) / 2);
+              const ly = Number.isFinite(beam.labelY) ? beam.labelY : Math.round((beam.y1 + beam.y2) / 2);
+              const fileLabel = shortFileBase(beam.file);
+              const boxWidth = Math.min(148, Math.max(66, fileLabel.length * 6 + 20));
+              const isBeamSelected = selectedBeamId === beam.id;
+              return (
+                <g
+                  key={`${beam.id}-pill`}
+                  transform={`translate(${lx}, ${ly})`}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Inspect conflict on ${fileLabel}`}
+                  className="cursor-pointer"
+                  onClick={() => handleSelectBeam(beam.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      handleSelectBeam(beam.id);
+                    }
+                  }}
+                >
+                  <rect
+                    x={-boxWidth / 2}
+                    y={-10}
+                    width={boxWidth}
+                    height={19}
+                    rx={9.5}
+                    fill="#ef4444"
+                    stroke={isBeamSelected ? "#ffffff" : "none"}
+                    strokeWidth={isBeamSelected ? 1.5 : 0}
+                  />
+                  <text
+                    x={0}
+                    y={2.8}
+                    textAnchor="middle"
+                    fontSize="9"
+                    fontWeight="700"
+                    fill="#ffffff"
+                  >
+                    {fileLabel.slice(0, 22)}
+                  </text>
+                </g>
+              );
+            })}
 
             {scene.workers.length === 0 && !demoMode && (
               <g transform="translate(335, 220)">
@@ -1095,6 +1315,92 @@ export default function AgentOfficeStage({ agents, claims, events, conflicts, ro
         </div>
       )}
 
+      {!collapsed && selectedBeam && (
+        <div className="mt-3 p-3 rounded-[10px] bg-red-500/5 border border-red-500/35">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-2">
+            <div className="flex items-center gap-2 flex-wrap text-xs">
+              <Badge variant="error" size="sm">File Conflict</Badge>
+              <span className="font-mono text-text-main">{selectedBeam.file}</span>
+              <span className="text-text-muted">
+                {selectedBeam.sessionA} vs {selectedBeam.sessionB}
+              </span>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => setSelectedBeamId(null)}
+            >
+              Close
+            </Button>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              disabled={actionBusy}
+              onClick={() =>
+                runCockpitAction(
+                  {
+                    action: "conflict.prioritize",
+                    winnerSessionId: selectedBeam.sessionA,
+                    loserSessionId: selectedBeam.sessionB,
+                    filePath: selectedBeam.file,
+                  },
+                  `Prioritized ${shortSessionTail(selectedBeam.sessionA)} and paused ${shortSessionTail(selectedBeam.sessionB)}.`
+                )
+              }
+            >
+              Prioritize {shortSessionTail(selectedBeam.sessionA)}
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              disabled={actionBusy}
+              onClick={() =>
+                runCockpitAction(
+                  {
+                    action: "conflict.prioritize",
+                    winnerSessionId: selectedBeam.sessionB,
+                    loserSessionId: selectedBeam.sessionA,
+                    filePath: selectedBeam.file,
+                  },
+                  `Prioritized ${shortSessionTail(selectedBeam.sessionB)} and paused ${shortSessionTail(selectedBeam.sessionA)}.`
+                )
+              }
+            >
+              Prioritize {shortSessionTail(selectedBeam.sessionB)}
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              disabled={actionBusy}
+              onClick={() =>
+                runCockpitAction(
+                  {
+                    action: "room.create",
+                    topic: `Conflict: ${shortFileBase(selectedBeam.file)}`,
+                    mode: "conflict-resolution",
+                    createdBy: "human",
+                    ...(selectedBeamProjectRoot ? { projectRoot: selectedBeamProjectRoot } : {}),
+                    members: [selectedBeam.sessionA, selectedBeam.sessionB],
+                  },
+                  "Opened conflict-resolution meeting room."
+                )
+              }
+            >
+              Open Meeting Room
+            </Button>
+          </div>
+          {actionFeedback && (
+            <div className="mt-2 text-[11px] text-text-muted">{actionFeedback}</div>
+          )}
+        </div>
+      )}
+
       {!collapsed && selectedWorker && (
         <div className="mt-3 p-3 rounded-[10px] bg-bg border border-border-subtle">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-2">
@@ -1117,6 +1423,28 @@ export default function AgentOfficeStage({ agents, claims, events, conflicts, ro
               >
                 {selectedWorker.activity.label}
               </Badge>
+              <Badge
+                variant={
+                  selectedWorker.telemetry?.contextPct >= 75
+                    ? "error"
+                    : selectedWorker.telemetry?.contextPct >= 55
+                      ? "warning"
+                      : "success"
+                }
+                size="sm"
+              >
+                Context {selectedWorker.telemetry?.contextPct || 0}%
+              </Badge>
+              {selectedWorker.telemetry?.spendUsd > 0 && (
+                <Badge variant="default" size="sm">
+                  ${selectedWorker.telemetry.spendUsd.toFixed(4)}
+                </Badge>
+              )}
+              {selectedWorker.telemetry?.cacheHitPct > 0 && (
+                <Badge variant="info" size="sm">
+                  Cache {Math.round(selectedWorker.telemetry.cacheHitPct)}%
+                </Badge>
+              )}
             </div>
             <Button
               type="button"
@@ -1192,6 +1520,301 @@ export default function AgentOfficeStage({ agents, claims, events, conflicts, ro
               )}
             </div>
           </div>
+
+          <div className="mt-3 pt-2.5 border-t border-border-subtle flex flex-col gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                disabled={actionBusy}
+                onClick={() => {
+                  const isPaused = selectedWorker.agent?.status === "waiting" || selectedWorker.agent?.status === "idle";
+                  runCockpitAction(
+                    {
+                      action: "agent.heartbeat",
+                      sessionId: selectedWorker.sessionId,
+                      status: isPaused ? "active" : "waiting",
+                    },
+                    isPaused ? "Resumed agent." : "Paused agent."
+                  );
+                }}
+              >
+                {selectedWorker.agent?.status === "waiting" || selectedWorker.agent?.status === "idle"
+                  ? "Resume"
+                  : "Pause"}
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                disabled={actionBusy || selectedWorkerBackups.length === 0}
+                onClick={() => {
+                  const latestBackup = selectedWorkerBackups[0] || null;
+                  const backupId = latestBackup?.id || latestBackup?.backupId || "";
+                  if (!backupId) return;
+                  runCockpitAction(
+                    { action: "shadow.restore", id: backupId, sessionId: selectedWorker.sessionId },
+                    `Restored shadow snapshot ${backupId}.`
+                  );
+                }}
+              >
+                Undo Snapshot
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                disabled={actionBusy}
+                onClick={() => {
+                  const claimPaths = selectedClaimList
+                    .map((c) => (typeof c === "string" ? c : c?.path))
+                    .filter(Boolean);
+                  runCockpitAction(
+                    {
+                      action: "handoff.create",
+                      from: selectedWorker.sessionId,
+                      projectRoot: selectedWorker.agent?.project_root || "",
+                      summary: selectedWorker.agent?.task || "Shift handoff requested from Live Agent Office",
+                      nextAction: "Inspect claimed files, review context, and continue work.",
+                      filesChanged: claimPaths,
+                      contextPct: selectedWorker.telemetry?.contextPct || 0,
+                    },
+                    "Created structured shift handoff packet."
+                  );
+                }}
+              >
+                1-Click Handoff
+              </Button>
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  value={modelInput}
+                  onChange={(e) => setModelInput(e.target.value)}
+                  placeholder={selectedWorker.agent?.model || "model id"}
+                  className="h-7 px-2 rounded-[6px] border border-border bg-surface text-xs text-text-main w-36"
+                />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={actionBusy || !modelInput.trim()}
+                  onClick={() =>
+                    runCockpitAction(
+                      {
+                        action: "agent.heartbeat",
+                        sessionId: selectedWorker.sessionId,
+                        model: modelInput.trim(),
+                      },
+                      `Updated model hint to ${modelInput.trim()}.`
+                    )
+                  }
+                >
+                  Set Model
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={steeringText}
+                onChange={(e) => setSteeringText(e.target.value)}
+                placeholder="Inject <operator_steering> directive..."
+                className="flex-1 h-7 px-2.5 rounded-[6px] border border-border bg-surface text-xs text-text-main"
+              />
+              <Button
+                type="button"
+                variant="primary"
+                size="xs"
+                className="min-w-[92px]"
+                disabled={actionBusy || !steeringText.trim()}
+                onClick={async () => {
+                  const msg = steeringText.trim();
+                  if (!msg) return;
+                  const ok = await runCockpitAction(
+                    {
+                      action: "steering.push",
+                      sessionId: selectedWorker.sessionId,
+                      directive: msg,
+                      source: "agent-office-cockpit",
+                    },
+                    "Injected steering directive."
+                  );
+                  if (ok) setSteeringText("");
+                }}
+              >
+                Send Steer
+              </Button>
+            </div>
+            {actionFeedback && (
+              <div className="text-[11px] text-text-muted">{actionFeedback}</div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {!collapsed && (
+        <div className="mt-3 p-3 rounded-[10px] bg-bg border border-border-subtle">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-text-main">LOUNGE Task Queue</span>
+              <Badge variant="default" size="sm">
+                {queueTasks.filter((t) => t.status === "pending").length} pending
+              </Badge>
+              <Badge variant="info" size="sm">
+                {queueTasks.filter((t) => t.status === "claimed").length} claimed
+              </Badge>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                disabled={queueBusy}
+                onClick={() =>
+                  runQueueAction(
+                    {
+                      action: "claim",
+                      agentId: selectedWorker?.sessionId || "lounge-operator",
+                      ...(selectedProject ? { projectRoot: selectedProject } : {}),
+                      verifyFastPassed: true,
+                    },
+                    "Pulled next task."
+                  )
+                }
+              >
+                Pull Next
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => setQueueOpen((prev) => !prev)}
+              >
+                {queueOpen ? "Hide Queue" : "Manage Queue"}
+              </Button>
+            </div>
+          </div>
+
+          {queueStatusMsg && (
+            <div className="mt-1.5 text-[11px] text-text-muted">{queueStatusMsg}</div>
+          )}
+
+          {queueOpen && (
+            <div className="mt-2.5 space-y-2">
+              <form
+                className="flex flex-wrap items-center gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const title = queueTitle.trim();
+                  if (!title || queueBusy) return;
+                  const allowedDirs = queueAllowedDirs
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  runQueueAction(
+                    {
+                      action: "enqueue",
+                      title,
+                      ...(selectedProject ? { projectRoot: selectedProject } : {}),
+                      ...(allowedDirs.length > 0 ? { allowedDirs } : {}),
+                    },
+                    `Enqueued "${title}".`
+                  ).then(() => {
+                    setQueueTitle("");
+                    setQueueAllowedDirs("");
+                  });
+                }}
+              >
+                <input
+                  type="text"
+                  value={queueTitle}
+                  onChange={(e) => setQueueTitle(e.target.value)}
+                  placeholder="Enqueue next task title..."
+                  className="flex-1 min-w-[180px] h-7 px-2.5 rounded-[6px] border border-border bg-surface text-xs text-text-main"
+                />
+                <input
+                  type="text"
+                  value={queueAllowedDirs}
+                  onChange={(e) => setQueueAllowedDirs(e.target.value)}
+                  placeholder="allowed_dirs (optional csv)"
+                  className="w-48 h-7 px-2.5 rounded-[6px] border border-border bg-surface text-xs text-text-main"
+                />
+                <Button type="submit" variant="primary" size="xs" disabled={queueBusy || !queueTitle.trim()}>
+                  Enqueue
+                </Button>
+              </form>
+
+              {queueTasks.length === 0 ? (
+                <div className="text-[11px] text-text-muted">No queued tasks in LOUNGE.</div>
+              ) : (
+                <ul className="space-y-1.5 max-h-44 overflow-y-auto">
+                  {queueTasks.slice(0, 12).map((task) => (
+                    <li
+                      key={task.id}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[6px] border border-border-subtle bg-surface text-xs"
+                    >
+                      <div className="min-w-0 flex items-center gap-2">
+                        <Badge
+                          variant={
+                            task.status === "completed"
+                              ? "success"
+                              : task.status === "failed"
+                                ? "error"
+                                : task.status === "claimed"
+                                  ? "info"
+                                  : "default"
+                          }
+                          size="sm"
+                        >
+                          {task.status}
+                        </Badge>
+                        <span className="truncate font-medium text-text-main">{task.title}</span>
+                        {task.assignedAgent && (
+                          <span className="text-[11px] font-mono text-text-muted truncate max-w-[110px]">
+                            {task.assignedAgent}
+                          </span>
+                        )}
+                      </div>
+                      {(task.status === "pending" || task.status === "claimed") && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            disabled={queueBusy}
+                            onClick={() =>
+                              runQueueAction(
+                                { action: "complete", id: task.id, result: { source: "dashboard" } },
+                                `Completed "${task.title}".`
+                              )
+                            }
+                          >
+                            Done
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            disabled={queueBusy}
+                            onClick={() =>
+                              runQueueAction(
+                                { action: "fail", id: task.id, error: "Marked failed from dashboard" },
+                                `Failed "${task.title}".`
+                              )
+                            }
+                          >
+                            Fail
+                          </Button>
+                        </div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
         </div>
       )}
     </Card>
@@ -1205,4 +1828,7 @@ AgentOfficeStage.propTypes = {
   conflicts: PropTypes.array,
   rooms: PropTypes.array,
   now: PropTypes.number.isRequired,
+  onAction: PropTypes.func,
+  shadowBackups: PropTypes.array,
+  selectedProject: PropTypes.string,
 };

@@ -161,6 +161,9 @@ function isBlockedHost(host) {
 // resolution — see assertPublicUrlResolved for that). Caller should map to 400.
 export function assertPublicUrl(rawUrl) {
   const parsed = new URL(rawUrl);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Blocked URL: unsupported protocol");
+  }
   const host = normalizeHost(parsed.hostname);
   if (isBlockedHost(host)) throw new Error("Blocked URL: internal host");
 }
@@ -171,6 +174,9 @@ export function assertPublicUrl(rawUrl) {
 // pointed at 127.0.0.1) is rejected too, not just IPs typed directly into the URL.
 export async function assertPublicUrlResolved(rawUrl) {
   const parsed = new URL(rawUrl);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Blocked URL: unsupported protocol");
+  }
   const host = normalizeHost(parsed.hostname);
   if (isBlockedHost(host)) throw new Error("Blocked URL: internal host");
 
@@ -182,34 +188,103 @@ export async function assertPublicUrlResolved(rawUrl) {
   let addresses;
   try {
     addresses = await dns.promises.lookup(host, { all: true, verbatim: true });
-  } catch {
-    // Resolution failure isn't an SSRF signal by itself — let the subsequent
-    // fetch() fail with its own (clearer) network error.
-    return;
+  } catch (err) {
+    throw new Error(`Blocked URL: DNS resolution failed (${err?.code || err?.message || "unknown"})`);
+  }
+  if (!Array.isArray(addresses) || addresses.length === 0) {
+    throw new Error("Blocked URL: DNS resolution returned no addresses");
   }
   for (const { address, family } of addresses) {
     if (family === 4 ? isBlockedIpv4(address) : isBlockedIpv6Groups(parseIPv6ToGroups(address) || [])) {
       throw new Error("Blocked URL: hostname resolves to an internal host");
     }
   }
+  return { host, addresses };
 }
 
-// fetch() with SSRF-safe manual redirect handling: each hop's target is
-// re-validated through assertPublicUrlResolved before being followed, so a
-// validated public URL can't 30x its way to an internal target. Bounded to
-// maxRedirects hops (fetch's own default following behavior has no bound
-// relevant here since we never let it auto-follow).
+async function createPinnedDispatcher(expectedHost, addresses) {
+  if (!expectedHost || !Array.isArray(addresses) || addresses.length === 0) return null;
+  const { Agent } = await import("undici");
+  return new Agent({
+    keepAliveTimeout: 100,
+    keepAliveMaxTimeout: 100,
+    connect: {
+      lookup(hostname, opts, callback) {
+        const cb = typeof opts === "function" ? opts : callback;
+        const normalized = normalizeHost(hostname);
+        if (normalized !== expectedHost) {
+          cb(new Error("Blocked URL: hostname mismatch during pinned lookup"));
+          return;
+        }
+        if (opts && typeof opts === "object" && opts.all) {
+          cb(null, addresses.map((a) => ({ address: a.address, family: a.family })));
+          return;
+        }
+        cb(null, addresses[0].address, addresses[0].family);
+      },
+    },
+  });
+}
+
+async function closeDispatcher(dispatcher, immediate = false) {
+  if (!dispatcher) return;
+  try {
+    if (immediate && typeof dispatcher.destroy === "function") {
+      await dispatcher.destroy();
+    } else if (typeof dispatcher.close === "function") {
+      await dispatcher.close();
+    }
+  } catch {}
+}
+
+const REDIRECT_STRIPPED_HEADERS = [
+  "authorization",
+  "x-api-key",
+  "cookie",
+  "proxy-authorization",
+];
+
 export async function fetchPublic(url, init = {}, { maxRedirects = 5 } = {}) {
-  await assertPublicUrlResolved(url);
+  let resolved = await assertPublicUrlResolved(url);
   let currentUrl = url;
+  let currentInit = init;
+  const isMockFetch = Boolean(globalThis.fetch?.mock);
   for (let hop = 0; ; hop++) {
-    const res = await fetch(currentUrl, { ...init, redirect: "manual" });
-    const isRedirect = res.status >= 300 && res.status < 400;
-    const location = isRedirect ? res.headers.get("location") : null;
-    if (!location) return res;
-    if (hop >= maxRedirects) throw new Error("Blocked URL: too many redirects");
-    const nextUrl = new URL(location, currentUrl).toString();
-    await assertPublicUrlResolved(nextUrl);
-    currentUrl = nextUrl;
+    let pinnedDispatcher = !isMockFetch && !currentInit.dispatcher && resolved?.addresses?.length
+      ? await createPinnedDispatcher(resolved.host, resolved.addresses)
+      : null;
+    try {
+      const res = await fetch(currentUrl, {
+        ...currentInit,
+        redirect: "manual",
+        ...(pinnedDispatcher ? { dispatcher: pinnedDispatcher } : {}),
+      });
+      const isRedirect = res.status >= 300 && res.status < 400;
+      const location = isRedirect ? res.headers.get("location") : null;
+      if (!location) {
+        if (pinnedDispatcher) {
+          void closeDispatcher(pinnedDispatcher, false);
+          pinnedDispatcher = null;
+        }
+        return res;
+      }
+      await res.body?.cancel?.().catch(() => {});
+      await closeDispatcher(pinnedDispatcher, true);
+      pinnedDispatcher = null;
+      if (hop >= maxRedirects) throw new Error("Blocked URL: too many redirects");
+      const nextUrl = new URL(location, currentUrl).toString();
+      resolved = await assertPublicUrlResolved(nextUrl);
+      if (new URL(nextUrl).origin !== new URL(currentUrl).origin && currentInit.headers) {
+        const nextHeaders = new Headers(currentInit.headers);
+        for (const h of REDIRECT_STRIPPED_HEADERS) {
+          nextHeaders.delete(h);
+        }
+        currentInit = { ...currentInit, headers: nextHeaders };
+      }
+      currentUrl = nextUrl;
+    } catch (err) {
+      await closeDispatcher(pinnedDispatcher, true);
+      throw err;
+    }
   }
 }

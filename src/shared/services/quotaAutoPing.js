@@ -11,6 +11,7 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { refreshAndUpdateCredentials } from "@/app/api/usage/[connectionId]/route.js";
 import { QUOTA_AUTOPING_CONFIG } from "@/shared/constants/config";
 import { getDuePingSlot, normalizePingSchedule } from "@/shared/services/quotaPingSchedule";
+import { reconcileQuotaReset } from "@/shared/services/quotaAutoPark";
 
 const C = QUOTA_AUTOPING_CONFIG;
 const CLAUDE_PING_URL = "https://api.anthropic.com/v1/messages?beta=true";
@@ -224,6 +225,10 @@ async function pingConnection(conn, provider, providerConfig, handler, deps, sta
   if (providerConfig.skipWhenBlockingQuotaExhausted && hasExhaustedBlockingQuota(quotas, providerConfig.quotaKey)) return;
   if (isQuotaExhausted(quota)) return;
 
+  try {
+    await reconcileQuotaReset({ provider, connectionId: connection.id, quotaRecovered: true });
+  } catch {}
+
   const now = Date.now();
   let resetKey = resetAt ? normalizeResetKey(resetAt) : null;
 
@@ -326,6 +331,9 @@ export async function runQuotaAutoPingTick(deps = createDefaultDeps(), state = g
   } catch (e) {
     console.warn("[AutoPing] tick error:", e.message);
   } finally {
+    try {
+      await reconcileQuotaReset({});
+    } catch {}
     state.running = false;
   }
 }

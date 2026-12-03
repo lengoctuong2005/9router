@@ -8,6 +8,7 @@ import { PROVIDERS } from "../../config/providers.js";
 import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLine } from "./requestDetail.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
+import { buildToolTruncationErrorPayload, findTruncatedToolNames } from "../../utils/streamHelpers.js";
 
 // Responses-API providers (e.g. codex) may emit SSE without content-type + use Responses output shape
 const isResponsesProvider = (p) => PROVIDERS[p]?.format === FORMATS.OPENAI_RESPONSES;
@@ -253,8 +254,30 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
         : {};
       let finalResp;
 
-      // Extract tool calls from Responses API output (function_call items)
-      const funcCallItems = (jsonResponse.output || []).filter(item => item.type === "function_call");
+      const funcCallItems = (jsonResponse.output || []).filter(item => item.type === "function_call" || item.type === "custom_tool_call");
+      const isMaxTokensIncomplete = jsonResponse.status === "incomplete" &&
+        jsonResponse.incomplete_details?.reason === "max_output_tokens";
+      if (isMaxTokensIncomplete) {
+        const truncatedTools = findTruncatedToolNames(
+          funcCallItems.map((item) => ({
+            name: item.name || "tool",
+            arguments: typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments || {}),
+          }))
+        );
+        if (truncatedTools.length > 0) {
+          const payload = buildToolTruncationErrorPayload(truncatedTools);
+          return {
+            success: false,
+            status: 422,
+            error: payload.message,
+            response: new Response(JSON.stringify({ error: payload }), {
+              status: 422,
+              headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+            }),
+          };
+        }
+      }
+
       const toolCalls = funcCallItems.map((item, idx) => ({
         id: item.call_id || `call_${item.name}_${Date.now()}_${idx}`,
         type: "function",
@@ -268,7 +291,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
       if (sourceFormat === FORMATS.ANTIGRAVITY || sourceFormat === FORMATS.GEMINI || sourceFormat === FORMATS.GEMINI_CLI) {
         finalResp = {
           response: {
-            candidates: [{ content: { role: "model", parts: [{ text: textContent || "" }] }, finishReason: "STOP", index: 0 }],
+            candidates: [{ content: { role: "model", parts: [{ text: textContent || "" }] }, finishReason: isMaxTokensIncomplete ? "MAX_TOKENS" : "STOP", index: 0 }],
             usageMetadata: { promptTokenCount: inTokens, candidatesTokenCount: outTokens, totalTokenCount: inTokens + outTokens },
             modelVersion: model,
             responseId: jsonResponse.id || `resp_${Date.now()}`
@@ -278,7 +301,9 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
         const message = { role: "assistant", content: textContent || (hasToolCalls ? null : "") };
         if (hasToolCalls) message.tool_calls = toolCalls;
         const responseDone = jsonResponse.status === "completed" || jsonResponse.status === "done";
-        const finishReason = hasToolCalls ? "tool_calls" : (responseDone ? "stop" : (jsonResponse.status || "stop"));
+        const finishReason = isMaxTokensIncomplete
+          ? "length"
+          : (hasToolCalls ? "tool_calls" : (responseDone ? "stop" : (jsonResponse.status || "stop")));
         finalResp = {
           id: jsonResponse.id || `chatcmpl-${Date.now()}`,
           object: "chat.completion",
@@ -321,6 +346,29 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
     }
 
     if (onRequestSuccess) await onRequestSuccess();
+
+    const finishReason = String(parsed.choices?.[0]?.finish_reason || "").toLowerCase();
+    if (finishReason === "length" || finishReason === "max_tokens") {
+      const truncatedTools = findTruncatedToolNames(
+        (parsed.choices?.[0]?.message?.tool_calls || []).map((tc) => ({
+          name: tc?.function?.name,
+          arguments: tc?.function?.arguments,
+        }))
+      );
+      if (truncatedTools.length > 0) {
+        const payload = buildToolTruncationErrorPayload(truncatedTools);
+        appendLog({ status: "FAILED 422" });
+        return {
+          success: false,
+          status: 422,
+          error: payload.message,
+          response: new Response(JSON.stringify({ error: payload }), {
+            status: 422,
+            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+          }),
+        };
+      }
+    }
 
     const usage = parsed.usage || {};
     appendLog({ tokens: usage, status: "200 OK" });

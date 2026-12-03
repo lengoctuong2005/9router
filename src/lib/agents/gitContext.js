@@ -1,8 +1,10 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { scrubChildEnv } from "../../../open-sse/utils/secretRedactor.js";
 
 const CACHE_TTL_MS = 30_000;
+const MAX_CACHE_ENTRIES = 256;
 const GIT_TIMEOUT_MS = 300;
 const gitContextCache = new Map();
 
@@ -19,6 +21,7 @@ function normalizeDir(dirPath) {
 function runGit(args, cwd) {
   return execFileSync("git", args, {
     cwd,
+    env: { ...scrubChildEnv(process.env), GIT_OPTIONAL_LOCKS: "0" },
     timeout: GIT_TIMEOUT_MS,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
@@ -72,6 +75,20 @@ export function resolveGitContext(cwd, options = {}) {
     value = null;
   }
 
+  if (gitContextCache.has(normCwd)) {
+    gitContextCache.delete(normCwd);
+  } else if (gitContextCache.size >= MAX_CACHE_ENTRIES) {
+    for (const [k, entry] of gitContextCache) {
+      if (now - entry.ts >= CACHE_TTL_MS) {
+        gitContextCache.delete(k);
+      }
+    }
+    while (gitContextCache.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = gitContextCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      gitContextCache.delete(oldestKey);
+    }
+  }
   gitContextCache.set(normCwd, { ts: now, value });
   return value;
 }

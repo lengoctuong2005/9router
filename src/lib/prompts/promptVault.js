@@ -165,6 +165,7 @@ function getDb() {
     PRAGMA synchronous = NORMAL;
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
+    PRAGMA wal_autocheckpoint = 1000;
 
     CREATE TABLE IF NOT EXISTS prompt_sessions (
       session_id TEXT PRIMARY KEY,

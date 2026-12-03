@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
+import Link from "next/link";
 import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, useSensors } from "@dnd-kit/core";
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
@@ -82,14 +83,53 @@ export default function CombosPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const { copied, copy } = useCopyToClipboard();
 
+  const fetchData = useCallback(async () => {
+    try {
+      const [combosRes, providersRes, settingsRes] = await Promise.all([
+        fetch("/api/combos"),
+        fetch("/api/providers"),
+        fetch("/api/settings"),
+      ]);
+      const combosData = await combosRes.json();
+      const providersData = await providersRes.json();
+      const settingsData = settingsRes.ok ? await settingsRes.json() : {};
+
+      // Only LLM combos here - webSearch/webFetch combos belong to media-providers/web
+      if (combosRes.ok) setCombos((combosData.combos || []).filter(c => !c.kind || c.kind === "llm"));
+      if (providersRes.ok) {
+        setActiveProviders((providersData.connections || []).filter((c) => c.isActive !== false));
+      }
+      setComboStrategies(settingsData.comboStrategies || {});
+      const rawAdapter = settingsData.capacityAdapter || {};
+      const normalized = {};
+      for (const cap of CAPACITY_ADAPTER_CAPS) {
+        normalized[cap.key] = normalizeCapEntry(rawAdapter[cap.key]);
+      }
+      setCapacityAdapter(normalized);
+    } catch (error) {
+      console.log("Error fetching data:", error);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    fetchData();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    const id = setTimeout(() => {
+      fetchData();
+    }, 0);
+    return () => clearTimeout(id);
+  }, [fetchData]);
 
   // Drop stale selection when the combo list changes (delete / refresh).
   useEffect(() => {
     const alive = new Set(combos.map((c) => c.id));
-    setSelectedIds((prev) => prev.filter((id) => alive.has(id)));
+    const id = setTimeout(() => {
+      setSelectedIds((prev) => {
+        const next = prev.filter((item) => alive.has(item));
+        return next.length === prev.length ? prev : next;
+      });
+    }, 0);
+    return () => clearTimeout(id);
   }, [combos]);
 
   const selectedCombos = combos.filter((c) => selectedIds.includes(c.id));
@@ -178,36 +218,6 @@ export default function CombosPage() {
       alert(`Failed to preview ${label}`);
     } finally {
       setPresetLoading(null);
-    }
-  };
-
-  const fetchData = async () => {
-    try {
-      const [combosRes, providersRes, settingsRes] = await Promise.all([
-        fetch("/api/combos"),
-        fetch("/api/providers"),
-        fetch("/api/settings"),
-      ]);
-      const combosData = await combosRes.json();
-      const providersData = await providersRes.json();
-      const settingsData = settingsRes.ok ? await settingsRes.json() : {};
-
-      // Only LLM combos here - webSearch/webFetch combos belong to media-providers/web
-      if (combosRes.ok) setCombos((combosData.combos || []).filter(c => !c.kind || c.kind === "llm"));
-      if (providersRes.ok) {
-        setActiveProviders((providersData.connections || []).filter((c) => c.isActive !== false));
-      }
-      setComboStrategies(settingsData.comboStrategies || {});
-      const rawAdapter = settingsData.capacityAdapter || {};
-      const normalized = {};
-      for (const cap of CAPACITY_ADAPTER_CAPS) {
-        normalized[cap.key] = normalizeCapEntry(rawAdapter[cap.key]);
-      }
-      setCapacityAdapter(normalized);
-    } catch (error) {
-      console.log("Error fetching data:", error);
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -659,6 +669,9 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
   const [showJudgeSelect, setShowJudgeSelect] = useState(false);
   const [showRouterSelect, setShowRouterSelect] = useState(false);
   const [showPolicyModal, setShowPolicyModal] = useState(false);
+  const [probing, setProbing] = useState(false);
+  const [probeResult, setProbeResult] = useState(null);
+  const [probeError, setProbeError] = useState(null);
   const current = strategy.fallbackStrategy || "fallback";
   const judge = strategy.judgeModel || "";
   const routerModel = strategy.routerModel || "";
@@ -668,6 +681,30 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
   // generic patterns and under-report the limits. getCaps carries the server's
   // answer for /api/models.
   const comboCaps = aggregateComboCapabilities(combo.models, comboByName, getCaps);
+
+  const handleTestChain = async (e) => {
+    e.stopPropagation();
+    if (probing) return;
+    setProbing(true);
+    setProbeError(null);
+    try {
+      const res = await fetch(`/api/combos/${encodeURIComponent(combo.id)}/probe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ liveProbe: true, testCapabilities: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setProbeError(data.error || `Probe failed (${res.status})`);
+      } else {
+        setProbeResult(data);
+      }
+    } catch (err) {
+      setProbeError(err?.message || "Probe failed");
+    } finally {
+      setProbing(false);
+    }
+  };
 
   return (
     <Card padding="sm" className={`group ${selected ? "ring-1 ring-primary/40 bg-primary/[0.03]" : ""}`}>
@@ -801,7 +838,18 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
             />
           </div>
 
-          <div className="grid grid-cols-3 gap-1 sm:flex">
+          <div className="grid grid-cols-4 gap-1 sm:flex">
+            <button
+              onClick={handleTestChain}
+              disabled={probing}
+              className="flex flex-col items-center rounded px-2 py-1 text-text-muted transition-colors hover:bg-black/5 hover:text-primary disabled:opacity-50 dark:hover:bg-white/5"
+              title="Probe combo chain health and capabilities"
+            >
+              <span className={`material-symbols-outlined text-[18px] ${probing ? "animate-spin" : ""}`}>
+                {probing ? "progress_activity" : "network_check"}
+              </span>
+              <span className="text-[10px] leading-tight">{probing ? "Testing" : "Test Chain"}</span>
+            </button>
             <button
               onClick={(e) => { e.stopPropagation(); onCopy(combo.name, `combo-${combo.id}`); }}
               className="flex flex-col items-center rounded px-2 py-1 text-text-muted transition-colors hover:bg-black/5 hover:text-primary dark:hover:bg-white/5"
@@ -831,6 +879,81 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
           </div>
         </div>
       </div>
+
+      {(probeError || probeResult) && (
+        <div className="mt-2.5 border-t border-border/50 pt-2 text-xs">
+          {probeError ? (
+            <div className="flex items-center justify-between gap-2 text-red-500">
+              <span>{probeError}</span>
+              <button
+                onClick={() => setProbeError(null)}
+                className="p-0.5 text-text-muted hover:text-text-main"
+                title="Dismiss"
+              >
+                <span className="material-symbols-outlined text-[14px]">close</span>
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between text-[11px] text-text-muted">
+                <span>
+                  Chain probe: {probeResult.healthyCount}/{probeResult.totalCount} healthy
+                </span>
+                <button
+                  onClick={() => setProbeResult(null)}
+                  className="p-0.5 text-text-muted hover:text-text-main"
+                  title="Dismiss probe results"
+                >
+                  <span className="material-symbols-outlined text-[14px]">close</span>
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(probeResult.models || []).map((hop, idx) => {
+                  const circuitState = hop.circuit?.state || "closed";
+                  const caps = hop.capabilities || {};
+                  const capDotClass = (val) => {
+                    if (val === "pass" || val === "supported") return "bg-emerald-500";
+                    if (val === "supported_unprobed" || val === "unprobed") return "bg-amber-500";
+                    if (val === "unsupported") return "bg-gray-400";
+                    return "bg-red-500";
+                  };
+                  const capSuffix = (val) => (val === "supported_unprobed" || val === "unprobed" ? " (unprobed)" : "");
+                  return (
+                    <div
+                      key={`${hop.model || "invalid"}-${idx}`}
+                      className="inline-flex flex-wrap items-center gap-2 rounded border border-border/60 bg-black/[0.02] px-2 py-1 text-[11px] dark:bg-white/[0.02]"
+                      title={hop.error || hop.status}
+                    >
+                      <span className={`size-1.5 rounded-full ${hop.healthy ? "bg-emerald-500" : "bg-red-500"}`} />
+                      <code className="font-mono text-text-main">{hop.model || "invalid"}</code>
+                      <span className="text-text-muted">
+                        {hop.latencyMs != null ? `${hop.latencyMs}ms` : "-"}
+                      </span>
+                      <span className="rounded bg-black/5 px-1 py-0.5 font-mono text-[10px] text-text-muted dark:bg-white/5">
+                        {circuitState}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 text-[10px] text-text-muted">
+                        <span className="inline-flex items-center gap-1" title={`Text: ${caps.text || "unknown"}`}>
+                          <span className={`size-1.5 rounded-full ${capDotClass(caps.text)}`} />
+                          Text{capSuffix(caps.text)}
+                        </span>
+                        <span className="inline-flex items-center gap-1" title={`Tool: ${caps.toolCall || "unknown"}`}>
+                          <span className={`size-1.5 rounded-full ${capDotClass(caps.toolCall)}`} />
+                          Tool{capSuffix(caps.toolCall)}
+                        </span>
+                        <span className="inline-flex items-center gap-1" title={`Vision: ${caps.vision || "unknown"}`}>
+                          <span className={`size-1.5 rounded-full ${capDotClass(caps.vision)}`} />
+                          Vision{capSuffix(caps.vision)}
+                        </span>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Judge model picker (single-select; combo members make natural judges too) */}
       {showJudgeSelect && (
@@ -1217,7 +1340,11 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
   };
 
   useEffect(() => {
-    if (isOpen) fetchModalData();
+    if (!isOpen) return undefined;
+    const id = setTimeout(() => {
+      fetchModalData();
+    }, 0);
+    return () => clearTimeout(id);
   }, [isOpen]);
 
   const validateName = (value) => {

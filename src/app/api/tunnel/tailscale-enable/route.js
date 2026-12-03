@@ -12,6 +12,7 @@ export async function POST() {
     return NextResponse.json(result);
   } catch (error) {
     console.error("Tailscale enable error:", error.message);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    const status = error?.code === "EXTERNAL_AUTH_REQUIRED" ? 403 : 500;
+    return NextResponse.json({ error: error.message, code: error?.code || null }, { status });
   }
 }

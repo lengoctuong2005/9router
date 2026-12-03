@@ -1,9 +1,19 @@
 // Tool call helper functions for translator
 
+import crypto from "node:crypto";
 import { FORMATS } from "../formats.js";
 
 // Anthropic tool_use.id must match: ^[a-zA-Z0-9_-]+$
 const TOOL_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+
+export function clampToolCallId(id, maxLen = 40) {
+  if (typeof id !== "string" || !id || !Number.isFinite(maxLen) || maxLen <= 0 || id.length <= maxLen) {
+    return id;
+  }
+  const digest = crypto.createHash("sha256").update(id).digest("hex").slice(0, 8);
+  const prefixLen = Math.max(1, maxLen - digest.length - 1);
+  return `${id.slice(0, prefixLen)}_${digest}`;
+}
 
 // Fallback streaming tool_call id when provider omits one (index optional)
 export function fallbackToolCallId(index) {
@@ -23,20 +33,36 @@ function sanitizeToolId(id) {
   return sanitized.length > 0 ? sanitized : null;
 }
 
-function allocateUniqueToolId(rawId, fallbackId, usedIds) {
-  const sanitized = sanitizeToolId(rawId);
-  let candidate = sanitized && !usedIds.has(sanitized) ? sanitized : fallbackId;
+function allocateUniqueToolId(rawId, fallbackId, usedIds, maxIdLength = null) {
+  let sanitized = sanitizeToolId(rawId);
+  let fallback = sanitizeToolId(fallbackId) || "call_0";
+  if (maxIdLength !== null) {
+    if (sanitized && sanitized.length > maxIdLength) sanitized = clampToolCallId(sanitized, maxIdLength);
+    if (fallback.length > maxIdLength) fallback = clampToolCallId(fallback, maxIdLength);
+  }
+  let candidate = sanitized && !usedIds.has(sanitized) ? sanitized : fallback;
   if (usedIds.has(candidate)) {
     let suffix = 1;
-    while (usedIds.has(`${candidate}_${suffix}`)) suffix++;
-    candidate = `${candidate}_${suffix}`;
+    while (true) {
+      const next = maxIdLength !== null
+        ? clampToolCallId(`${candidate}_${suffix}`, maxIdLength)
+        : `${candidate}_${suffix}`;
+      if (!usedIds.has(next)) {
+        candidate = next;
+        break;
+      }
+      suffix++;
+    }
   }
   usedIds.add(candidate);
   return candidate;
 }
 
-export function ensureToolCallIds(body) {
-  if (!body.messages || !Array.isArray(body.messages)) return body;
+export function ensureToolCallIds(body, options = {}) {
+  if (!body?.messages || !Array.isArray(body.messages)) return body;
+  const maxIdLength = Number.isFinite(options?.maxIdLength) && options.maxIdLength > 0
+    ? options.maxIdLength
+    : null;
 
   let activeRemap = new Map();
   let activeOrderedIds = [];
@@ -55,11 +81,15 @@ export function ensureToolCallIds(body) {
         for (let j = 0; j < msg.tool_calls.length; j++) {
           const tc = msg.tool_calls[j];
           const rawId = tc.id;
-          const needsRegen = !rawId || !TOOL_ID_PATTERN.test(rawId) || usedIds.has(rawId);
+          const needsRegen =
+            !rawId ||
+            !TOOL_ID_PATTERN.test(rawId) ||
+            usedIds.has(rawId) ||
+            (maxIdLength !== null && rawId.length > maxIdLength);
           if (needsRegen) {
             const fallback = generateToolCallId(i, j, tc.function?.name);
-            const finalId = allocateUniqueToolId(rawId, fallback, usedIds);
-            if (typeof rawId === "string" && rawId.length > 0 && finalId !== rawId && !activeRemap.has(rawId) && !usedIds.has(rawId)) {
+            const finalId = allocateUniqueToolId(rawId, fallback, usedIds, maxIdLength);
+            if (typeof rawId === "string" && rawId.length > 0 && finalId !== rawId && !activeRemap.has(rawId)) {
               activeRemap.set(rawId, finalId);
             }
             tc.id = finalId;
@@ -81,11 +111,15 @@ export function ensureToolCallIds(body) {
           const block = msg.content[k];
           if (block?.type === "tool_use") {
             const rawId = block.id;
-            const needsRegen = !rawId || !TOOL_ID_PATTERN.test(rawId) || usedIds.has(rawId);
+            const needsRegen =
+              !rawId ||
+              !TOOL_ID_PATTERN.test(rawId) ||
+              usedIds.has(rawId) ||
+              (maxIdLength !== null && rawId.length > maxIdLength);
             if (needsRegen) {
               const fallback = generateToolCallId(i, k, block.name);
-              const finalId = allocateUniqueToolId(rawId, fallback, usedIds);
-              if (typeof rawId === "string" && rawId.length > 0 && finalId !== rawId && !activeRemap.has(rawId) && !usedIds.has(rawId)) {
+              const finalId = allocateUniqueToolId(rawId, fallback, usedIds, maxIdLength);
+              if (typeof rawId === "string" && rawId.length > 0 && finalId !== rawId && !activeRemap.has(rawId)) {
                 activeRemap.set(rawId, finalId);
               }
               block.id = finalId;
@@ -101,16 +135,23 @@ export function ensureToolCallIds(body) {
 
     if (msg.role === "tool") {
       const rawId = msg.tool_call_id;
-      if (typeof rawId === "string" && activeRemap.has(rawId) && !answeredInTurn.has(activeRemap.get(rawId))) {
-        msg.tool_call_id = activeRemap.get(rawId);
-        answeredInTurn.add(msg.tool_call_id);
-      } else if (!rawId || !TOOL_ID_PATTERN.test(rawId) || answeredInTurn.has(rawId)) {
+      const mapped = typeof rawId === "string" ? activeRemap.get(rawId) : null;
+      if (mapped && !answeredInTurn.has(mapped)) {
+        msg.tool_call_id = mapped;
+        answeredInTurn.add(mapped);
+      } else if (
+        !rawId ||
+        !TOOL_ID_PATTERN.test(rawId) ||
+        answeredInTurn.has(rawId) ||
+        (maxIdLength !== null && rawId.length > maxIdLength)
+      ) {
         const nextUnanswered = activeOrderedIds.find(id => !answeredInTurn.has(id));
         if (nextUnanswered) {
           msg.tool_call_id = nextUnanswered;
           answeredInTurn.add(nextUnanswered);
-        } else if (!rawId || !TOOL_ID_PATTERN.test(rawId)) {
-          msg.tool_call_id = sanitizeToolId(rawId) || generateToolCallId(i, 0);
+        } else {
+          const base = sanitizeToolId(rawId) || generateToolCallId(i, 0);
+          msg.tool_call_id = maxIdLength !== null ? clampToolCallId(base, maxIdLength) : base;
         }
       } else {
         answeredInTurn.add(rawId);
@@ -122,16 +163,23 @@ export function ensureToolCallIds(body) {
         const block = msg.content[k];
         if (block?.type === "tool_result") {
           const rawId = block.tool_use_id;
-          if (typeof rawId === "string" && activeRemap.has(rawId) && !answeredInTurn.has(activeRemap.get(rawId))) {
-            block.tool_use_id = activeRemap.get(rawId);
-            answeredInTurn.add(block.tool_use_id);
-          } else if (!rawId || !TOOL_ID_PATTERN.test(rawId) || answeredInTurn.has(rawId)) {
+          const mapped = typeof rawId === "string" ? activeRemap.get(rawId) : null;
+          if (mapped && !answeredInTurn.has(mapped)) {
+            block.tool_use_id = mapped;
+            answeredInTurn.add(mapped);
+          } else if (
+            !rawId ||
+            !TOOL_ID_PATTERN.test(rawId) ||
+            answeredInTurn.has(rawId) ||
+            (maxIdLength !== null && rawId.length > maxIdLength)
+          ) {
             const nextUnanswered = activeOrderedIds.find(id => !answeredInTurn.has(id));
             if (nextUnanswered) {
               block.tool_use_id = nextUnanswered;
               answeredInTurn.add(nextUnanswered);
-            } else if (!rawId || !TOOL_ID_PATTERN.test(rawId)) {
-              block.tool_use_id = sanitizeToolId(rawId) || generateToolCallId(i, k);
+            } else {
+              const base = sanitizeToolId(rawId) || generateToolCallId(i, k);
+              block.tool_use_id = maxIdLength !== null ? clampToolCallId(base, maxIdLength) : base;
             }
           } else {
             answeredInTurn.add(rawId);

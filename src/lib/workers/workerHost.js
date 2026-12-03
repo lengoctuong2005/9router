@@ -1,8 +1,10 @@
+import os from "node:os";
 import path from "node:path";
 import Module, { createRequire, register } from "node:module";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { callIpc, createIpcServer, probeIpc, resolveIpcAddress } from "../ipc/processBus.js";
+import { computeResourceBudget, killProcessGroup, runHousekeepingPass } from "./housekeeper.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -138,6 +140,8 @@ export async function startWorkerHost(opts = {}) {
     "headroom.restart": (params) => headroom.restartHeadroomProxy(params || {}),
     "pxpipe.status": () => pxpipe.getPxpipeStatus(),
     "pxpipe.healthCheck": (params) => pxpipe.runHealthCheck(params || {}),
+    "housekeeper.run": (params) => runHousekeepingPass({ dataDir: opts.dataDir || process.env.DATA_DIR, ...(params || {}) }),
+    "resource.budget": (params) => computeResourceBudget(params || {}),
   };
 
   const ipcServer = await createIpcServer("workers", handlers, {
@@ -145,8 +149,10 @@ export async function startWorkerHost(opts = {}) {
     address: opts.address,
   });
 
+  const totalMemMb = Math.floor(os.totalmem() / (1024 * 1024));
+  const defaultMaxMb = Math.min(1024, Math.max(256, Math.floor(totalMemMb * 0.25)));
   let memTimer = null;
-  const maxMb = Number(opts.maxMb ?? process.env.NINEROUTER_WORKER_MAX_MB);
+  const maxMb = Number(opts.maxMb ?? process.env.NINEROUTER_WORKER_MAX_MB ?? defaultMaxMb);
   if (Number.isFinite(maxMb) && maxMb > 0) {
     const maxBytes = maxMb * 1024 * 1024;
     memTimer = setInterval(async () => {
@@ -159,10 +165,22 @@ export async function startWorkerHost(opts = {}) {
     memTimer.unref?.();
   }
 
+  const housekeeperIntervalMs = Number(opts.housekeeperIntervalMs ?? process.env.NINEROUTER_HOUSEKEEPER_INTERVAL_MS ?? 3_600_000);
+  let housekeepTimer = null;
+  if (Number.isFinite(housekeeperIntervalMs) && housekeeperIntervalMs > 0) {
+    housekeepTimer = setInterval(() => {
+      try {
+        runHousekeepingPass({ dataDir: opts.dataDir || process.env.DATA_DIR });
+      } catch {}
+    }, housekeeperIntervalMs);
+    housekeepTimer.unref?.();
+  }
+
   return {
     address: ipcServer.address,
     async close() {
       if (memTimer) clearInterval(memTimer);
+      if (housekeepTimer) clearInterval(housekeepTimer);
       await ipcServer.close();
     },
   };
@@ -206,9 +224,7 @@ export async function ensureWorkerHost(opts = {}) {
 
   supervisorState.starting = (async () => {
     if (isChildAlive(supervisorState.child)) {
-      try {
-        supervisorState.child.kill("SIGTERM");
-      } catch {}
+      killProcessGroup(supervisorState.child.pid, "SIGTERM");
     }
 
     const env = {
@@ -221,7 +237,7 @@ export async function ensureWorkerHost(opts = {}) {
     const child = spawn(process.execPath, [__filename], {
       env,
       stdio: ["ignore", "ignore", "pipe"],
-      detached: false,
+      detached: process.platform !== "win32",
       windowsHide: true,
     });
 
@@ -258,9 +274,7 @@ export async function ensureWorkerHost(opts = {}) {
       await new Promise((r) => setTimeout(r, 25));
     }
 
-    try {
-      child.kill("SIGKILL");
-    } catch {}
+    killProcessGroup(child.pid, "SIGKILL");
     if (supervisorState.child === child) {
       supervisorState.child = null;
     }
@@ -311,16 +325,12 @@ export async function stopWorkerHost() {
       resolve();
     };
     child.once("exit", finish);
-    try {
-      child.kill("SIGTERM");
-    } catch {
+    if (!killProcessGroup(child.pid, "SIGTERM")) {
       finish();
     }
     const timer = setTimeout(() => {
       if (isChildAlive(child)) {
-        try {
-          child.kill("SIGKILL");
-        } catch {}
+        killProcessGroup(child.pid, "SIGKILL");
       }
       finish();
     }, 1000);

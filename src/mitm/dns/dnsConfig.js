@@ -5,6 +5,7 @@ const os = require("os");
 const { log, err } = require("../logger");
 const { TOOL_HOSTS } = require("../../shared/constants/mitmToolHosts.js");
 const { runElevatedPowerShell, isAdmin } = require("../winElevated.js");
+const { scrubChildEnv } = require("../../../open-sse/utils/secretRedactor.js");
 
 /**
  * Atomic-ish write for Windows hosts file with rollback on failure.
@@ -41,7 +42,7 @@ const HOSTS_FILE = IS_WIN
 function isSudoAvailable() {
   if (IS_WIN) return false;
   try {
-    execSync("command -v sudo", { stdio: "ignore", windowsHide: true });
+    execSync("command -v sudo", { stdio: "ignore", windowsHide: true, env: scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]) });
     return true;
   } catch {
     return false;
@@ -51,7 +52,7 @@ function isSudoAvailable() {
 function canRunSudoWithoutPassword() {
   if (IS_WIN || !isSudoAvailable()) return true;
   try {
-    execSync("sudo -n true", { stdio: "ignore", windowsHide: true });
+    execSync("sudo -n true", { stdio: "ignore", windowsHide: true, env: scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]) });
     return true;
   } catch {
     return false;
@@ -69,9 +70,13 @@ function isSudoPasswordRequired() {
 function execWithPassword(command, password) {
   return new Promise((resolve, reject) => {
     const useSudo = isSudoAvailable();
+    if (useSudo && (typeof password !== "string" || /[\r\n]/.test(password))) {
+      return reject(new Error("Invalid sudo password"));
+    }
+    const env = scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]);
     const child = useSudo
-      ? spawn("sudo", ["-S", "sh", "-c", command], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true })
-      : spawn("sh", ["-c", command], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      ? spawn("sudo", ["-S", "sh", "-c", command], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env })
+      : spawn("sh", ["-c", command], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env });
 
     let stdout = "";
     let stderr = "";
@@ -241,12 +246,13 @@ function removeAllDNSEntriesSync() {
     const next = filtered.replace(/[\r\n\s]+$/g, "") + eol;
     if (next === content) return;
     fs.writeFileSync(HOSTS_FILE, next, "utf8");
+    const env = scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]);
     if (IS_WIN) {
-      try { execSync("ipconfig /flushdns", { windowsHide: true, stdio: "ignore" }); } catch { /* ignore */ }
+      try { execSync("ipconfig /flushdns", { windowsHide: true, stdio: "ignore", env }); } catch { /* ignore */ }
     } else if (IS_MAC) {
-      try { execSync("dscacheutil -flushcache && killall -HUP mDNSResponder", { stdio: "ignore" }); } catch { /* ignore */ }
+      try { execSync("dscacheutil -flushcache && killall -HUP mDNSResponder", { stdio: "ignore", env }); } catch { /* ignore */ }
     } else {
-      try { execSync("resolvectl flush-caches 2>/dev/null || true", { stdio: "ignore" }); } catch { /* ignore */ }
+      try { execSync("resolvectl flush-caches 2>/dev/null || true", { stdio: "ignore", env }); } catch { /* ignore */ }
     }
   } catch { /* best effort during shutdown */ }
 }

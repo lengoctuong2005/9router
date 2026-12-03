@@ -154,7 +154,7 @@ describe("getAccountConcurrencySnapshot", () => {
 
     let snap = getAccountConcurrencySnapshot(1000);
     expect(snap.totalActive).toBe(3);
-    expect(snap.accounts).toEqual([
+    expect(snap.accounts).toMatchObject([
       { connectionId: "acc-1", active: 2 },
       { connectionId: "acc-2", active: 1 },
     ]);
@@ -165,7 +165,7 @@ describe("getAccountConcurrencySnapshot", () => {
     s3.release();
     snap = getAccountConcurrencySnapshot(1000);
     expect(snap.totalActive).toBe(1);
-    expect(snap.accounts).toEqual([{ connectionId: "acc-1", active: 1 }]);
+    expect(snap.accounts).toMatchObject([{ connectionId: "acc-1", active: 1 }]);
 
     recordCircuitFailure("openai:acc-1", 1000, 30000);
     recordCircuitFailure("openai:acc-1", 1500, 30000);
@@ -256,7 +256,7 @@ describe("GET /api/metrics", () => {
     expect(res.status).toBe(200);
     const json = await res.json();
     expect(json.concurrency.totalActive).toBe(1);
-    expect(json.concurrency.accounts).toEqual([{ connectionId: "acc-json", active: 1 }]);
+    expect(json.concurrency.accounts).toMatchObject([{ connectionId: "acc-json", active: 1 }]);
     expect(json.process.rssBytes).toBeGreaterThan(0);
     expect(json.usage).toEqual({
       requestsTotal: 42,

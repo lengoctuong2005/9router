@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { resolveIpcAddress } from "./processBus.js";
 import { ensureWorkerHost, getWorkerSupervisorStatus, stopWorkerHost } from "../workers/workerHost.js";
+import { killProcessGroup } from "../workers/housekeeper.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -107,21 +108,21 @@ function killChild(child, timeoutMs = 1500) {
       resolve();
     };
     child.once("exit", finish);
-    try {
-      child.kill("SIGTERM");
-    } catch {
+    if (!killProcessGroup(child.pid, "SIGTERM")) {
       finish();
     }
     const timer = setTimeout(() => {
       if (child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill("SIGKILL");
-        } catch {}
+        killProcessGroup(child.pid, "SIGKILL");
       }
       finish();
     }, timeoutMs);
     timer.unref?.();
   });
+}
+
+function isChildAlive(child) {
+  return Boolean(child && child.exitCode === null && child.signalCode === null);
 }
 
 export async function createThreeProcessSupervisor(opts = {}) {
@@ -139,11 +140,17 @@ export async function createThreeProcessSupervisor(opts = {}) {
     opts.controlProxyToken ||
     process.env.NINEROUTER_CONTROL_PROXY_TOKEN ||
     crypto.randomBytes(24).toString("hex");
+  const maxRestarts = Number(opts.maxRestarts ?? 5);
+  const restartBaseDelayMs = Number(opts.restartBaseDelayMs ?? 500);
 
   const state = {
     controlChild: null,
     dataChild: null,
     stopped: false,
+    controlRestarts: 0,
+    dataRestarts: 0,
+    controlRestartTimer: null,
+    dataRestartTimer: null,
   };
 
   const baseEnv = {
@@ -155,6 +162,38 @@ export async function createThreeProcessSupervisor(opts = {}) {
     NINEROUTER_CONTROL_PROXY_TOKEN: controlProxyToken,
   };
 
+  function attachChildLifecycle(child, role, respawnFn) {
+    const childKey = role === "control" ? "controlChild" : "dataChild";
+    const restartsKey = role === "control" ? "controlRestarts" : "dataRestarts";
+    const timerKey = role === "control" ? "controlRestartTimer" : "dataRestartTimer";
+
+    child.on("error", (err) => {
+      console.error(`[3proc:${role}] process error:`, err?.message || err);
+    });
+
+    child.once("exit", (code, signal) => {
+      if (state[childKey] === child) {
+        state[childKey] = null;
+      }
+      if (state.stopped) return;
+      console.error(
+        `[3proc:${role}] exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`
+      );
+      if (state[restartsKey] >= maxRestarts) {
+        console.error(`[3proc:${role}] max restarts (${maxRestarts}) reached`);
+        return;
+      }
+      state[restartsKey] += 1;
+      const delay = Math.min(restartBaseDelayMs * 2 ** (state[restartsKey] - 1), 15000);
+      if (state[timerKey]) clearTimeout(state[timerKey]);
+      state[timerKey] = setTimeout(() => {
+        state[timerKey] = null;
+        if (!state.stopped) respawnFn();
+      }, delay);
+      state[timerKey].unref?.();
+    });
+  }
+
   function spawnControl() {
     const env = {
       ...baseEnv,
@@ -165,11 +204,14 @@ export async function createThreeProcessSupervisor(opts = {}) {
       ...(controlSocket ? { NINEROUTER_CONTROL_SOCKET: controlSocket } : {}),
     };
     const child = spawn(process.execPath, [controlEntry], {
+      cwd: opts.cwd || path.dirname(controlEntry),
       env,
       stdio: opts.stdio || "inherit",
+      detached: process.platform !== "win32",
       windowsHide: true,
     });
     state.controlChild = child;
+    attachChildLifecycle(child, "control", spawnControl);
     return child;
   }
 
@@ -184,22 +226,32 @@ export async function createThreeProcessSupervisor(opts = {}) {
         : { NINEROUTER_CONTROL_URL: controlUrl }),
     };
     const child = spawn(process.execPath, [dataEntry], {
+      cwd: opts.cwd || path.dirname(dataEntry),
       env,
       stdio: opts.stdio || "inherit",
+      detached: process.platform !== "win32",
       windowsHide: true,
     });
     state.dataChild = child;
+    attachChildLifecycle(child, "data", spawnData);
     return child;
   }
 
   async function start() {
     state.stopped = false;
+    state.controlRestarts = 0;
+    state.dataRestarts = 0;
     await ensureWorkerHost({ dataDir, env: baseEnv });
     spawnControl();
     spawnData();
   }
 
   async function restartControlPlane() {
+    if (state.controlRestartTimer) {
+      clearTimeout(state.controlRestartTimer);
+      state.controlRestartTimer = null;
+    }
+    state.controlRestarts = 0;
     await killChild(state.controlChild);
     if (state.stopped) return null;
     return spawnControl();
@@ -213,6 +265,14 @@ export async function createThreeProcessSupervisor(opts = {}) {
 
   async function stopAll() {
     state.stopped = true;
+    if (state.controlRestartTimer) {
+      clearTimeout(state.controlRestartTimer);
+      state.controlRestartTimer = null;
+    }
+    if (state.dataRestartTimer) {
+      clearTimeout(state.dataRestartTimer);
+      state.dataRestartTimer = null;
+    }
     await Promise.all([
       killChild(state.dataChild),
       killChild(state.controlChild),
@@ -225,11 +285,15 @@ export async function createThreeProcessSupervisor(opts = {}) {
   function getStatus() {
     return {
       mode: "3proc",
-      dataPid: state.dataChild?.pid || null,
-      controlPid: state.controlChild?.pid || null,
+      dataPid: isChildAlive(state.dataChild) ? state.dataChild.pid : null,
+      controlPid: isChildAlive(state.controlChild) ? state.controlChild.pid : null,
       workers: getWorkerSupervisorStatus(),
       controlTarget: controlSocket ? { socketPath: controlSocket } : { host: "127.0.0.1", port: controlPort },
       dataPort,
+      restarts: {
+        control: state.controlRestarts,
+        data: state.dataRestarts,
+      },
     };
   }
 

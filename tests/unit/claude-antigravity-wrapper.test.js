@@ -126,4 +126,102 @@ describe("Claude Code 1:1 Antigravity wrapper and MITM orchestrator parity", () 
     expect(matchAlias("claude-opus-5-5-max")).toBe("claude-opus-5-5-max");
     expect(matchAlias("claude-sonnet-5-5-max")).toBe("claude-sonnet-5-5-max");
   });
+
+  it("strips historical base64 image/document/image_url blocks over 780KB while keeping last 6 messages", () => {
+    const bigB64 = "A".repeat(420000);
+    const smallB64 = "B".repeat(2000);
+    const body = {
+      model: "claude-sonnet-4-5",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "turn 0" }] },
+        {
+          role: "user",
+          content: [
+            { type: "image", source: { type: "base64", media_type: "image/png", data: bigB64 } },
+            { type: "image_url", image_url: { url: `data:image/jpeg;base64,${smallB64}` } },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_hist",
+              content: [
+                { type: "document", source: { type: "base64", media_type: "application/pdf", data: bigB64 } },
+                { type: "text", text: "doc caption" },
+              ],
+            },
+          ],
+        },
+        { role: "assistant", content: "ok 1" },
+        { role: "user", content: "msg -5" },
+        { role: "assistant", content: "ok 2" },
+        { role: "user", content: "msg -3" },
+        { role: "assistant", content: "ok 3" },
+        {
+          role: "user",
+          content: [
+            { type: "image", source: { type: "base64", media_type: "image/webp", data: smallB64 } },
+          ],
+        },
+      ],
+    };
+
+    normalizeClaudeCodePayload(body, { "anthropic-version": "2023-06-01" });
+
+    expect(body.messages[1].content[0]).toEqual({
+      type: "text",
+      text: `[omitted historical image: image/png, ~${Math.max(1, Math.round(bigB64.length / 1024))}KB]`,
+    });
+    expect(body.messages[1].content[1]).toEqual({
+      type: "text",
+      text: "[omitted historical image_url]",
+    });
+    expect(body.messages[2].content[0].content[0]).toEqual({
+      type: "text",
+      text: `[omitted historical document: application/pdf, ~${Math.max(1, Math.round(bigB64.length / 1024))}KB]`,
+    });
+    expect(body.messages[2].content[0].content[1]).toEqual({ type: "text", text: "doc caption" });
+    expect(body.messages[8].content[0].type).toBe("image");
+    expect(body.messages[8].content[0].source.data).toBe(smallB64);
+  });
+
+  it("runs second pass over 3.5MB to strip media and truncate tool_result up to last 2 messages", () => {
+    const hugeB64 = "C".repeat(1900000);
+    const tailB64 = "D".repeat(4096);
+    const longToolText = "x".repeat(5000);
+    const body = {
+      model: "claude-sonnet-4-5",
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: hugeB64 } }],
+        },
+        { role: "assistant", content: "ack" },
+        {
+          role: "user",
+          content: [
+            { type: "image", source: { type: "base64", media_type: "image/jpeg", data: hugeB64 } },
+            { type: "tool_result", tool_use_id: "toolu_tail", content: longToolText },
+          ],
+        },
+        { role: "assistant", content: "ack 2" },
+        {
+          role: "user",
+          content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: tailB64 } }],
+        },
+      ],
+    };
+
+    normalizeClaudeCodePayload(body, { "anthropic-version": "2023-06-01" });
+
+    expect(body.messages[0].content[0].type).toBe("text");
+    expect(body.messages[0].content[0].text).toContain("[omitted historical image: image/png");
+    expect(body.messages[2].content[0].type).toBe("text");
+    expect(body.messages[2].content[0].text).toContain("[omitted historical image: image/jpeg");
+    expect(body.messages[2].content[1].content).toContain("...[truncated 2500 chars from historical tool output]...");
+    expect(body.messages[4].content[0].type).toBe("image");
+    expect(body.messages[4].content[0].source.data).toBe(tailB64);
+  });
 });

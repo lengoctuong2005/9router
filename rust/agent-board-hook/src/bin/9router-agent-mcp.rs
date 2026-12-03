@@ -1,13 +1,19 @@
 use std::env;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Read, Stdout, Write};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 
+use agent_board_hook::file_ops::{
+    exec_cmd_run, exec_file_batch, exec_file_insert, exec_file_patch, exec_file_read,
+    exec_file_write, exec_fs_outline, exec_fs_search, exec_fs_undo, exec_repo_pulse,
+};
 use agent_board_hook::http::{percent_encode_query, request_api_pooled};
 use agent_board_hook::json::{self, JsonValue};
 
 const VERSION: &str = "9router-agent-mcp 0.1.0";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const RESOURCE_URI: &str = "9router://board/active";
-const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const HTTP_TIMEOUT_MS: u64 = 5000;
 
 struct ToolDef {
@@ -629,6 +635,453 @@ fn schema_handoff_accept() -> JsonValue {
     ])
 }
 
+fn schema_opt_str(min_len: Option<i64>, max_len: i64) -> JsonValue {
+    let mut entries = vec![("type", s("string"))];
+    if let Some(m) = min_len {
+        entries.push(("minLength", JsonValue::int(m)));
+    }
+    entries.push(("maxLength", JsonValue::int(max_len)));
+    JsonValue::obj(entries)
+}
+
+fn schema_file_read() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        ("required", str_array(&["path"])),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                ("path", schema_opt_str(Some(1), 1024)),
+                (
+                    "offset",
+                    JsonValue::obj(vec![
+                        ("type", s("integer")),
+                        ("minimum", JsonValue::int(1)),
+                        ("maximum", JsonValue::int(10_000_000)),
+                    ]),
+                ),
+                (
+                    "limit",
+                    JsonValue::obj(vec![
+                        ("type", s("integer")),
+                        ("minimum", JsonValue::int(1)),
+                        ("maximum", JsonValue::int(2000)),
+                    ]),
+                ),
+                (
+                    "ranges",
+                    JsonValue::obj(vec![
+                        ("type", str_array(&["array", "string"])),
+                        ("maxItems", JsonValue::int(20)),
+                        ("maxLength", JsonValue::int(512)),
+                        ("items", schema_opt_str(Some(1), 64)),
+                    ]),
+                ),
+                ("cwd", schema_opt_str(None, 512)),
+            ]),
+        ),
+    ])
+}
+
+fn schema_file_write() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        ("required", str_array(&["path", "content"])),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                ("path", schema_opt_str(Some(1), 1024)),
+                ("content", schema_opt_str(None, 1_000_000)),
+                ("expectSha256", schema_opt_str(Some(64), 64)),
+                ("validateSyntax", JsonValue::obj(vec![("type", s("boolean"))])),
+                ("cwd", schema_opt_str(None, 512)),
+                ("sessionId", schema_opt_str(Some(1), 128)),
+                ("challengeId", schema_opt_str(Some(1), 128)),
+                ("approvalToken", schema_opt_str(Some(1), 256)),
+            ]),
+        ),
+    ])
+}
+
+fn schema_file_patch() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        ("required", str_array(&["path", "old", "new"])),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                ("path", schema_opt_str(Some(1), 1024)),
+                ("old", schema_opt_str(Some(1), 500_000)),
+                ("new", schema_opt_str(None, 500_000)),
+                ("replaceAll", JsonValue::obj(vec![("type", s("boolean"))])),
+                ("dryRun", JsonValue::obj(vec![("type", s("boolean"))])),
+                ("validateSyntax", JsonValue::obj(vec![("type", s("boolean"))])),
+                ("expectSha256", schema_opt_str(Some(64), 64)),
+                ("cwd", schema_opt_str(None, 512)),
+                ("sessionId", schema_opt_str(Some(1), 128)),
+                ("challengeId", schema_opt_str(Some(1), 128)),
+                ("approvalToken", schema_opt_str(Some(1), 256)),
+            ]),
+        ),
+    ])
+}
+
+fn schema_file_insert() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        ("required", str_array(&["path", "text"])),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                ("path", schema_opt_str(Some(1), 1024)),
+                ("text", schema_opt_str(None, 500_000)),
+                ("before", schema_opt_str(Some(1), 10_000)),
+                ("after", schema_opt_str(Some(1), 10_000)),
+                (
+                    "line",
+                    JsonValue::obj(vec![
+                        ("type", s("integer")),
+                        ("minimum", JsonValue::int(1)),
+                        ("maximum", JsonValue::int(10_000_000)),
+                    ]),
+                ),
+                ("dryRun", JsonValue::obj(vec![("type", s("boolean"))])),
+                ("validateSyntax", JsonValue::obj(vec![("type", s("boolean"))])),
+                ("expectSha256", schema_opt_str(Some(64), 64)),
+                ("cwd", schema_opt_str(None, 512)),
+                ("sessionId", schema_opt_str(Some(1), 128)),
+                ("challengeId", schema_opt_str(Some(1), 128)),
+                ("approvalToken", schema_opt_str(Some(1), 256)),
+            ]),
+        ),
+    ])
+}
+
+fn schema_file_batch() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        ("required", str_array(&["operations"])),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                (
+                    "operations",
+                    JsonValue::obj(vec![
+                        ("type", s("array")),
+                        ("minItems", JsonValue::int(1)),
+                        ("maxItems", JsonValue::int(25)),
+                        (
+                            "items",
+                            JsonValue::obj(vec![
+                                ("type", s("object")),
+                                ("additionalProperties", JsonValue::Bool(false)),
+                                ("required", str_array(&["action", "path"])),
+                                (
+                                    "properties",
+                                    JsonValue::obj(vec![
+                                        (
+                                            "action",
+                                            JsonValue::obj(vec![
+                                                ("type", s("string")),
+                                                ("enum", str_array(&["write", "patch", "insert"])),
+                                            ]),
+                                        ),
+                                        ("path", schema_opt_str(Some(1), 1024)),
+                                        ("content", schema_opt_str(None, 1_000_000)),
+                                        ("old", schema_opt_str(Some(1), 500_000)),
+                                        ("new", schema_opt_str(None, 500_000)),
+                                        ("replaceAll", JsonValue::obj(vec![("type", s("boolean"))])),
+                                        ("text", schema_opt_str(None, 500_000)),
+                                        ("before", schema_opt_str(Some(1), 10_000)),
+                                        ("after", schema_opt_str(Some(1), 10_000)),
+                                        (
+                                            "line",
+                                            JsonValue::obj(vec![
+                                                ("type", s("integer")),
+                                                ("minimum", JsonValue::int(1)),
+                                                ("maximum", JsonValue::int(10_000_000)),
+                                            ]),
+                                        ),
+                                        ("expectSha256", schema_opt_str(Some(64), 64)),
+                                    ]),
+                                ),
+                            ]),
+                        ),
+                    ]),
+                ),
+                ("dryRun", JsonValue::obj(vec![("type", s("boolean"))])),
+                ("validateSyntax", JsonValue::obj(vec![("type", s("boolean"))])),
+                ("cwd", schema_opt_str(None, 512)),
+                ("sessionId", schema_opt_str(Some(1), 128)),
+                ("challengeId", schema_opt_str(Some(1), 128)),
+                ("approvalToken", schema_opt_str(Some(1), 256)),
+            ]),
+        ),
+    ])
+}
+
+fn schema_fs_outline() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        ("required", str_array(&["path"])),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                ("path", schema_opt_str(Some(1), 1024)),
+                ("cwd", schema_opt_str(None, 512)),
+            ]),
+        ),
+    ])
+}
+
+fn schema_fs_search() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        ("required", str_array(&["pattern"])),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                ("pattern", schema_opt_str(Some(1), 1024)),
+                ("path", schema_opt_str(Some(1), 1024)),
+                (
+                    "max",
+                    JsonValue::obj(vec![
+                        ("type", s("integer")),
+                        ("minimum", JsonValue::int(1)),
+                        ("maximum", JsonValue::int(100)),
+                    ]),
+                ),
+                ("cwd", schema_opt_str(None, 512)),
+            ]),
+        ),
+    ])
+}
+
+fn schema_cmd_run() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        ("required", str_array(&["command"])),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                ("command", schema_opt_str(Some(1), 16_384)),
+                ("cwd", schema_opt_str(None, 512)),
+                (
+                    "mode",
+                    JsonValue::obj(vec![
+                        ("type", s("string")),
+                        ("enum", str_array(&["raw", "test", "build"])),
+                    ]),
+                ),
+                (
+                    "timeoutSec",
+                    JsonValue::obj(vec![
+                        ("type", s("integer")),
+                        ("minimum", JsonValue::int(1)),
+                        ("maximum", JsonValue::int(300)),
+                    ]),
+                ),
+                ("sessionId", schema_opt_str(Some(1), 128)),
+                ("challengeId", schema_opt_str(Some(1), 128)),
+                ("approvalToken", schema_opt_str(Some(1), 256)),
+            ]),
+        ),
+    ])
+}
+
+fn schema_repo_pulse() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        (
+            "properties",
+            JsonValue::obj(vec![("cwd", schema_opt_str(None, 512))]),
+        ),
+    ])
+}
+
+fn schema_fs_undo() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                ("checkpointId", schema_opt_str(Some(1), 128)),
+                (
+                    "onlyPaths",
+                    JsonValue::obj(vec![
+                        ("type", s("array")),
+                        ("maxItems", JsonValue::int(50)),
+                        ("items", schema_opt_str(Some(1), 1024)),
+                    ]),
+                ),
+                ("dryRun", JsonValue::obj(vec![("type", s("boolean"))])),
+                ("force", JsonValue::obj(vec![("type", s("boolean"))])),
+                ("cwd", schema_opt_str(None, 512)),
+                ("sessionId", schema_opt_str(Some(1), 128)),
+            ]),
+        ),
+    ])
+}
+
+fn schema_pad_get() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                ("repoRoot", schema_opt_str(Some(1), 512)),
+                ("prefix", schema_opt_str(None, 128)),
+                (
+                    "limit",
+                    JsonValue::obj(vec![
+                        ("type", s("integer")),
+                        ("minimum", JsonValue::int(1)),
+                        ("maximum", JsonValue::int(200)),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+}
+
+fn schema_pad_set() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        ("required", str_array(&["key"])),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                (
+                    "action",
+                    JsonValue::obj(vec![
+                        ("type", s("string")),
+                        ("enum", str_array(&["set", "delete"])),
+                    ]),
+                ),
+                ("key", schema_opt_str(Some(1), 128)),
+                ("value", schema_opt_str(None, 4096)),
+                ("repoRoot", schema_opt_str(Some(1), 512)),
+                ("sessionId", schema_opt_str(Some(1), 128)),
+                (
+                    "ttlMs",
+                    JsonValue::obj(vec![
+                        ("type", s("integer")),
+                        ("minimum", JsonValue::int(1000)),
+                        ("maximum", JsonValue::int(86_400_000)),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+}
+
+fn schema_contract_drift() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                ("repoRoot", schema_opt_str(Some(1), 512)),
+                ("sessionId", schema_opt_str(Some(1), 128)),
+                (
+                    "limit",
+                    JsonValue::obj(vec![
+                        ("type", s("integer")),
+                        ("minimum", JsonValue::int(1)),
+                        ("maximum", JsonValue::int(200)),
+                    ]),
+                ),
+                ("acknowledge", JsonValue::obj(vec![("type", s("boolean"))])),
+            ]),
+        ),
+    ])
+}
+
+fn schema_git_slice() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                ("repoRoot", schema_opt_str(Some(1), 512)),
+                (
+                    "files",
+                    JsonValue::obj(vec![
+                        ("type", s("array")),
+                        ("minItems", JsonValue::int(1)),
+                        ("maxItems", JsonValue::int(80)),
+                        ("items", schema_opt_str(Some(1), 512)),
+                    ]),
+                ),
+                (
+                    "timeoutMs",
+                    JsonValue::obj(vec![
+                        ("type", s("integer")),
+                        ("minimum", JsonValue::int(500)),
+                        ("maximum", JsonValue::int(60_000)),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+}
+
+fn schema_doc_pin() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        ("required", str_array(&["docKey", "content"])),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                ("docKey", schema_opt_str(Some(1), 128)),
+                ("content", schema_opt_str(Some(1), 500_000)),
+                ("title", schema_opt_str(Some(1), 256)),
+                ("version", schema_opt_str(None, 64)),
+                ("sourceUrl", schema_opt_str(None, 1024)),
+                ("projectRoot", schema_opt_str(Some(1), 512)),
+            ]),
+        ),
+    ])
+}
+
+fn schema_doc_search() -> JsonValue {
+    JsonValue::obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", JsonValue::Bool(false)),
+        (
+            "properties",
+            JsonValue::obj(vec![
+                ("q", schema_opt_str(None, 512)),
+                ("version", schema_opt_str(None, 64)),
+                (
+                    "limit",
+                    JsonValue::obj(vec![
+                        ("type", s("integer")),
+                        ("minimum", JsonValue::int(1)),
+                        ("maximum", JsonValue::int(50)),
+                    ]),
+                ),
+                ("projectRoot", schema_opt_str(Some(1), 512)),
+            ]),
+        ),
+    ])
+}
+
 const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "board_status",
@@ -679,6 +1132,86 @@ const TOOLS: &[ToolDef] = &[
         name: "handoff_accept",
         description: "Accept a pending handoff and atomically transfer claims to the receiving session.",
         schema_fn: schema_handoff_accept,
+    },
+    ToolDef {
+        name: "file_read",
+        description: "Read a file with 1-based N|content line numbers, sha256 hash, offset/limit window, and binary/budget guards.",
+        schema_fn: schema_file_read,
+    },
+    ToolDef {
+        name: "file_write",
+        description: "Atomically write a file with BOM/CRLF/mode preservation, expectSha256 CAS lock, secret scan, and syntax validation.",
+        schema_fn: schema_file_write,
+    },
+    ToolDef {
+        name: "file_patch",
+        description: "Patch a file with 7-strategy fuzzy matching, N| gutter stripping, auto-reindent, dryRun diff preview, and atomic write.",
+        schema_fn: schema_file_patch,
+    },
+    ToolDef {
+        name: "file_insert",
+        description: "Insert text before/after an anchor or at a 1-based line number with CRLF preservation and dryRun preview.",
+        schema_fn: schema_file_insert,
+    },
+    ToolDef {
+        name: "file_batch",
+        description: "Apply up to 25 atomic write/patch/insert operations across files with full preflight and rollback on failure.",
+        schema_fn: schema_file_batch,
+    },
+    ToolDef {
+        name: "fs_outline",
+        description: "Extract structural symbols and line ranges (Lstart-Lend) for code, JSON, Markdown, Python, and HDL files.",
+        schema_fn: schema_fs_outline,
+    },
+    ToolDef {
+        name: "fs_search",
+        description: "Fast sandboxed code search via ripgrep with enclosing symbol context and output guard.",
+        schema_fn: schema_fs_search,
+    },
+    ToolDef {
+        name: "cmd_run",
+        description: "Execute a sandboxed non-interactive command with hardline guard, timeout process-group kill, test/build failure filtering, and strike tracking.",
+        schema_fn: schema_cmd_run,
+    },
+    ToolDef {
+        name: "repo_pulse",
+        description: "Inspect repository git status, recent commits, build scripts, and 2-level tree without running full shell chains.",
+        schema_fn: schema_repo_pulse,
+    },
+    ToolDef {
+        name: "fs_undo",
+        description: "Restore files from a shadow backup checkpoint via /api/native-agents.",
+        schema_fn: schema_fs_undo,
+    },
+    ToolDef {
+        name: "pad_get",
+        description: "Read active TTL-bounded coordination notes from the shared_pad store.",
+        schema_fn: schema_pad_get,
+    },
+    ToolDef {
+        name: "pad_set",
+        description: "Set or delete a redacted TTL-bounded entry in the shared_pad coordination store.",
+        schema_fn: schema_pad_set,
+    },
+    ToolDef {
+        name: "contract_drift",
+        description: "Inspect or acknowledge cross-agent exported API contract drift alerts.",
+        schema_fn: schema_contract_drift,
+    },
+    ToolDef {
+        name: "git_slice",
+        description: "Plan atomic git commit slices by session attribution or verify a file slice cleanly.",
+        schema_fn: schema_git_slice,
+    },
+    ToolDef {
+        name: "doc_pin",
+        description: "Pin sanitized untrusted documentation into the per-repo FTS5 knowledge store.",
+        schema_fn: schema_doc_pin,
+    },
+    ToolDef {
+        name: "doc_search",
+        description: "Search pinned FTS5 documentation or list pinned docs for the repository.",
+        schema_fn: schema_doc_search,
     },
 ];
 
@@ -894,13 +1427,14 @@ struct HttpErr {
     details: JsonValue,
 }
 
-fn call_rest_api(
+fn call_rest_api_with_timeout(
     method: &str,
     path_with_query: &str,
     body: Option<&JsonValue>,
     port: &str,
+    timeout_ms: u64,
 ) -> Result<JsonValue, HttpErr> {
-    let (status, text) = request_api_pooled(method, path_with_query, body, port, HTTP_TIMEOUT_MS)
+    let (status, text) = request_api_pooled(method, path_with_query, body, port, timeout_ms)
         .map_err(|e| HttpErr {
             message: e,
             details: JsonValue::Null,
@@ -926,6 +1460,15 @@ fn call_rest_api(
     }
 
     Ok(parsed)
+}
+
+fn call_rest_api(
+    method: &str,
+    path_with_query: &str,
+    body: Option<&JsonValue>,
+    port: &str,
+) -> Result<JsonValue, HttpErr> {
+    call_rest_api_with_timeout(method, path_with_query, body, port, HTTP_TIMEOUT_MS)
 }
 
 fn execute_tool(name: &str, args: &JsonValue, port: &str) -> Result<JsonValue, HttpErr> {
@@ -968,6 +1511,165 @@ fn execute_tool(name: &str, args: &JsonValue, port: &str) -> Result<JsonValue, H
         "handoff_accept" => {
             let body = build_post_body("handoff.accept", args, false);
             call_rest_api("POST", "/api/native-agents", Some(&body), port)
+        }
+        "file_read" => exec_file_read(args).map_err(|e| HttpErr {
+            message: e.message,
+            details: e.details,
+        }),
+        "file_write" => exec_file_write(args, port).map_err(|e| HttpErr {
+            message: e.message,
+            details: e.details,
+        }),
+        "file_patch" => exec_file_patch(args, port).map_err(|e| HttpErr {
+            message: e.message,
+            details: e.details,
+        }),
+        "file_insert" => exec_file_insert(args, port).map_err(|e| HttpErr {
+            message: e.message,
+            details: e.details,
+        }),
+        "file_batch" => exec_file_batch(args, port).map_err(|e| HttpErr {
+            message: e.message,
+            details: e.details,
+        }),
+        "fs_outline" => exec_fs_outline(args).map_err(|e| HttpErr {
+            message: e.message,
+            details: e.details,
+        }),
+        "fs_search" => exec_fs_search(args).map_err(|e| HttpErr {
+            message: e.message,
+            details: e.details,
+        }),
+        "cmd_run" => exec_cmd_run(args, port).map_err(|e| HttpErr {
+            message: e.message,
+            details: e.details,
+        }),
+        "repo_pulse" => exec_repo_pulse(args).map_err(|e| HttpErr {
+            message: e.message,
+            details: e.details,
+        }),
+        "fs_undo" => exec_fs_undo(args, port).map_err(|e| HttpErr {
+            message: e.message,
+            details: e.details,
+        }),
+        "pad_get" => {
+            let mut params = Vec::new();
+            if let Some(rr) = args.get("repoRoot").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                params.push(format!("repoRoot={}", percent_encode_query(rr)));
+            }
+            if let Some(px) = args.get("prefix").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                params.push(format!("prefix={}", percent_encode_query(px)));
+            }
+            if let Some(lim) = args.get("limit").and_then(|v| v.as_i64()) {
+                params.push(format!("limit={}", lim));
+            }
+            let qs = if params.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", params.join("&"))
+            };
+            call_rest_api("GET", &format!("/api/native-agents/shared-pad{}", qs), None, port)
+        }
+        "pad_set" => {
+            let mut entries = Vec::new();
+            if let Some(obj) = args.as_object() {
+                for (k, v) in obj {
+                    entries.push((k.clone(), v.clone()));
+                }
+            }
+            if args.get("sessionId").is_none() {
+                if let Ok(sid) = env::var("NINEROUTER_SESSION_ID") {
+                    let trimmed = sid.trim();
+                    if !trimmed.is_empty() {
+                        entries.push(("sessionId".to_string(), s(trimmed)));
+                    }
+                }
+            }
+            let body = JsonValue::Object(entries);
+            call_rest_api("POST", "/api/native-agents/shared-pad", Some(&body), port)
+        }
+        "contract_drift" => {
+            if args.get("acknowledge").and_then(|v| v.as_bool()) == Some(true) {
+                let mut entries = vec![("action".to_string(), s("acknowledge"))];
+                if let Some(rr) = args.get("repoRoot").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
+                    entries.push(("repoRoot".to_string(), s(rr)));
+                }
+                if let Some(sid) = args
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.to_string())
+                    .or_else(|| {
+                        env::var("NINEROUTER_SESSION_ID")
+                            .ok()
+                            .map(|x| x.trim().to_string())
+                            .filter(|x| !x.is_empty())
+                    })
+                {
+                    entries.push(("sessionId".to_string(), s(&sid)));
+                }
+                if let Some(lim) = args.get("limit").and_then(|v| v.as_i64()) {
+                    entries.push(("limit".to_string(), JsonValue::int(lim)));
+                }
+                let body = JsonValue::Object(entries);
+                call_rest_api("POST", "/api/native-agents/contract-drift", Some(&body), port)
+            } else {
+                let mut params = Vec::new();
+                if let Some(rr) = args.get("repoRoot").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
+                    params.push(format!("repoRoot={}", percent_encode_query(rr)));
+                }
+                if let Some(sid) = args.get("sessionId").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
+                    params.push(format!("sessionId={}", percent_encode_query(sid)));
+                }
+                if let Some(lim) = args.get("limit").and_then(|v| v.as_i64()) {
+                    params.push(format!("limit={}", lim));
+                }
+                let qs = if params.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{}", params.join("&"))
+                };
+                call_rest_api("GET", &format!("/api/native-agents/contract-drift{}", qs), None, port)
+            }
+        }
+        "git_slice" => {
+            if args.get("files").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()) {
+                let timeout_ms = args
+                    .get("timeoutMs")
+                    .and_then(|v| v.as_i64())
+                    .filter(|&t| t > 0)
+                    .map(|t| (t as u64).saturating_add(2000).clamp(5000, 65_000))
+                    .unwrap_or(30_000);
+                call_rest_api_with_timeout("POST", "/api/native-agents/git-slice", Some(args), port, timeout_ms)
+            } else {
+                let qs = match args.get("repoRoot").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
+                    Some(rr) => format!("?repoRoot={}", percent_encode_query(rr)),
+                    None => String::new(),
+                };
+                call_rest_api("GET", &format!("/api/native-agents/git-slice{}", qs), None, port)
+            }
+        }
+        "doc_pin" => call_rest_api("POST", "/api/knowledge/doc-pin", Some(args), port),
+        "doc_search" => {
+            let mut params = Vec::new();
+            if let Some(q) = args.get("q").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
+                params.push(format!("q={}", percent_encode_query(q)));
+            }
+            if let Some(ver) = args.get("version").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
+                params.push(format!("version={}", percent_encode_query(ver)));
+            }
+            if let Some(lim) = args.get("limit").and_then(|v| v.as_i64()) {
+                params.push(format!("limit={}", lim));
+            }
+            if let Some(pr) = args.get("projectRoot").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
+                params.push(format!("projectRoot={}", percent_encode_query(pr)));
+            }
+            let qs = if params.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", params.join("&"))
+            };
+            call_rest_api("GET", &format!("/api/knowledge/doc-pin{}", qs), None, port)
         }
         _ => Err(HttpErr {
             message: format!("Unknown tool: {}", name),
@@ -1156,45 +1858,135 @@ fn handle_json_rpc_message(msg: &JsonValue, port: &str) -> Option<JsonValue> {
     }
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>) -> io::Result<bool> {
-    out.clear();
-    let mut overflow = false;
-    loop {
-        let buf = reader.fill_buf()?;
-        if buf.is_empty() {
-            if overflow {
-                out.clear();
-                out.extend_from_slice(b"__OVERFLOW__");
-                return Ok(true);
+struct ServerState {
+    port: String,
+    framing: AtomicU8,
+    stdout: Mutex<Stdout>,
+}
+
+fn send_frame(state: &ServerState, obj: &JsonValue) {
+    let serialized = obj.serialize();
+    let mut out = state.stdout.lock().unwrap_or_else(|e| e.into_inner());
+    if state.framing.load(Ordering::Relaxed) == 1 {
+        let header = format!("Content-Length: {}\r\n\r\n", serialized.len());
+        let _ = out.write_all(header.as_bytes());
+        let _ = out.write_all(serialized.as_bytes());
+    } else {
+        let _ = out.write_all(serialized.as_bytes());
+        let _ = out.write_all(b"\n");
+    }
+    let _ = out.flush();
+}
+
+struct FrameParser {
+    buf: Vec<u8>,
+}
+
+impl FrameParser {
+    fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> Vec<Result<(u8, JsonValue), ()>> {
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        loop {
+            let mut start = 0;
+            while start < self.buf.len() && (self.buf[start] == b'\r' || self.buf[start] == b'\n')
+            {
+                start += 1;
             }
-            return Ok(!out.is_empty());
-        }
-        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
-            if !overflow {
-                let take = &buf[..nl_pos];
-                if out.len() + take.len() > MAX_LINE_BYTES {
-                    overflow = true;
+            if start > 0 {
+                self.buf.drain(..start);
+            }
+            if self.buf.is_empty() {
+                break;
+            }
+
+            let head_len = self.buf.len().min(64);
+            let head_ascii = String::from_utf8_lossy(&self.buf[..head_len]);
+            if head_ascii
+                .get(..15)
+                .is_some_and(|p| p.eq_ignore_ascii_case("content-length:"))
+            {
+                let (sep_idx, sep_len) =
+                    if let Some(pos) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        (pos, 4)
+                    } else if let Some(pos) = self.buf.windows(2).position(|w| w == b"\n\n") {
+                        (pos, 2)
+                    } else {
+                        if self.buf.len() > 8192 {
+                            self.buf.clear();
+                            out.push(Err(()));
+                        }
+                        break;
+                    };
+
+                let header = String::from_utf8_lossy(&self.buf[..sep_idx]);
+                let content_len = header.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                });
+                let Some(len) = content_len else {
+                    self.buf.drain(..sep_idx + sep_len);
+                    out.push(Err(()));
+                    continue;
+                };
+                if len > MAX_LINE_BYTES {
+                    self.buf.drain(..sep_idx + sep_len);
+                    out.push(Err(()));
+                    continue;
+                }
+                let total = sep_idx + sep_len + len;
+                if self.buf.len() < total {
+                    break;
+                }
+                let body = std::str::from_utf8(&self.buf[sep_idx + sep_len..total])
+                    .map(|s| s.to_string());
+                self.buf.drain(..total);
+                match body.ok().and_then(|s| json::parse(&s).ok()) {
+                    Some(val) => out.push(Ok((1, val))),
+                    None => out.push(Err(())),
+                }
+            } else {
+                let Some(nl) = self.buf.iter().position(|&b| b == b'\n') else {
+                    if self.buf.len() > MAX_LINE_BYTES {
+                        self.buf.clear();
+                        out.push(Err(()));
+                    }
+                    break;
+                };
+                if nl > MAX_LINE_BYTES {
+                    self.buf.drain(..=nl);
+                    out.push(Err(()));
+                    continue;
+                }
+                let line_res = std::str::from_utf8(&self.buf[..nl]).map(|s| s.trim().to_string());
+                self.buf.drain(..=nl);
+                if let Ok(trimmed) = line_res {
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match json::parse(&trimmed) {
+                        Ok(val) => out.push(Ok((0, val))),
+                        Err(()) => out.push(Err(())),
+                    }
                 } else {
-                    out.extend_from_slice(take);
+                    out.push(Err(()));
                 }
             }
-            reader.consume(nl_pos + 1);
-            if overflow {
-                out.clear();
-                out.extend_from_slice(b"__OVERFLOW__");
-            }
-            return Ok(true);
-        } else {
-            let len = buf.len();
-            if !overflow {
-                if out.len() + len > MAX_LINE_BYTES {
-                    overflow = true;
-                } else {
-                    out.extend_from_slice(buf);
-                }
-            }
-            reader.consume(len);
         }
+        out
+    }
+}
+
+fn dispatch_message(state: &ServerState, msg: JsonValue) {
+    if let Some(resp) = handle_json_rpc_message(&msg, &state.port) {
+        send_frame(state, &resp);
     }
 }
 
@@ -1204,47 +1996,40 @@ fn main() {
         return;
     }
 
-    let port = get_port();
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
-    let mut line_buf = Vec::with_capacity(4096);
+    let state = ServerState {
+        port: get_port(),
+        framing: AtomicU8::new(0),
+        stdout: Mutex::new(io::stdout()),
+    };
+
+    let mut parser = FrameParser::new();
+    let mut stdin = io::stdin();
+    let mut chunk = [0u8; 8192];
 
     loop {
-        match read_bounded_line(&mut reader, &mut line_buf) {
-            Ok(false) => break,
-            Ok(true) => {
-                if line_buf == b"__OVERFLOW__" {
-                    let err = json_rpc_error(None, -32700, "Parse error");
-                    let _ = writeln!(writer, "{}", err.serialize());
-                    let _ = writer.flush();
-                    continue;
-                }
-                let Ok(line_str) = std::str::from_utf8(&line_buf) else {
-                    let err = json_rpc_error(None, -32700, "Parse error");
-                    let _ = writeln!(writer, "{}", err.serialize());
-                    let _ = writer.flush();
-                    continue;
-                };
-                let trimmed = line_str.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let parsed = match json::parse(trimmed) {
-                    Ok(v) => v,
-                    Err(()) => {
-                        let err = json_rpc_error(None, -32700, "Parse error");
-                        let _ = writeln!(writer, "{}", err.serialize());
-                        let _ = writer.flush();
-                        continue;
+        match stdin.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                for item in parser.feed(&chunk[..n]) {
+                    match item {
+                        Ok((mode, val)) => {
+                            state.framing.store(mode, Ordering::Relaxed);
+                            match val {
+                                JsonValue::Array(items) => {
+                                    for entry in items {
+                                        dispatch_message(&state, entry);
+                                    }
+                                }
+                                other => dispatch_message(&state, other),
+                            }
+                        }
+                        Err(()) => {
+                            send_frame(&state, &json_rpc_error(None, -32700, "Parse error"));
+                        }
                     }
-                };
-                if let Some(resp) = handle_json_rpc_message(&parsed, &port) {
-                    let _ = writeln!(writer, "{}", resp.serialize());
-                    let _ = writer.flush();
                 }
             }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -1286,7 +2071,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tools_list_exact_10() {
+    fn test_tools_list_exact_26() {
         let req = json::parse(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
         let resp = handle_json_rpc_message(&req, "20128").unwrap();
         let tools = resp
@@ -1311,6 +2096,22 @@ mod tests {
                 "room_vote",
                 "handoff_create",
                 "handoff_accept",
+                "file_read",
+                "file_write",
+                "file_patch",
+                "file_insert",
+                "file_batch",
+                "fs_outline",
+                "fs_search",
+                "cmd_run",
+                "repo_pulse",
+                "fs_undo",
+                "pad_get",
+                "pad_set",
+                "contract_drift",
+                "git_slice",
+                "doc_pin",
+                "doc_search",
             ]
         );
     }
@@ -1343,6 +2144,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(validate_tool_args("handoff_create", &valid_handoff), None);
+
+        let valid_ranges_str = json::parse(r#"{"path":"a.js","ranges":"1-10,20-30"}"#).unwrap();
+        assert_eq!(validate_tool_args("file_read", &valid_ranges_str), None);
+        let valid_ranges_arr = json::parse(r#"{"path":"a.js","ranges":["1-10","20-30"]}"#).unwrap();
+        assert_eq!(validate_tool_args("file_read", &valid_ranges_arr), None);
+
+        let valid_patch =
+            json::parse(r#"{"path":"a.js","old":"a","new":"b","validateSyntax":false}"#).unwrap();
+        assert_eq!(validate_tool_args("file_patch", &valid_patch), None);
+
+        let valid_cmd =
+            json::parse(r#"{"command":"cargo test","mode":"test","timeoutSec":30}"#).unwrap();
+        assert_eq!(validate_tool_args("cmd_run", &valid_cmd), None);
     }
 
     #[test]
@@ -1371,6 +2185,29 @@ mod tests {
                 .and_then(|e| e.get("code"))
                 .and_then(|c| c.as_i64()),
             Some(-32002)
+        );
+    }
+
+    #[test]
+    fn test_frame_parser_jsonl_and_content_length() {
+        let mut parser = FrameParser::new();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let framed = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+        let res1 = parser.feed(&framed.as_bytes()[..12]);
+        assert!(res1.is_empty());
+        let res2 = parser.feed(&framed.as_bytes()[12..]);
+        assert_eq!(res2.len(), 1);
+        let (mode1, msg1) = res2[0].as_ref().unwrap();
+        assert_eq!(*mode1, 1);
+        assert_eq!(msg1.get("method").and_then(|v| v.as_str()), Some("ping"));
+
+        let res3 = parser.feed(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n");
+        assert_eq!(res3.len(), 1);
+        let (mode2, msg2) = res3[0].as_ref().unwrap();
+        assert_eq!(*mode2, 0);
+        assert_eq!(
+            msg2.get("method").and_then(|v| v.as_str()),
+            Some("tools/list")
         );
     }
 }

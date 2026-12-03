@@ -662,4 +662,123 @@ describe("agent-board-hook.py and 9router-agents", () => {
     expect(hoAcceptRes.code).toBe(0);
     expect(stub.requests.at(-1).body).toMatchObject({ action: "handoff.accept", roomId: "r1" });
   });
+
+  it("seeds allowedDirs and Project Profile from .9router.json on SessionStart and auto-pulls LOUNGE queue on Stop", async () => {
+    const projDir = path.join(tmpDir, "proj-profile");
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projDir, ".9router.json"),
+      JSON.stringify({
+        default_combo: "fast-chain",
+        smart_mode: "balanced",
+        verify_fast_cmd: "npm test",
+        allowed_dirs: ["src", "tests"],
+        mcp_working_set: ["context7"],
+      })
+    );
+
+    stub = await startStubServer((req, res, body) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/api/native-agents/queue" && body?.action === "claim") {
+        if (body.verifyFastPassed === false) {
+          res.end(JSON.stringify({ claimed: false, paused: true, reason: "verify_fast_failed", task: null }));
+          return;
+        }
+        res.end(JSON.stringify({ claimed: true, paused: false, task: { id: "t-42", title: "Next queued fix" } }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, otherAgents: [] }));
+    });
+
+    const startRes = await runPython([HOOK_SCRIPT, "session_start", "--harness", "claude"], {
+      stdin: JSON.stringify({ session_id: "s-prof", cwd: projDir, model: "sonnet" }),
+      env: { NINEROUTER_PORT: String(stub.port) },
+    });
+    expect(startRes.code).toBe(0);
+    expect(stub.requests[0].body.action).toBe("agent.register");
+    expect(stub.requests[0].body.allowedDirs).toEqual(["src", "tests"]);
+    const startOut = JSON.parse(startRes.stdout);
+    expect(startOut.hookSpecificOutput.additionalContext).toContain("[Project Profile]");
+    expect(startOut.hookSpecificOutput.additionalContext).toContain("combo=fast-chain");
+
+    const stopClaimRes = await runPython([HOOK_SCRIPT, "stop", "--harness", "claude"], {
+      stdin: JSON.stringify({ session_id: "s-prof", cwd: projDir }),
+      env: { NINEROUTER_PORT: String(stub.port), NINEROUTER_AUTO_PULL: "1", NINEROUTER_VERIFY_FAST_PASSED: "1" },
+    });
+    expect(stopClaimRes.code).toBe(0);
+    const stopClaimOut = JSON.parse(stopClaimRes.stdout);
+    expect(stopClaimOut.hookSpecificOutput.additionalContext).toContain("Next queued fix");
+
+    const stopPauseRes = await runPython([HOOK_SCRIPT, "stop", "--harness", "claude"], {
+      stdin: JSON.stringify({ session_id: "s-prof", cwd: projDir }),
+      env: { NINEROUTER_PORT: String(stub.port), NINEROUTER_AUTO_PULL: "1", NINEROUTER_VERIFY_FAST_PASSED: "0" },
+    });
+    expect(stopPauseRes.code).toBe(0);
+    const stopPauseOut = JSON.parse(stopPauseRes.stdout);
+    expect(stopPauseOut.hookSpecificOutput.additionalContext).toContain("paused");
+  });
+
+  it("emits contract-drift on source file post_tool and silent-spin warning on repeated tool failures", async () => {
+    const jsPath = path.join(tmpDir, "api.js");
+    fs.writeFileSync(jsPath, "export function ping() { return 1; }\n");
+
+    stub = await startStubServer((req, res, body) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/api/native-agents/silent-spin") {
+        res.end(JSON.stringify({
+          status: "REPEATED_TOOL_FAILURE",
+          isRepeatedFailure: true,
+          hint: "Stop retrying after 2 consecutive tool failures.",
+        }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    const env = { NINEROUTER_PORT: String(stub.port), LOOP_GUARD_STATE_DIR: tmpDir };
+    const driftRes = await runPython([HOOK_SCRIPT, "post_tool", "--harness", "claude"], {
+      stdin: JSON.stringify({
+        session_id: "s-drift-1",
+        cwd: tmpDir,
+        tool_name: "Write",
+        tool_input: { file_path: jsPath },
+      }),
+      env,
+    });
+    expect(driftRes.code).toBe(0);
+    const driftReq = stub.requests.find((r) => r.url === "/api/native-agents/contract-drift");
+    expect(driftReq).toBeTruthy();
+    expect(driftReq.body).toMatchObject({
+      repoRoot: tmpDir,
+      filePath: jsPath,
+      sessionId: "s-drift-1",
+    });
+    expect(driftReq.body.content).toContain("export function ping");
+
+    const fail1 = await runPython([HOOK_SCRIPT, "post_tool", "--harness", "claude"], {
+      stdin: JSON.stringify({
+        session_id: "s-spin-hook",
+        cwd: tmpDir,
+        tool_name: "Bash",
+        is_error: true,
+      }),
+      env,
+    });
+    expect(fail1.code).toBe(0);
+    expect(stub.requests.filter((r) => r.url === "/api/native-agents/silent-spin")).toHaveLength(0);
+
+    const fail2 = await runPython([HOOK_SCRIPT, "post_tool", "--harness", "claude"], {
+      stdin: JSON.stringify({
+        session_id: "s-spin-hook",
+        cwd: tmpDir,
+        tool_name: "Bash",
+        is_error: true,
+      }),
+      env,
+    });
+    expect(fail2.code).toBe(0);
+    expect(stub.requests.filter((r) => r.url === "/api/native-agents/silent-spin")).toHaveLength(1);
+    const spinOut = JSON.parse(fail2.stdout);
+    expect(spinOut.hookSpecificOutput.additionalContext).toContain("[Silent Spin Watchdog]");
+  });
 });

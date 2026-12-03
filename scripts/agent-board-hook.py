@@ -8,12 +8,15 @@ import re
 import select
 import shlex
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 MAX_HASH_BYTES = 5 * 1024 * 1024
+MAX_CONTRACT_DRIFT_BYTES = 256 * 1024
+CONTRACT_SOURCE_EXTS = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".rs"}
 TOTAL_BUDGET_SEC = 0.38
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -70,6 +73,26 @@ def read_stdin_json(deadline):
         return {}
 
 
+def read_cli_token():
+    tok = os.environ.get("NINEROUTER_CLI_TOKEN", "").strip()
+    if tok:
+        return tok
+    candidates = []
+    data_dir = os.environ.get("DATA_DIR", "").strip()
+    if data_dir:
+        candidates.append(Path(data_dir) / ".cli-token")
+    candidates.append(Path.home() / ".9router" / ".cli-token")
+    for p in candidates:
+        try:
+            if p.is_file():
+                val = p.read_text(encoding="utf-8").strip()
+                if val:
+                    return val
+        except OSError:
+            pass
+    return ""
+
+
 def post_api(payload, port, deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0.02:
@@ -82,6 +105,9 @@ def post_api(payload, port, deadline):
     api_key = os.environ.get("NINEROUTER_API_KEY", "").strip()
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    cli_token = read_cli_token()
+    if cli_token:
+        headers["x-9r-cli-token"] = cli_token
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
@@ -218,12 +244,40 @@ def extract_shell_command(payload):
 
 def extract_tool_targets(payload):
     tool_name = str(payload.get("tool_name") or "").strip()
+    normalized_tool = tool_name.rsplit("__", 1)[-1] if tool_name.startswith("mcp__") else tool_name
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
         tool_input = payload.get("args")
     if not isinstance(tool_input, dict):
         tool_input = {}
     cwd = str(payload.get("cwd") or "").strip()
+
+    if normalized_tool == "file_batch":
+        paths = []
+        ops = tool_input.get("operations")
+        if isinstance(ops, list):
+            for op in ops:
+                if isinstance(op, dict):
+                    val = op.get("path")
+                    if isinstance(val, str) and val.strip():
+                        paths.append(val.strip())
+        deduped = list(dict.fromkeys(paths))
+        return deduped, ("edit" if deduped else None), tool_name
+
+    if normalized_tool in ("file_patch", "file_insert"):
+        val = tool_input.get("path")
+        if isinstance(val, str) and val.strip():
+            return [val.strip()], "edit", tool_name
+        return [], None, tool_name
+
+    if normalized_tool == "file_write":
+        val = tool_input.get("path")
+        if isinstance(val, str) and val.strip():
+            return [val.strip()], "write", tool_name
+        return [], None, tool_name
+
+    if normalized_tool == "file_read":
+        return [], None, tool_name
 
     if tool_name in ("Edit", "MultiEdit", "replace", "edit_file", "ApplyPatch", "apply_patch"):
         paths = []
@@ -352,12 +406,151 @@ def emit_additional_context(event_name, text):
     print(json.dumps(out, ensure_ascii=False))
 
 
+def load_project_profile(project_root):
+    if not project_root:
+        return {}
+    try:
+        candidate = Path(project_root) / ".9router.json"
+        if candidate.is_symlink() or not candidate.is_file():
+            return {}
+        if candidate.stat().st_size > 65536:
+            return {}
+        parsed = json.loads(candidate.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def format_project_profile(profile):
+    if not isinstance(profile, dict) or not profile:
+        return ""
+    bits = []
+    if isinstance(profile.get("default_combo"), str) and profile["default_combo"].strip():
+        bits.append(f"combo={profile['default_combo'].strip()}")
+    if isinstance(profile.get("smart_mode"), str) and profile["smart_mode"].strip():
+        bits.append(f"mode={profile['smart_mode'].strip()}")
+    if isinstance(profile.get("verify_fast_cmd"), str) and profile["verify_fast_cmd"].strip():
+        bits.append(f"verify={profile['verify_fast_cmd'].strip()}")
+    if isinstance(profile.get("allowed_dirs"), list) and profile["allowed_dirs"]:
+        dirs = [str(d).strip() for d in profile["allowed_dirs"] if isinstance(d, str) and d.strip()]
+        if dirs:
+            bits.append(f"allowed_dirs={','.join(dirs[:8])}")
+    if isinstance(profile.get("mcp_working_set"), list) and profile["mcp_working_set"]:
+        mcps = [str(m).strip() for m in profile["mcp_working_set"] if isinstance(m, str) and m.strip()]
+        if mcps:
+            bits.append(f"mcp={','.join(mcps[:8])}")
+    return ("[Project Profile] " + " | ".join(bits)) if bits else ""
+
+
+def post_sub_api(sub_path, payload, port, deadline, timeout_cap=0.35):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.02:
+        return None
+    url = f"http://127.0.0.1:{port}/api/native-agents/{sub_path}"
+    headers = {
+        "Content-Type": "application/json",
+        "Origin": f"http://127.0.0.1:{port}",
+    }
+    api_key = os.environ.get("NINEROUTER_API_KEY", "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    cli_token = read_cli_token()
+    if cli_token:
+        headers["x-9r-cli-token"] = cli_token
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with OPENER.open(req, timeout=min(timeout_cap, remaining)) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else {}
+    except (OSError, ValueError):
+        return None
+
+
+def post_queue_api(payload, port, deadline):
+    return post_sub_api("queue", payload, port, deadline)
+
+
+def is_tool_failure(payload):
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("is_error") is True or payload.get("isError") is True:
+        return True
+    status = str(payload.get("status") or "").strip().lower()
+    if status in ("error", "failed"):
+        return True
+    if payload.get("error"):
+        return True
+    resp = payload.get("tool_response") or payload.get("result")
+    if isinstance(resp, dict):
+        if resp.get("is_error") is True or resp.get("isError") is True or resp.get("error"):
+            return True
+    return False
+
+
+def update_spin_events(session_id, event):
+    if not session_id:
+        return []
+    base = (os.environ.get("LOOP_GUARD_STATE_DIR") or "").strip() or tempfile.gettempdir()
+    sid_hash = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
+    state_path = Path(base) / f"9r_spin_{sid_hash}.json"
+    events = []
+    try:
+        if state_path.is_file():
+            parsed = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, list):
+                events = parsed[-19:]
+    except (OSError, ValueError):
+        events = []
+    events.append(event)
+    events = events[-20:]
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(events), encoding="utf-8")
+    except OSError:
+        pass
+    return events
+
+
+def emit_contract_drift(raw_path, cwd, project_root, session_id, port, deadline):
+    if os.environ.get("NINEROUTER_CONTRACT_DRIFT_HOOK", "").strip() == "0":
+        return
+    if deadline - time.monotonic() <= 0.02:
+        return
+    p = Path(raw_path)
+    if not p.is_absolute() and cwd:
+        p = Path(cwd) / p
+    if p.suffix.lower() not in CONTRACT_SOURCE_EXTS:
+        return
+    try:
+        if p.is_symlink() or not p.is_file():
+            return
+        with p.open("rb") as f:
+            raw = f.read(MAX_CONTRACT_DRIFT_BYTES)
+        content = raw.decode("utf-8", errors="replace")
+    except OSError:
+        return
+    post_sub_api(
+        "contract-drift",
+        {
+            "repoRoot": (project_root or cwd or ".")[:512],
+            "filePath": raw_path[:1024],
+            "content": content,
+            "sessionId": session_id[:128],
+        },
+        port,
+        deadline,
+        timeout_cap=0.15,
+    )
+
+
 def handle_session_start(payload, harness, session_id, cwd, project_root, port, deadline):
     task = (
         os.environ.get("AGENT_BOARD_TASK")
         or os.environ.get("NINEROUTER_TASK")
         or ""
     ).strip()[:500]
+    profile = load_project_profile(project_root)
     req = {
         "action": "agent.register",
         "sessionId": session_id,
@@ -368,15 +561,26 @@ def handle_session_start(payload, harness, session_id, cwd, project_root, port, 
         "status": "active",
         "pid": agent_pid(),
     }
+    raw_allowed = profile.get("allowed_dirs")
+    if isinstance(raw_allowed, list):
+        allowed_dirs = [str(d).strip()[:512] for d in raw_allowed if isinstance(d, str) and d.strip()][:50]
+        if allowed_dirs:
+            req["allowedDirs"] = allowed_dirs
     model = payload.get("model")
     if isinstance(model, str) and model.strip():
         req["model"] = model.strip()[:128]
     res = post_api(req, port, deadline)
+    parts = []
     if isinstance(res, dict):
         agents = res.get("otherAgents") or res.get("activeAgents") or res.get("agents")
         summary = format_other_agents(agents, session_id)
         if summary:
-            emit_additional_context("SessionStart", summary)
+            parts.append(summary)
+    profile_line = format_project_profile(profile)
+    if profile_line:
+        parts.append(profile_line)
+    if parts:
+        emit_additional_context("SessionStart", "\n\n".join(parts))
 
 
 def handle_user_prompt(payload, harness, session_id, cwd, project_root, port, deadline):
@@ -604,8 +808,37 @@ def handle_pre_tool(payload, harness, session_id, cwd, project_root, port, deadl
         )
 
 
-def handle_post_tool(payload, _harness, session_id, cwd, project_root, port, deadline):
+def handle_post_tool(payload, harness, session_id, cwd, project_root, port, deadline):
     paths, op, tool_name = extract_tool_targets(payload)
+    failed = is_tool_failure(payload)
+    if failed:
+        events = update_spin_events(
+            session_id,
+            {"tool": tool_name or "unknown", "status": "error", "isError": True},
+        )
+        tail_failures = 0
+        for ev in reversed(events):
+            if isinstance(ev, dict) and ev.get("isError"):
+                tail_failures += 1
+            else:
+                break
+        if tail_failures >= 2 and deadline - time.monotonic() > 0.02:
+            spin_res = post_sub_api(
+                "silent-spin",
+                {"action": "evaluate", "events": events},
+                port,
+                deadline,
+                timeout_cap=0.15,
+            )
+            if isinstance(spin_res, dict) and spin_res.get("hint") and spin_res.get("status") != "OK":
+                event_name = "AfterTool" if harness == "gemini" else "PostToolUse"
+                emit_additional_context(event_name, f"[Silent Spin Watchdog] {spin_res['hint']}")
+    elif op in ("edit", "write", "create", "delete", "move"):
+        update_spin_events(
+            session_id,
+            {"tool": tool_name or op, "status": "completed", "isError": False},
+        )
+
     if not paths or not op:
         return
     for raw_path in paths[:10]:
@@ -624,9 +857,11 @@ def handle_post_tool(payload, _harness, session_id, cwd, project_root, port, dea
         if sha_after:
             req["shaAfter"] = sha_after
         post_api(req, port, deadline)
+        if not failed and op in ("edit", "write", "create"):
+            emit_contract_drift(raw_path, cwd, project_root, session_id, port, deadline)
 
 
-def handle_stop(_payload, _harness, session_id, cwd, project_root, port, deadline):
+def handle_stop(payload, harness, session_id, cwd, project_root, port, deadline):
     post_api(
         {
             "action": "agent.heartbeat",
@@ -639,6 +874,37 @@ def handle_stop(_payload, _harness, session_id, cwd, project_root, port, deadlin
         port,
         deadline,
     )
+    auto_pull = os.environ.get("NINEROUTER_AUTO_PULL", "").strip() == "1" or (
+        isinstance(payload, dict) and payload.get("auto_pull") is True
+    )
+    if not auto_pull:
+        return
+    verify_raw = os.environ.get("NINEROUTER_VERIFY_FAST_PASSED")
+    if verify_raw is None and isinstance(payload, dict) and "verify_fast_passed" in payload:
+        verify_passed = bool(payload.get("verify_fast_passed"))
+    elif verify_raw is not None:
+        verify_passed = verify_raw.strip().lower() not in ("0", "false", "no")
+    else:
+        verify_passed = True
+    claim_res = post_queue_api(
+        {
+            "action": "claim",
+            "agentId": session_id,
+            "projectRoot": project_root[:512],
+            "verifyFastPassed": verify_passed,
+        },
+        port,
+        deadline,
+    )
+    if not isinstance(claim_res, dict):
+        return
+    if claim_res.get("claimed") and isinstance(claim_res.get("task"), dict):
+        task = claim_res["task"]
+        title = str(task.get("title") or "").strip()[:160]
+        task_id = str(task.get("id") or "").strip()[:64]
+        emit_additional_context("Stop", f"LOUNGE Queue claimed next task [{task_id}]: {title}")
+    elif claim_res.get("paused"):
+        emit_additional_context("Stop", "LOUNGE Queue paused: verify_fast failed")
 
 
 def handle_session_end(_payload, _harness, session_id, _cwd, _project_root, port, deadline):

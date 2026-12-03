@@ -3,14 +3,20 @@ import { authorizeAdminRequest, jsonResponse } from "@/lib/auth/nativeAdminGuard
 import {
   CLAUDE_DENY_PRESETS,
   CLAUDE_MODES,
+  evaluatePermissionDryRun,
   getPermissionsState,
+  getWorkspacePermissionProfile,
+  grantJitPermission,
   hardenHostFilePermissions,
   isValidHermesPolicyField,
+  listJitPermissions,
   probeStackHealth,
   reapMcpChildren,
   restartMcpBridge,
+  revokeJitPermission,
   setClaudeDefaultMode,
   setHermesPolicy,
+  setWorkspacePermissionProfile,
   toggleClaudeDenyPreset,
 } from "@/lib/permissions/permissionsRegistry";
 
@@ -75,6 +81,58 @@ function parseExactPayload(body) {
       if (!hasExactKeys(body, ["action"])) return null;
       return { action: body.action };
     }
+    case "jit.grant": {
+      const keys = Object.keys(body);
+      const allowed = new Set(["action", "sessionId", "scope", "target", "ttlMinutes", "maxUses", "reason"]);
+      if (!keys.every((k) => allowed.has(k))) return null;
+      if (typeof body.sessionId !== "string" || typeof body.target !== "string") return null;
+      if (body.scope !== undefined && typeof body.scope !== "string") return null;
+      if (body.ttlMinutes !== undefined && !Number.isInteger(body.ttlMinutes)) return null;
+      if (body.maxUses !== undefined && !Number.isInteger(body.maxUses)) return null;
+      if (body.reason !== undefined && typeof body.reason !== "string") return null;
+      return {
+        action: body.action,
+        sessionId: body.sessionId,
+        scope: body.scope ?? "shell",
+        target: body.target,
+        ttlMinutes: body.ttlMinutes ?? 15,
+        maxUses: body.maxUses ?? 3,
+        reason: body.reason ?? "",
+      };
+    }
+    case "jit.revoke": {
+      if (!hasExactKeys(body, ["action", "id"])) return null;
+      if (typeof body.id !== "string" || !/^[a-f0-9]{16}$/.test(body.id.trim())) return null;
+      return { action: body.action, id: body.id.trim() };
+    }
+    case "dryRun.evaluate": {
+      const keys = Object.keys(body);
+      const allowed = new Set(["action", "command", "targetPath", "sessionId", "cwd"]);
+      if (!keys.every((k) => allowed.has(k))) return null;
+      if (body.command !== undefined && typeof body.command !== "string") return null;
+      if (body.targetPath !== undefined && typeof body.targetPath !== "string") return null;
+      if (body.sessionId !== undefined && typeof body.sessionId !== "string") return null;
+      if (body.cwd !== undefined && typeof body.cwd !== "string") return null;
+      if (!body.command?.trim() && !body.targetPath?.trim()) return null;
+      return {
+        action: body.action,
+        command: body.command ?? "",
+        targetPath: body.targetPath ?? "",
+        sessionId: body.sessionId ?? "",
+        cwd: body.cwd ?? "",
+      };
+    }
+    case "workspace.getProfile": {
+      if (!hasExactKeys(body, ["action", "cwd"])) return null;
+      if (typeof body.cwd !== "string" || !body.cwd.trim() || body.cwd.length > 512) return null;
+      return { action: body.action, cwd: body.cwd.trim() };
+    }
+    case "workspace.setProfile": {
+      if (!hasExactKeys(body, ["action", "cwd", "rules"])) return null;
+      if (typeof body.cwd !== "string" || !body.cwd.trim() || body.cwd.length > 512) return null;
+      if (!Array.isArray(body.rules) || body.rules.length > 200) return null;
+      return { action: body.action, cwd: body.cwd.trim(), rules: body.rules };
+    }
     default:
       return null;
   }
@@ -94,7 +152,7 @@ export async function GET(request) {
       forceFresh = url.searchParams.get("fresh") === "1";
     } catch {}
     const stackHealth = await probeStackHealth({ forceFresh });
-    return jsonResponse({ ...getPermissionsState(auth.settings), stackHealth }, 200);
+    return jsonResponse({ ...getPermissionsState(auth.settings), stackHealth, jitLeases: listJitPermissions() }, 200);
   } catch {
     return jsonResponse({ error: "Failed to read native permissions" }, 500);
   }
@@ -141,10 +199,44 @@ export async function POST(request) {
       await restartMcpBridge();
     } else if (parsed.action === "ops.reapMcpChildren") {
       await reapMcpChildren();
+    } else if (parsed.action === "jit.grant") {
+      try {
+        await grantJitPermission(parsed);
+      } catch (err) {
+        return jsonResponse({ error: err?.message || "Invalid JIT lease parameters" }, 400);
+      }
+    } else if (parsed.action === "jit.revoke") {
+      await revokeJitPermission(parsed.id);
+    } else if (parsed.action === "dryRun.evaluate") {
+      const dryRunResult = await evaluatePermissionDryRun(parsed);
+      const stackHealth = await probeStackHealth({ forceFresh: false });
+      return jsonResponse(
+        { ...getPermissionsState(settings), stackHealth, jitLeases: listJitPermissions(), dryRunResult },
+        200
+      );
+    } else if (parsed.action === "workspace.getProfile") {
+      const workspaceProfile = getWorkspacePermissionProfile(parsed.cwd);
+      const stackHealth = await probeStackHealth({ forceFresh: false });
+      return jsonResponse(
+        { ...getPermissionsState(settings), stackHealth, jitLeases: listJitPermissions(), workspaceProfile },
+        200
+      );
+    } else if (parsed.action === "workspace.setProfile") {
+      let workspaceProfile;
+      try {
+        workspaceProfile = await setWorkspacePermissionProfile(parsed.cwd, parsed.rules);
+      } catch (err) {
+        return jsonResponse({ error: err?.message || "Invalid workspace permission profile" }, 400);
+      }
+      const stackHealth = await probeStackHealth({ forceFresh: false });
+      return jsonResponse(
+        { ...getPermissionsState(settings), stackHealth, jitLeases: listJitPermissions(), workspaceProfile },
+        200
+      );
     }
 
     const stackHealth = await probeStackHealth({ forceFresh: true });
-    return jsonResponse({ ...getPermissionsState(settings), stackHealth }, 200);
+    return jsonResponse({ ...getPermissionsState(settings), stackHealth, jitLeases: listJitPermissions() }, 200);
   } catch {
     return jsonResponse({ error: "Failed to update native permissions" }, 500);
   }

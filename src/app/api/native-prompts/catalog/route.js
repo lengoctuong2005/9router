@@ -1,17 +1,23 @@
 import { authorizeAdminRequest, jsonResponse } from "@/lib/auth/nativeAdminGuard";
 import {
   CODILA_CATALOG_COLLECTIONS,
+  EXTERNAL_SOURCES,
   formatUntrustedCatalogPrompt,
+  getCatalogCoverageSummary,
+  getCatalogFacets,
   getExternalPromptById,
   listExternalSources,
   queryExternalCatalog,
 } from "@/lib/prompts/externalCatalog";
 import { listOperatorPresets } from "@/lib/presets/operatorComboPresets";
+import userArchive from "@/lib/prompts/catalog-data/user-archive.json";
+import localUserPrompts from "@/lib/prompts/catalog-data/local-user-prompts.json";
+import { computePromptSha256 } from "@/lib/prompts/importedCatalog";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const ALLOWED_VIEWS = new Set(["sources", "prompts", "presets", "all", ""]);
+const ALLOWED_VIEWS = new Set(["sources", "prompts", "presets", "archive", "all", ""]);
 
 export async function GET(request) {
   const auth = await authorizeAdminRequest(request, { requireWriteOrigin: false });
@@ -22,6 +28,15 @@ export async function GET(request) {
     const view = url.searchParams.get("view") || "";
     if (!ALLOWED_VIEWS.has(view)) {
       return jsonResponse({ error: "Invalid view parameter" }, 400);
+    }
+
+    if (view === "archive") {
+      return jsonResponse({
+        entries: userArchive.map((entry) => {
+          const prompt = localUserPrompts.find((item) => computePromptSha256(item.prompt) === entry.sha256);
+          return { ...entry, catalogId: prompt && getExternalPromptById(prompt.id) ? prompt.id : null };
+        }),
+      }, 200);
     }
 
     const id = url.searchParams.get("id") || "";
@@ -48,15 +63,20 @@ export async function GET(request) {
     const kind = url.searchParams.get("kind") || "";
     const status = url.searchParams.get("status") || "";
     const target = url.searchParams.get("target") || "";
+    const disposition = url.searchParams.get("disposition") || "";
     const includeTruncatedParam = url.searchParams.get("includeTruncated");
     const includeTruncated =
       includeTruncatedParam === "0" || includeTruncatedParam === "false" ? false : true;
     const limitParam = url.searchParams.get("limit");
     const limit = limitParam && /^\d+$/.test(limitParam) ? Number(limitParam) : undefined;
+    const coverage = getCatalogCoverageSummary(EXTERNAL_SOURCES);
 
     if (view === "sources") {
       return jsonResponse(
-        { sources: listExternalSources({ kind, status, target }) },
+        {
+          sources: listExternalSources({ kind, status, target, disposition }),
+          coverage,
+        },
         200
       );
     }
@@ -81,6 +101,8 @@ export async function GET(request) {
             queryExternalCatalog({ q, category, source, includeTruncated, limit })
           ),
           collections: CODILA_CATALOG_COLLECTIONS,
+          facets: getCatalogFacets(),
+          coverage,
         },
         200
       );
@@ -95,12 +117,14 @@ export async function GET(request) {
 
     return jsonResponse(
       {
-        sources: listExternalSources({ kind, status, target }),
+        sources: listExternalSources({ kind, status, target, disposition }),
         prompts: serializeCatalogPrompts(
           queryExternalCatalog({ q, category, source, includeTruncated, limit })
         ),
         collections: CODILA_CATALOG_COLLECTIONS,
         presets: listOperatorPresets({ category }),
+        facets: getCatalogFacets(),
+        coverage,
       },
       200
     );

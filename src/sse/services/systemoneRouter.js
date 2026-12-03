@@ -79,6 +79,20 @@ export async function resolveSmartChoice({
       downshifted: true,
     };
   }
+  if (gravity?.role && gravity.reason?.startsWith("header:x-9r-phase=")) {
+    return {
+      choice: selectGearboxModels({
+        models,
+        level: gravity.level,
+        preferDownshift: gravity.downshifted,
+      })[0],
+      confidence: 0.9,
+      probabilities: null,
+      gearboxLevel: gravity.level,
+      phaseRole: gravity.role,
+      downshifted: gravity.downshifted,
+    };
+  }
 
   const targetModel = (typeof routerModel === "string" && routerModel.trim())
     ? routerModel.trim()

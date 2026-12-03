@@ -340,7 +340,9 @@ export function openaiToKiroRequest(model, body, stream, credentials) {
     ? (credentials?.providerSpecificData?.profileArn || "")
     : (credentials?.providerSpecificData?.profileArn || resolveDefaultProfileArn(authMethod));
 
-  const timestamp = new Date().toISOString();
+  const hourBucket = new Date();
+  hourBucket.setUTCMinutes(0, 0, 0);
+  const timestamp = hourBucket.toISOString();
 
   // The system prompt travels inside the first user turn's content (contentPrefix):
   // the CodeWhisperer surface rejects a top-level `systemPrompt` with

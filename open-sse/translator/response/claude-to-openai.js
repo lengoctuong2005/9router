@@ -5,6 +5,7 @@ import { buildChunk } from "../concerns/chunk.js";
 import { toOpenAIUsage } from "../concerns/usage.js";
 import { reasoningDelta } from "../concerns/reasoning.js";
 import { toOpenAIFinish } from "../concerns/finishReason.js";
+import { buildToolTruncationErrorPayload, findTruncatedToolNames } from "../../utils/streamHelpers.js";
 
 // Create OpenAI chunk helper
 function createChunk(state, delta, finishReason = null) {
@@ -143,6 +144,18 @@ export function claudeToOpenAIResponse(chunk, state) {
 
       if (chunk.delta?.stop_reason) {
         state.finishReason = convertStopReason(chunk.delta.stop_reason);
+        if (state.finishReason === OPENAI_FINISH.LENGTH && state.toolCalls?.size > 0) {
+          const truncatedTools = findTruncatedToolNames(
+            [...state.toolCalls.values()].map((tc) => ({
+              name: tc.function?.name,
+              arguments: tc.function?.arguments,
+            }))
+          );
+          if (truncatedTools.length > 0) {
+            state.finishReasonSent = true;
+            return [{ error: buildToolTruncationErrorPayload(truncatedTools) }];
+          }
+        }
         // A refusal produces no content blocks at all. Surface Anthropic's own
         // explanation as the message text so the client shows *why* the turn is
         // empty instead of a blank reply.

@@ -6,10 +6,14 @@ const SEGMENT_SEPARATORS = new Set(["&&", "||", ";", "|", "&", "(", ")", "{", "}
 const OVERWRITE_REDIRECTS = new Set([">", "1>", ">|", "&>"]);
 const SUDO_VALUE_FLAGS = new Set(["-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-T", "-U"]);
 const ENV_VALUE_FLAGS = new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]);
+const TIMEOUT_VALUE_FLAGS = new Set(["-k", "--kill-after", "-s", "--signal"]);
+const NICE_VALUE_FLAGS = new Set(["-n", "--adjustment"]);
+const IONICE_VALUE_FLAGS = new Set(["-c", "--class", "-n", "--classdata", "-p", "-P", "-u"]);
+const STDBUF_VALUE_FLAGS = new Set(["-i", "--input", "-o", "--output", "-e", "--error"]);
 const SHELL_INTERPRETERS = new Set(["sh", "bash", "dash", "zsh", "ksh", "ash"]);
 const SCRIPT_INTERPRETERS = new Set(["python", "python3", "node", "bun", "deno", "perl", "ruby"]);
 const INLINE_DESTRUCTIVE_RE = /\b(remove|unlink|rmtree|rmSync|rmdirSync|unlinkSync|writeFile|writeFileSync|truncate|truncateSync|system|exec|spawn)\b/;
-const INLINE_NETWORK_RE = /\b(urllib|requests|http\.client|fetch|axios|net\.connect|dgram|WebSocket|socket\.connect|Net::HTTP|LWP|IO::Socket)\b/;
+const INLINE_NETWORK_RE = /\b(urllib|requests|http\.client|fetch|axios|net\.connect|dgram|WebSocket|socket\.(?:connect|socket)|http\.(?:get|request)|https\.(?:get|request)|Net::HTTP|LWP|IO::Socket)\b|require\s*\(\s*['"](?:https?|net|tls|dgram)['"]\s*\)/;
 const NETWORK_EXFIL_CMDS = new Set([
   "curl",
   "wget",
@@ -164,16 +168,45 @@ function stripLeadingWrappers(words) {
       idx += 1;
       continue;
     }
-    if (!w.quoted && (w.value === "sudo" || w.value === "env" || w.value === "command" || w.value === "xargs")) {
+    if (
+      !w.quoted &&
+      (w.value === "sudo" ||
+        w.value === "env" ||
+        w.value === "command" ||
+        w.value === "xargs" ||
+        w.value === "timeout" ||
+        w.value === "nohup" ||
+        w.value === "nice" ||
+        w.value === "ionice" ||
+        w.value === "stdbuf" ||
+        w.value === "time" ||
+        w.value === "setsid")
+    ) {
       const wrapper = w.value;
       idx += 1;
-      const valueFlags = wrapper === "sudo" ? SUDO_VALUE_FLAGS : wrapper === "env" ? ENV_VALUE_FLAGS : new Set();
+      const valueFlags =
+        wrapper === "sudo"
+          ? SUDO_VALUE_FLAGS
+          : wrapper === "env"
+            ? ENV_VALUE_FLAGS
+            : wrapper === "timeout"
+              ? TIMEOUT_VALUE_FLAGS
+              : wrapper === "nice"
+                ? NICE_VALUE_FLAGS
+                : wrapper === "ionice"
+                  ? IONICE_VALUE_FLAGS
+                  : wrapper === "stdbuf"
+                    ? STDBUF_VALUE_FLAGS
+                    : new Set();
       while (idx < words.length && words[idx].value.startsWith("-")) {
         const flagVal = words[idx].value;
         idx += 1;
         if (valueFlags.has(flagVal) && idx < words.length) {
           idx += 1;
         }
+      }
+      if (wrapper === "timeout" && idx < words.length && /^\d+(?:\.\d+)?[smhd]?$/.test(words[idx].value)) {
+        idx += 1;
       }
       continue;
     }

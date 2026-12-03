@@ -11,6 +11,15 @@ import {
   recordAssetUsage,
   rollbackCuratorOperation,
 } from "@/lib/knowledge/curator";
+import {
+  invalidateKnowledgeCache,
+  listKnowledgeItems,
+  loadCompactionCheckpoints,
+  readAssetContent,
+  routePromptContext,
+  saveCompactionCheckpoint,
+  upsertFavorite,
+} from "@/lib/knowledge/knowledgeBroker";
 
 describe("curator", () => {
   let tempHome;
@@ -221,5 +230,80 @@ describe("curator", () => {
     expect(() => rollbackCuratorOperation("cur_tampered_1", env)).toThrow(
       /outside known harness roots/i
     );
+  });
+
+  it("enforces MAX_SESSIONS=500 eviction on compaction-checkpoints.json", () => {
+    const checkpointFile = path.join(tempHome, ".9router", "compaction-checkpoints.json");
+    const seeded = {};
+    for (let i = 0; i < 502; i++) {
+      seeded[`sess-${i}`] = {
+        summary: `Summary ${i}`,
+        nextSteps: [],
+        blockers: [],
+        modeId: "",
+        cwd: "",
+        harness: "claude",
+        savedAt: new Date(1_700_000_000_000 + i * 1000).toISOString(),
+      };
+    }
+    fs.mkdirSync(path.dirname(checkpointFile), { recursive: true });
+    fs.writeFileSync(checkpointFile, JSON.stringify(seeded), "utf8");
+
+    saveCompactionCheckpoint({ sessionKey: "sess-newest", summary: "Newest checkpoint" }, env);
+    const written = JSON.parse(fs.readFileSync(checkpointFile, "utf8"));
+    const keys = Object.keys(written);
+    expect(keys.length).toBe(500);
+    expect(written["sess-0"]).toBeUndefined();
+    expect(written["sess-1"]).toBeUndefined();
+    expect(written["sess-2"]).toBeUndefined();
+    expect(written["sess-newest"]).toBeDefined();
+
+    const loaded = loadCompactionCheckpoints(env);
+    expect(Object.keys(loaded).length).toBe(500);
+  });
+
+  it("mirrors global upsertFavorite to USER_PREFERENCES.md in geminiRoot and claudeRoot", () => {
+    upsertFavorite(
+      { scope: "global", category: "style", key: "tone", value: "concise" },
+      env
+    );
+    const gemFav = path.join(tempHome, ".gemini", "FAVORITES.md");
+    const claudeFav = path.join(tempHome, ".claude", "FAVORITES.md");
+    const gemPref = path.join(tempHome, ".gemini", "USER_PREFERENCES.md");
+    const claudePref = path.join(tempHome, ".claude", "USER_PREFERENCES.md");
+
+    expect(fs.readFileSync(gemFav, "utf8")).toContain("**tone**: concise");
+    expect(fs.readFileSync(claudeFav, "utf8")).toContain("**tone**: concise");
+    expect(fs.readFileSync(gemPref, "utf8")).toContain("**tone**: concise");
+    expect(fs.readFileSync(claudePref, "utf8")).toContain("**tone**: concise");
+  });
+
+  it("records asset usage on readAssetContent and routePromptContext and supports limit='all'", async () => {
+    const skillDir = path.join(tempHome, ".gemini", "skills_pool", "kicad-pcb-usage");
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, "SKILL.md"),
+      "# KiCad PCB Usage\nSchematic and PCB layout routing checks.\n",
+      "utf8"
+    );
+    const ruleFile = path.join(tempHome, ".gemini", "rules", "pcb-usage.md");
+    fs.mkdirSync(path.dirname(ruleFile), { recursive: true });
+    fs.writeFileSync(ruleFile, "# PCB Usage Rule\nAlways check KiCad DRC.\n", "utf8");
+
+    invalidateKnowledgeCache();
+    const allSkills = listKnowledgeItems({ tab: "skills", limit: "all", env });
+    expect(allSkills.items.some((s) => s.id === "kicad-pcb-usage")).toBe(true);
+
+    const readRes = readAssetContent("skill", "kicad-pcb-usage", env);
+    expect(readRes).toBeTruthy();
+
+    await routePromptContext(
+      { prompt: "kicad pcb schematic drc layout", sessionId: "usage-sess-1" },
+      env
+    );
+
+    const usageMap = getCuratorUsage(env);
+    expect(usageMap["kicad-pcb-usage"]?.count).toBeGreaterThanOrEqual(1);
+    expect(usageMap["kicad-pcb-usage"]?.actions?.read).toBeGreaterThanOrEqual(1);
   });
 });

@@ -1,6 +1,7 @@
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { OAUTH_ENDPOINTS, GEMINI_CLI_API_CLIENT, geminiCLIUserAgent } from "../config/appConstants.js";
+import { withCredentialRefreshLock } from "../services/oauthCredentialManager.js";
 
 export class GeminiCLIExecutor extends BaseExecutor {
   constructor() {
@@ -54,35 +55,37 @@ export class GeminiCLIExecutor extends BaseExecutor {
   }
 
   async refreshCredentials(credentials, log) {
-    if (!credentials.refreshToken) return null;
+    if (!credentials?.refreshToken) return null;
 
-    try {
-      const response = await fetch(OAUTH_ENDPOINTS.google.token, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json" },
-        body: new URLSearchParams({
-          grant_type: "refresh_token",
-          refresh_token: credentials.refreshToken,
-          client_id: this.config.clientId,
-          client_secret: this.config.clientSecret
-        })
-      });
+    return withCredentialRefreshLock(this.provider, credentials, async () => {
+      try {
+        const response = await fetch(OAUTH_ENDPOINTS.google.token, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json" },
+          body: new URLSearchParams({
+            grant_type: "refresh_token",
+            refresh_token: credentials.refreshToken,
+            client_id: this.config.clientId,
+            client_secret: this.config.clientSecret
+          })
+        });
 
-      if (!response.ok) return null;
+        if (!response.ok) return null;
 
-      const tokens = await response.json();
-      log?.info?.("TOKEN", "Gemini CLI refreshed");
+        const tokens = await response.json();
+        log?.info?.("TOKEN", "Gemini CLI refreshed");
 
-      return {
-        accessToken: tokens.access_token,
-        refreshToken: tokens.refresh_token || credentials.refreshToken,
-        expiresIn: tokens.expires_in,
-        projectId: credentials.projectId
-      };
-    } catch (error) {
-      log?.error?.("TOKEN", `Gemini CLI refresh error: ${error.message}`);
-      return null;
-    }
+        return {
+          accessToken: tokens.access_token,
+          refreshToken: tokens.refresh_token || credentials.refreshToken,
+          expiresIn: tokens.expires_in,
+          projectId: credentials.projectId
+        };
+      } catch (error) {
+        log?.error?.("TOKEN", `Gemini CLI refresh error: ${error.message}`);
+        return null;
+      }
+    });
   }
 }
 

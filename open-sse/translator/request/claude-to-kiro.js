@@ -257,7 +257,9 @@ export function claudeToKiroRequest(model, body, stream, credentials) {
   // The system prompt travels inside the first user turn's content (contentPrefix):
   // the CodeWhisperer surface rejects a top-level `systemPrompt` with
   // 400 REQUEST_BODY_INVALID, so the value below is only a replay cache key.
-  const timestamp = new Date().toISOString();
+  const hourBucket = new Date();
+  hourBucket.setUTCMinutes(0, 0, 0);
+  const timestamp = hourBucket.toISOString();
   const systemPromptParts = [];
   if (thinkingBudget !== null && !usesNativeGptEffort) {
     systemPromptParts.push(buildThinkingSystemPrefix(thinkingBudget));

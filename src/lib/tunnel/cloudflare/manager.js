@@ -1,4 +1,4 @@
-import { loadState, saveState, generateShortId } from "../shared/state.js";
+import { loadState, saveState, generateShortId, assertExternalAccessHardened } from "../shared/state.js";
 import { spawnQuickTunnel, killCloudflared, isCloudflaredRunning, setUnexpectedExitHandler } from "./cloudflared.js";
 import { clearPid } from "./pid.js";
 import { waitForHealth, probeUrlAlive } from "./healthCheck.js";
@@ -32,6 +32,8 @@ function throwIfCancelled(token) {
 }
 
 export async function enableTunnel(localPort = 20128) {
+  const settings = await getSettings();
+  assertExternalAccessHardened(settings, "Cloudflare tunnel");
   console.log(`[Tunnel] enable start (port=${localPort})`);
   svc.cancelToken = { cancelled: false };
   svc.activeLocalPort = localPort;

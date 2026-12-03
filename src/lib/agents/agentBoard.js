@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -14,6 +15,7 @@ import {
   resolveSettings,
 } from "@/lib/agents/presets.js";
 import { classifyShellCommand } from "@/lib/agents/shellGuard.js";
+import { checkScopeFence, normalizeAllowedDirs } from "@/lib/agents/scopeFence.js";
 import { getSessionTaint } from "@/lib/security/taintGuard.js";
 import { parseModel } from "open-sse/services/model.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
@@ -68,7 +70,13 @@ CREATE TABLE IF NOT EXISTS agents (
   last_heartbeat INTEGER NOT NULL,
   pid INTEGER,
   parent_session_id TEXT,
-  orphaned_at INTEGER
+  orphaned_at INTEGER,
+  context_tokens INTEGER NOT NULL DEFAULT 0,
+  context_limit INTEGER NOT NULL DEFAULT 0,
+  context_pct REAL NOT NULL DEFAULT 0,
+  spend_usd REAL NOT NULL DEFAULT 0,
+  cache_hit_pct REAL NOT NULL DEFAULT 0,
+  allowed_dirs_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS file_claims (
@@ -191,6 +199,52 @@ CREATE TABLE IF NOT EXISTS chronos_feedback (
   causal_parent_id TEXT
 );
 
+CREATE TABLE IF NOT EXISTS build_locks (
+  lock_key TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  pid INTEGER,
+  command TEXT NOT NULL DEFAULT '',
+  acquired_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS port_leases (
+  port INTEGER PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  pid INTEGER,
+  purpose TEXT NOT NULL DEFAULT '',
+  acquired_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS merge_queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  repo_root TEXT NOT NULL,
+  worktree_root TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  target_branch TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  summary TEXT NOT NULL DEFAULT '',
+  conflict_files_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS remote_alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  severity TEXT NOT NULL DEFAULT 'warn',
+  session_id TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'open',
+  resolution TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+
 CREATE INDEX IF NOT EXISTS idx_agents_project_status ON agents(project_root, status);
 CREATE INDEX IF NOT EXISTS idx_file_claims_session_kind ON file_claims(session_id, kind);
 CREATE INDEX IF NOT EXISTS idx_file_claims_path_kind ON file_claims(path, kind, expires_at);
@@ -200,6 +254,8 @@ CREATE INDEX IF NOT EXISTS idx_rooms_project_status ON rooms(project_root, statu
 CREATE INDEX IF NOT EXISTS idx_room_messages_room_id ON room_messages(room_id, id);
 CREATE INDEX IF NOT EXISTS idx_audit_events_ts ON audit_events(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_chronos_feedback_session_ts ON chronos_feedback(session_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_merge_queue_status ON merge_queue(status, id ASC);
+CREATE INDEX IF NOT EXISTS idx_remote_alerts_status ON remote_alerts(status, id DESC);
 `;
 
 const MIGRATION_COLUMNS = {
@@ -208,6 +264,12 @@ const MIGRATION_COLUMNS = {
     ["worktree_root", "TEXT NOT NULL DEFAULT ''"],
     ["branch", "TEXT NOT NULL DEFAULT ''"],
     ["orphaned_at", "INTEGER"],
+    ["context_tokens", "INTEGER NOT NULL DEFAULT 0"],
+    ["context_limit", "INTEGER NOT NULL DEFAULT 0"],
+    ["context_pct", "REAL NOT NULL DEFAULT 0"],
+    ["spend_usd", "REAL NOT NULL DEFAULT 0"],
+    ["cache_hit_pct", "REAL NOT NULL DEFAULT 0"],
+    ["allowed_dirs_json", "TEXT NOT NULL DEFAULT '[]'"],
   ],
   file_claims: [
     ["scope", "TEXT NOT NULL DEFAULT 'file'"],
@@ -780,13 +842,17 @@ export async function registerAgent(input = {}, options = {}) {
   const status = VALID_AGENT_STATUSES.has(rawStatus) ? rawStatus : "active";
   const pid = Number.isInteger(input.pid) && input.pid > 0 ? input.pid : null;
   const parentSessionId = input.parentSessionId ? validateSessionId(input.parentSessionId) : null;
+  const hasAllowedDirs = Array.isArray(input.allowedDirs);
+  const allowedDirsJson = hasAllowedDirs
+    ? JSON.stringify(normalizeAllowedDirs(input.allowedDirs, projectRoot || cwd || process.cwd()))
+    : "[]";
   const now = Number.isFinite(input.now ?? options.now) ? (input.now ?? options.now) : Date.now();
 
   db.run(
     `INSERT INTO agents (
       session_id, harness, model, cwd, project_root, repo_root, worktree_root, branch,
-      task, status, started_at, last_heartbeat, pid, parent_session_id, orphaned_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+      task, status, started_at, last_heartbeat, pid, parent_session_id, allowed_dirs_json, orphaned_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
     ON CONFLICT(session_id) DO UPDATE SET
       harness = excluded.harness,
       model = excluded.model,
@@ -800,6 +866,7 @@ export async function registerAgent(input = {}, options = {}) {
       last_heartbeat = excluded.last_heartbeat,
       pid = COALESCE(excluded.pid, agents.pid),
       parent_session_id = COALESCE(excluded.parent_session_id, agents.parent_session_id),
+      allowed_dirs_json = CASE WHEN ? = 1 THEN excluded.allowed_dirs_json ELSE agents.allowed_dirs_json END,
       orphaned_at = NULL`,
     [
       sessionId,
@@ -816,6 +883,8 @@ export async function registerAgent(input = {}, options = {}) {
       now,
       pid,
       parentSessionId,
+      allowedDirsJson,
+      hasAllowedDirs ? 1 : 0,
     ]
   );
 
@@ -844,6 +913,23 @@ export async function heartbeat(sessionIdInput, patch = {}, options = {}) {
       ? normalizeOptionalRoot(patch.projectRoot, nextCwd || existing.project_root)
       : existing.project_root || nextCwd;
   const nextPid = Number.isInteger(patch.pid) && patch.pid > 0 ? patch.pid : existing.pid;
+  const nextModel = patch.model !== undefined ? clampText(patch.model, 120) : existing.model;
+  const nextCtxTokens = patch.contextTokens !== undefined ? clampInt(patch.contextTokens, 0, 10_000_000, existing.context_tokens || 0) : (existing.context_tokens || 0);
+  const nextCtxLimit = patch.contextLimit !== undefined ? clampInt(patch.contextLimit, 0, 10_000_000, existing.context_limit || 0) : (existing.context_limit || 0);
+  const derivedPct =
+    patch.contextPct !== undefined
+      ? Math.min(100, Math.max(0, Number(patch.contextPct) || 0))
+      : nextCtxLimit > 0
+        ? Math.min(100, Math.max(0, (nextCtxTokens / nextCtxLimit) * 100))
+        : (existing.context_pct || 0);
+  const nextSpendUsd =
+    patch.spendUsd !== undefined && Number.isFinite(Number(patch.spendUsd))
+      ? Math.max(0, Number(patch.spendUsd))
+      : (existing.spend_usd || 0);
+  const nextCacheHitPct =
+    patch.cacheHitPct !== undefined && Number.isFinite(Number(patch.cacheHitPct))
+      ? Math.min(100, Math.max(0, Number(patch.cacheHitPct)))
+      : (existing.cache_hit_pct || 0);
 
   const gitFields = resolveAgentGitFields(patch, nextCwd || nextProjectRoot);
   const nextRepoRoot = gitFields.repo_root || existing.repo_root || "";
@@ -853,21 +939,52 @@ export async function heartbeat(sessionIdInput, patch = {}, options = {}) {
   const settings = await getSettings(nextProjectRoot, options);
   const leaseMinutes = clampInt(patch.extendLeaseMinutes, 1, 1440, settings.lease_minutes);
   const newExpiry = now + leaseMinutes * 60_000;
+  const nextAllowedDirsJson = Array.isArray(patch.allowedDirs)
+    ? JSON.stringify(normalizeAllowedDirs(patch.allowedDirs, nextProjectRoot || nextCwd || process.cwd()))
+    : existing.allowed_dirs_json || "[]";
 
   db.transaction(() => {
     db.run(
       `UPDATE agents
-       SET status = ?, task = ?, cwd = ?, project_root = ?, repo_root = ?, worktree_root = ?, branch = ?,
-           pid = ?, last_heartbeat = ?, orphaned_at = NULL
+       SET status = ?, model = ?, task = ?, cwd = ?, project_root = ?, repo_root = ?, worktree_root = ?, branch = ?,
+           pid = ?, context_tokens = ?, context_limit = ?, context_pct = ?, spend_usd = ?, cache_hit_pct = ?,
+           allowed_dirs_json = ?, last_heartbeat = ?, orphaned_at = NULL
        WHERE session_id = ?`,
-      [nextStatus, nextTask, nextCwd, nextProjectRoot, nextRepoRoot, nextWorktreeRoot, nextBranch, nextPid, now, sessionId]
+      [
+        nextStatus,
+        nextModel,
+        nextTask,
+        nextCwd,
+        nextProjectRoot,
+        nextRepoRoot,
+        nextWorktreeRoot,
+        nextBranch,
+        nextPid,
+        nextCtxTokens,
+        nextCtxLimit,
+        derivedPct,
+        nextSpendUsd,
+        nextCacheHitPct,
+        nextAllowedDirsJson,
+        now,
+        sessionId,
+      ]
     );
-    db.run(
-      `UPDATE file_claims
-       SET expires_at = ?, advisory = 0
-       WHERE session_id = ? AND kind IN ('planned', 'editing') AND expires_at > ?`,
-      [newExpiry, sessionId, now - 1]
-    );
+    if (nextStatus === "done" || nextStatus === "completed") {
+      db.run(
+        `UPDATE file_claims
+         SET kind = 'released'
+         WHERE session_id = ? AND kind IN ('planned', 'editing')`,
+        [sessionId]
+      );
+    } else if (nextStatus === "active") {
+      db.run(
+        `UPDATE file_claims
+         SET expires_at = ?, advisory = 0
+         WHERE session_id = ? AND kind IN ('planned', 'editing') AND expires_at > ?`,
+        [newExpiry, sessionId, now - 1]
+      );
+    }
   });
 
   return db.get("SELECT * FROM agents WHERE session_id = ?", [sessionId]);
@@ -897,6 +1014,50 @@ export async function endAgent(sessionIdInput, opts = {}, options = {}) {
   });
 
   const updated = db.get("SELECT * FROM agents WHERE session_id = ?", [sessionId]);
+  const rawWorktreePath = opts.worktreePath || opts.worktreeRoot || existing.worktree_root || "";
+  if (rawWorktreePath && opts.cleanupWorktree !== false) {
+    const rawRepo = existing.repo_root || existing.project_root || "";
+    const gitRepoRoot = rawRepo.endsWith(`${path.sep}.git`) || rawRepo.endsWith("/.git")
+      ? path.dirname(rawRepo)
+      : rawRepo;
+    if (gitRepoRoot && fs.existsSync(gitRepoRoot) && fs.existsSync(rawWorktreePath)) {
+      let realWorktree = "";
+      let managedRoot = "";
+      try {
+        realWorktree = fs.realpathSync(rawWorktreePath);
+        managedRoot = path.join(fs.realpathSync(gitRepoRoot), ".worktrees");
+      } catch {}
+      const rel = realWorktree && managedRoot ? path.relative(managedRoot, realWorktree) : "";
+      const isManagedWorktree = Boolean(
+        rel && !rel.startsWith("..") && !path.isAbsolute(rel)
+      );
+      if (isManagedWorktree) {
+        try {
+          execFileSync("git", ["worktree", "remove", "--force", "--", realWorktree], {
+            cwd: gitRepoRoot,
+            stdio: "ignore",
+            timeout: 15_000,
+          });
+        } catch {}
+        try {
+          execFileSync("git", ["worktree", "prune"], {
+            cwd: gitRepoRoot,
+            stdio: "ignore",
+            timeout: 15_000,
+          });
+        } catch {}
+        if (existing.branch && existing.branch.startsWith("agent/")) {
+          try {
+            execFileSync("git", ["branch", "-d", "--", existing.branch], {
+              cwd: gitRepoRoot,
+              stdio: "ignore",
+              timeout: 15_000,
+            });
+          } catch {}
+        }
+      }
+    }
+  }
   if (opts.includeDrift) {
     const drift = await getDriftReport({ sessionId }, options);
     return { ...updated, drift };
@@ -1537,41 +1698,45 @@ export async function checkConflicts(params = {}, options = {}) {
     }
     const activeClaims = db.all(
       `SELECT fc.path, fc.session_id, fc.kind, fc.intent, fc.mode, fc.scope, fc.worktree_root,
-              a.harness, a.task, a.worktree_root AS agent_wt
+              a.harness, a.task, a.project_root, a.cwd, a.worktree_root AS agent_wt
        FROM file_claims fc
        JOIN agents a ON a.session_id = fc.session_id
        WHERE ${conditions.join(" AND ")}
        ORDER BY fc.path ASC, fc.created_at ASC`,
       args
     );
-    const byPath = new Map();
-    for (const row of activeClaims) {
-      const wt = row.worktree_root || row.agent_wt || "";
-      const bucketKey = `${wt}::${row.path}`;
-      if (!byPath.has(bucketKey)) byPath.set(bucketKey, new Map());
-      const sessionMap = byPath.get(bucketKey);
-      if (!sessionMap.has(row.session_id)) {
-        sessionMap.set(row.session_id, row);
-      }
-    }
-    for (const sessionMap of byPath.values()) {
-      if (sessionMap.size < 2) continue;
-      const entries = [...sessionMap.values()];
-      for (let i = 0; i < entries.length; i += 1) {
-        for (let j = i + 1; j < entries.length; j += 1) {
-          const a = entries[i];
-          const b = entries[j];
-          if (a.mode === "shared-write" && b.mode === "shared-write") continue;
-          conflicts.push({
-            path: a.path,
-            sessionId: a.session_id,
-            otherSessionId: b.session_id,
-            otherHarness: b.harness || "other",
-            otherTask: b.task || "",
-            reason: "claimed",
-            severity: a.kind === "editing" || b.kind === "editing" ? "high" : "medium",
-          });
-        }
+    const seenNoPath = new Set();
+    for (let i = 0; i < activeClaims.length; i += 1) {
+      for (let j = i + 1; j < activeClaims.length; j += 1) {
+        const a = activeClaims[i];
+        const b = activeClaims[j];
+        if (a.session_id === b.session_id) continue;
+        if (a.mode === "shared-write" && b.mode === "shared-write") continue;
+        const wtA = a.worktree_root || a.agent_wt || "";
+        const wtB = b.worktree_root || b.agent_wt || "";
+        if (!sameWorktree(wtA, wtB)) continue;
+        const baseA = a.project_root || a.cwd || "";
+        const baseB = b.project_root || b.cwd || "";
+        const overlaps =
+          a.path === b.path ||
+          claimMatchesPath(a, b.path, baseB) ||
+          claimMatchesPath(b, a.path, baseA);
+        if (!overlaps) continue;
+        const pairKey =
+          a.session_id < b.session_id
+            ? `${a.session_id}::${b.session_id}::${a.path}`
+            : `${b.session_id}::${a.session_id}::${b.path}`;
+        if (seenNoPath.has(pairKey)) continue;
+        seenNoPath.add(pairKey);
+        conflicts.push({
+          path: a.path,
+          sessionId: a.session_id,
+          otherSessionId: b.session_id,
+          otherHarness: b.harness || "other",
+          otherTask: b.task || "",
+          reason: "claimed",
+          severity: a.kind === "editing" || b.kind === "editing" ? "high" : "medium",
+        });
       }
     }
     return conflicts;
@@ -1580,9 +1745,27 @@ export async function checkConflicts(params = {}, options = {}) {
   const normalizedPaths = [...new Set(rawPaths.map((p) => normalizeBoardPath(p, baseDir || null)))];
   const seenSessionPath = new Set();
 
+const CORE_CONFLICT_FILES = new Set([
+  "agent-board-hook.py",
+  "chat.js",
+  "chatCore.js",
+  "agentBoard.js",
+  "taintGuard.js",
+  "atomicBudget.js",
+  "route.js",
+]);
+const PROLONGED_CONFLICT_MS = 60_000;
+
+function isCoreConflictFile(filePath) {
+  if (typeof filePath !== "string" || !filePath.trim()) return false;
+  const parts = filePath.split(/[/\\]+/).filter(Boolean);
+  const base = parts[parts.length - 1] || "";
+  return CORE_CONFLICT_FILES.has(base);
+}
+
   const activeClaimsSql = sessionId
     ? `SELECT fc.session_id, fc.path, fc.kind, fc.intent, fc.scope, fc.mode, fc.advisory,
-              fc.worktree_root, a.harness, a.task, a.worktree_root AS agent_wt
+              fc.worktree_root, fc.created_at, fc.base_hash, a.harness, a.task, a.worktree_root AS agent_wt
        FROM file_claims fc
        JOIN agents a ON a.session_id = fc.session_id
        WHERE fc.session_id != ?
@@ -1591,7 +1774,7 @@ export async function checkConflicts(params = {}, options = {}) {
          AND fc.expires_at > ?
          AND a.status NOT IN ('done', 'completed', 'stale', 'orphaned')`
     : `SELECT fc.session_id, fc.path, fc.kind, fc.intent, fc.scope, fc.mode, fc.advisory,
-              fc.worktree_root, a.harness, a.task, a.worktree_root AS agent_wt
+              fc.worktree_root, fc.created_at, fc.base_hash, a.harness, a.task, a.worktree_root AS agent_wt
        FROM file_claims fc
        JOIN agents a ON a.session_id = fc.session_id
        WHERE fc.kind IN ('planned', 'editing', 'pending_handoff')
@@ -1616,6 +1799,8 @@ export async function checkConflicts(params = {}, options = {}) {
       const reason = isDeleteOp && settings.protect_deletes ? "delete_on_claimed" : "claimed";
       const severity =
         reason === "delete_on_claimed" ? "high" : row.kind === "editing" ? "high" : "medium";
+      const waitDurationMs = Math.max(0, now - Number(row.created_at || now));
+      const holderSha256 = row.base_hash || computeFileHash(normPath);
       conflicts.push({
         path: normPath,
         otherSessionId: row.session_id,
@@ -1624,6 +1809,13 @@ export async function checkConflicts(params = {}, options = {}) {
         otherIntent: row.intent || "",
         reason,
         severity,
+        queueStatus: "WAIT_OR_NEGOTIATE",
+        waitOrNegotiate: true,
+        holderSessionId: row.session_id,
+        holderTask: row.task || "",
+        holderSha256,
+        waitDurationMs,
+        isCoreFile: isCoreConflictFile(normPath),
       });
     }
 
@@ -1636,6 +1828,7 @@ export async function checkConflicts(params = {}, options = {}) {
            AND fe.session_id != ?
            AND fe.event_type = 'file_op'
            AND fe.ts >= ?
+           AND a.status NOT IN ('done', 'completed', 'stale', 'orphaned')
          GROUP BY fe.session_id`
       : `SELECT fe.session_id, MAX(fe.ts) AS last_ts, fe.worktree_root, a.harness, a.task, a.worktree_root AS agent_wt
          FROM file_events fe
@@ -1643,6 +1836,7 @@ export async function checkConflicts(params = {}, options = {}) {
          WHERE fe.path = ?
            AND fe.event_type = 'file_op'
            AND fe.ts >= ?
+           AND a.status NOT IN ('done', 'completed', 'stale', 'orphaned')
          GROUP BY fe.session_id`;
     const eventArgs = sessionId ? [normPath, sessionId, recentCutoff] : [normPath, recentCutoff];
     const eventRows = db.all(eventSql, eventArgs);
@@ -1664,13 +1858,53 @@ export async function checkConflicts(params = {}, options = {}) {
     }
   }
 
-  if (
+  let storedAllowedDirs = [];
+  if (typeof agent?.allowed_dirs_json === "string" && agent.allowed_dirs_json.trim()) {
+    try {
+      const parsedDirs = JSON.parse(agent.allowed_dirs_json);
+      if (Array.isArray(parsedDirs)) storedAllowedDirs = parsedDirs;
+    } catch {
+      storedAllowedDirs = [];
+    }
+  }
+  const fenceRoot = effectiveProjectRoot || baseDir || process.cwd();
+  const effectiveAllowedDirs = Array.isArray(params.allowedDirs)
+    ? normalizeAllowedDirs(params.allowedDirs, fenceRoot)
+    : normalizeAllowedDirs(storedAllowedDirs, fenceRoot);
+  if (effectiveAllowedDirs.length > 0 && normalizedPaths.length > 0) {
+    const fenceRes = checkScopeFence({
+      paths: normalizedPaths,
+      allowedDirs: effectiveAllowedDirs,
+      projectRoot: fenceRoot,
+    });
+    if (!fenceRes.allowed && Array.isArray(fenceRes.violations)) {
+      for (const v of fenceRes.violations) {
+        conflicts.push({
+          path: v.path,
+          otherSessionId: sessionId || "scope-fence",
+          otherHarness: "scope-fence",
+          otherTask: "",
+          reason: "scope_fence_violation",
+          severity: "high",
+          allowedDirs: effectiveAllowedDirs,
+          detail: v.reason || `Outside allowed_dirs (${effectiveAllowedDirs.join(", ")})`,
+        });
+      }
+    }
+  }
+
+  const firstConflict = conflicts.find((c) => c && c.reason !== "scope_fence_violation") || null;
+  const shouldAutoSummon = Boolean(
     sessionId &&
-    conflicts.length > 0 &&
-    settings.auto_open_on_conflict &&
-    (settings.conflict_policy === "warn" || settings.conflict_policy === "block")
-  ) {
-    const first = conflicts[0];
+      firstConflict &&
+      (settings.conflict_policy === "warn" || settings.conflict_policy === "block") &&
+      (settings.auto_open_on_conflict ||
+        isCoreConflictFile(firstConflict.path) ||
+        Number(firstConflict.waitDurationMs || 0) >= PROLONGED_CONFLICT_MS)
+  );
+
+  if (shouldAutoSummon) {
+    const first = firstConflict;
     const topic = `Conflict: ${first.path || "worktree"}`;
     let existingRoom = db.get(
       "SELECT id FROM rooms WHERE project_root = ? AND mode = 'conflict-resolution' AND status = 'open' AND topic = ? ORDER BY created_at DESC LIMIT 1",
@@ -1697,12 +1931,34 @@ export async function checkConflicts(params = {}, options = {}) {
             [roomId, first.otherSessionId, now]
           );
         }
-        const reportBody = `Path: ${first.path || ""}\nReason: ${first.reason}\nOther session: ${first.otherSessionId || ""}${first.otherIntent ? `\nIntent: ${first.otherIntent}` : ""}`;
+        const reportBody = `Path: ${first.path || ""}\nReason: ${first.reason}\nOther session: ${first.otherSessionId || ""}${first.otherTask ? `\nHolder task: ${first.otherTask}` : ""}${first.otherIntent ? `\nIntent: ${first.otherIntent}` : ""}`;
         db.run(
           `INSERT INTO room_messages (room_id, from_id, kind, title, body, refs_json, ts, injection_blocked, injection_findings_json)
            VALUES (?, ?, 'conflict_report', ?, ?, ?, ?, 0, '[]')`,
           [roomId, sessionId, topic, reportBody, JSON.stringify(first.path ? [first.path] : []), now]
         );
+        const existingAlert = db.get(
+          "SELECT id FROM remote_alerts WHERE kind = 'conflict' AND status = 'open' AND title = ? LIMIT 1",
+          [topic]
+        );
+        if (!existingAlert) {
+          db.run(
+            `INSERT INTO remote_alerts (kind, severity, session_id, title, body, payload_json, status, created_at)
+             VALUES ('conflict', 'high', ?, ?, ?, ?, 'open', ?)`,
+            [
+              sessionId,
+              topic,
+              reportBody,
+              JSON.stringify({
+                path: first.path || "",
+                sessionId,
+                otherSessionId: first.otherSessionId || "",
+                roomId,
+              }),
+              now,
+            ]
+          );
+        }
       });
     }
     first.conflictRoomId = roomId;

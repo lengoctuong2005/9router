@@ -28,6 +28,7 @@ import {
   renewBudgetReservation,
   reconcileBudgetSlot,
   checkRunawayGuard,
+  rollbackRunawayGuardSample,
   parseSessionBudgetHeader,
   hasAnyBudgetCap,
   estimateWorstCaseCostUsd,
@@ -60,6 +61,10 @@ import { normalizeClaudeCodePayload } from "open-sse/services/claudeAntigravityW
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
 import { applyChronosComboWeights } from "@/lib/agents/agentBoard.js";
+import { syncDejaVuHintsToRtk } from "@/lib/knowledge/dejaVuHint.js";
+import { getQuarantineState, recordProviderAuthOutcome } from "@/lib/providers/healthHeatmap.js";
+import { raiseRemoteAlert } from "@/lib/agents/orchestrator.js";
+import { parkSessionOnQuotaWall } from "@/shared/services/quotaAutoPark";
 import {
   acquireAccountSlot,
   attachSlotToResponse,
@@ -70,7 +75,54 @@ import {
   recordCircuitSuccess,
   releaseCircuitProbe,
   resolveAccountConcurrencyLimit,
+  resolveAccountSlotWaitMs,
+  waitForAccountSlot,
 } from "../services/accountConcurrency.js";
+
+const requestTimings = new WeakMap();
+
+function formatServerTimingHeader(timing) {
+  if (!timing) return "";
+  const metrics = [
+    ["ingress", timing.ingressMs],
+    ["account", timing.accountMs],
+    ["budget", timing.budgetMs],
+    ["oauth", timing.oauthMs],
+    ["core", timing.coreMs],
+    ["total", timing.totalMs],
+  ];
+  const entries = [];
+  for (const [name, dur] of metrics) {
+    if (typeof dur === "number" && Number.isFinite(dur) && dur >= 0) {
+      entries.push(`${name};dur=${dur.toFixed(1)}`);
+    }
+  }
+  return entries.join(", ");
+}
+
+function attachServerTimingHeader(response, timing) {
+  if (!response || !timing) return response;
+  timing.totalMs = performance.now() - timing.t0;
+  const value = formatServerTimingHeader(timing);
+  if (!value) return response;
+  const headers = new Headers(response.headers);
+  const existing = headers.get("Server-Timing");
+  headers.set("Server-Timing", existing ? `${existing}, ${value}` : value);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+let dejaVuHintsSynced = false;
+function ensureDejaVuHintsSynced() {
+  if (dejaVuHintsSynced) return;
+  dejaVuHintsSynced = true;
+  try {
+    syncDejaVuHintsToRtk();
+  } catch {}
+}
 
 function extractUsageFromPayload(payload) {
   if (!payload || typeof payload !== "object") return null;
@@ -209,7 +261,7 @@ async function attachBudgetSettlementToResponse(response, reservationId, pricing
         }
         await reader.cancel(reason);
       },
-    });
+    }, { highWaterMark: 0 });
     return new Response(wrappedBody, {
       status: response.status,
       statusText: response.statusText,
@@ -253,6 +305,7 @@ function computeSessionStickyKey(request, body, apiKey) {
  * Format detection and translation handled by translator
  */
 export async function handleChat(request, clientRawRequest = null) {
+  const reqT0 = performance.now();
   let body;
   try {
     body = await request.json();
@@ -270,6 +323,16 @@ export async function handleChat(request, clientRawRequest = null) {
       headers: Object.fromEntries(request.headers.entries())
     };
   }
+  const timing = {
+    t0: reqT0,
+    ingressMs: null,
+    accountMs: 0,
+    budgetMs: 0,
+    oauthMs: 0,
+    coreMs: 0,
+    totalMs: null,
+  };
+  requestTimings.set(clientRawRequest, timing);
   normalizeClaudeCodePayload(body, clientRawRequest?.headers);
   // Claude Code marks a 1M-context request as `<model>[1m]`; the marker matches
   // no combo, alias or provider/model pair, so it must not reach resolution.
@@ -448,39 +511,63 @@ export async function handleChat(request, clientRawRequest = null) {
     let lineBuf = "";
     let batchText = "";
     const reader = res.body.getReader();
-    const tappedBody = new ReadableStream({
-      async pull(controller) {
-        const { done, value: chunk } = await reader.read();
-        if (done) {
+    const signal = request?.signal || null;
+    const onAbort = () => {
+      reader.cancel(signal?.reason).catch(() => {});
+    };
+    const detachAbort = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    const tappedBody = new ReadableStream(
+      {
+        async pull(controller) {
           try {
-            if (lineBuf) {
-              const delta = extractTextFromSSELine(lineBuf);
-              if (delta) batchText += delta;
+            const { done, value: chunk } = await reader.read();
+            if (done) {
+              detachAbort();
+              try {
+                if (lineBuf) {
+                  const delta = extractTextFromSSELine(lineBuf);
+                  if (delta) batchText += delta;
+                }
+                if (batchText) pushRingTokens(sessionId, batchText, { role: "assistant" });
+              } catch {}
+              controller.close();
+              return;
             }
-            if (batchText) pushRingTokens(sessionId, batchText, { role: "assistant" });
-          } catch {}
-          controller.close();
-          return;
-        }
-        controller.enqueue(chunk);
-        try {
-          lineBuf += decoder.decode(chunk, { stream: true });
-          const lines = lineBuf.split("\n");
-          lineBuf = lines.pop() || "";
-          for (const line of lines) {
-            const delta = extractTextFromSSELine(line);
-            if (delta) batchText += delta;
+            controller.enqueue(chunk);
+            try {
+              lineBuf += decoder.decode(chunk, { stream: true });
+              const lines = lineBuf.split("\n");
+              lineBuf = lines.pop() || "";
+              for (const line of lines) {
+                const delta = extractTextFromSSELine(line);
+                if (delta) batchText += delta;
+              }
+              if (batchText.length >= 256 || (batchText.length >= 64 && /\s$/.test(batchText))) {
+                pushRingTokens(sessionId, batchText, { role: "assistant" });
+                batchText = "";
+              }
+            } catch {}
+          } catch (err) {
+            detachAbort();
+            controller.error(err);
           }
-          if (batchText.length >= 256 || (batchText.length >= 64 && /\s$/.test(batchText))) {
-            pushRingTokens(sessionId, batchText, { role: "assistant" });
-            batchText = "";
-          }
-        } catch {}
+        },
+        async cancel(reason) {
+          detachAbort();
+          await reader.cancel(reason);
+        },
       },
-      async cancel(reason) {
-        await reader.cancel(reason);
-      },
-    });
+      { highWaterMark: 0 }
+    );
     return new Response(tappedBody, {
       status: res.status,
       statusText: res.statusText,
@@ -488,8 +575,16 @@ export async function handleChat(request, clientRawRequest = null) {
     });
   };
 
+  const finalizeChatResponse = (res) => {
+    if (!runaway?.tripped && res?.status === HTTP_STATUS.RATE_LIMITED && res.headers?.get?.("x-9r-local-concurrency") === "1") {
+      rollbackRunawayGuardSample({ apiKey, sessionId, body });
+    }
+    return attachServerTimingHeader(tapResponseRingBuffer(res), timing);
+  };
+
   // Check if model is a combo (has multiple models with fallback)
   const comboModels = await getComboModels(effectiveModelStr);
+  timing.ingressMs = performance.now() - reqT0;
   if (comboModels) {
     const weightedComboModels = await applyChronosComboWeights(comboModels);
     const comboStrategies = settings.comboStrategies || {};
@@ -501,7 +596,7 @@ export async function handleChat(request, clientRawRequest = null) {
     if (comboStrategy === "fusion-agentic") {
       const comboCfg = comboStrategies[effectiveModelStr] || {};
       log.info("CHAT", `Combo "${effectiveModelStr}" with ${weightedComboModels.length} models (strategy: fusion-agentic)`);
-      return tapResponseRingBuffer(await handleFusionAgenticChat({
+      return finalizeChatResponse(await handleFusionAgenticChat({
         body,
         models: weightedComboModels,
         handleSingleModel: (b, m, isPanel, meta) => {
@@ -523,7 +618,7 @@ export async function handleChat(request, clientRawRequest = null) {
 
     if (comboStrategy === "fusion") {
       log.info("CHAT", `Combo "${effectiveModelStr}" with ${weightedComboModels.length} models (strategy: fusion)`);
-      return tapResponseRingBuffer(await handleFusionChat({
+      return finalizeChatResponse(await handleFusionChat({
         body,
         models: weightedComboModels,
         handleSingleModel: (b, m, isPanel) => {
@@ -545,7 +640,7 @@ export async function handleChat(request, clientRawRequest = null) {
     const comboCfg = comboStrategies[effectiveModelStr] || {};
     const activeComboStrategy = smartMarker && comboStrategy !== "fusion" ? "smart" : comboStrategy;
     log.info("CHAT", `Combo "${effectiveModelStr}" with ${augmentedModels.length} models (strategy: ${activeComboStrategy}, sticky: ${comboStickyLimit})`);
-    return tapResponseRingBuffer(await handleComboChat({
+    return finalizeChatResponse(await handleComboChat({
       body,
       models: augmentedModels,
       handleSingleModel: withCapacityAdapterStripping(
@@ -590,7 +685,7 @@ export async function handleChat(request, clientRawRequest = null) {
   if (soloAugmented.length > 1) {
     const adapterAdded = soloAugmented.filter((m) => m !== effectiveModelStr);
     log.info("CHAT", `Capacity adapter for [${[...requiredCapabilities].join(",")}] on "${effectiveModelStr}" → trying ${soloAugmented.join(", ")}`);
-    return tapResponseRingBuffer(await handleComboChat({
+    return finalizeChatResponse(await handleComboChat({
       body,
       models: soloAugmented,
       handleSingleModel: withCapacityAdapterStripping(
@@ -603,7 +698,7 @@ export async function handleChat(request, clientRawRequest = null) {
     }));
   }
 
-  return tapResponseRingBuffer(await handleSingleModelChat(body, effectiveModelStr, clientRawRequest, request, apiKey, effectiveModelStr === modelStr && contextMarker ? `${effectiveModelStr.slice(effectiveModelStr.indexOf("/") + 1)}[${contextMarker}]` : null));
+  return finalizeChatResponse(await handleSingleModelChat(body, effectiveModelStr, clientRawRequest, request, apiKey, effectiveModelStr === modelStr && contextMarker ? `${effectiveModelStr.slice(effectiveModelStr.indexOf("/") + 1)}[${contextMarker}]` : null));
 }
 
 /**
@@ -745,18 +840,100 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
   const sessionStickyKey = computeSessionStickyKey(request, body, apiKey);
   const estimatedTokens = estimateTokens(JSON.stringify(body?.messages || body?.input || body?.contents || ""));
+  ensureDejaVuHintsSynced();
+  let quarantineMap = {};
+  try {
+    quarantineMap = await getQuarantineState();
+  } catch {}
+
+  const timing = clientRawRequest ? requestTimings.get(clientRawRequest) : null;
+  const requestSignal = singleOpts?.signal || request?.signal || null;
+  const saturatedCandidates = new Map();
+  let queuedCandidate = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
-      requestedModel: requestedModel || model,
-      sessionStickyKey,
-      estimatedTokens,
-    });
+    if (requestSignal?.aborted) {
+      if (queuedCandidate) {
+        queuedCandidate.slot.release();
+        queuedCandidate = null;
+      }
+      return errorResponse(499, "Request aborted");
+    }
+    let credentials = null;
+    let chatSettings = null;
+    let accountSlot = null;
+    if (queuedCandidate) {
+      credentials = queuedCandidate.credentials;
+      chatSettings = queuedCandidate.chatSettings;
+      accountSlot = queuedCandidate.slot;
+      queuedCandidate = null;
+    } else {
+      const accountT0 = performance.now();
+      credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
+        requestedModel: requestedModel || model,
+        sessionStickyKey,
+        estimatedTokens,
+      });
+      if (timing) timing.accountMs += performance.now() - accountT0;
+    }
 
     const alreadyExcluded = Boolean(
-      credentials?.connectionId && excludeConnectionIds.has(credentials.connectionId)
+      credentials?.connectionId && !accountSlot && excludeConnectionIds.has(credentials.connectionId)
     );
     if (!credentials || credentials.allRateLimited || alreadyExcluded) {
+      if (saturatedCandidates.size > 0 && !requestSignal?.aborted) {
+        const waitSettings = await getSettings();
+        const slotWaitMs = resolveAccountSlotWaitMs(waitSettings);
+        if (slotWaitMs > 0) {
+          const waited = await waitForAccountSlot([...saturatedCandidates.keys()], {
+            getLimit: (id) =>
+              waitSettings?.adaptiveAccountConcurrency
+                ? getEffectiveAccountLimit(id, waitSettings)
+                : resolveAccountConcurrencyLimit(waitSettings),
+            timeoutMs: slotWaitMs,
+            signal: requestSignal,
+          });
+          if (waited.aborted) {
+            return errorResponse(499, "Request aborted");
+          }
+          if (waited.acquired) {
+            if (requestSignal?.aborted) {
+              waited.slot.release();
+              return errorResponse(499, "Request aborted");
+            }
+            const pickedCreds = saturatedCandidates.get(waited.connectionId);
+            saturatedCandidates.delete(waited.connectionId);
+            queuedCandidate = { credentials: pickedCreds, slot: waited.slot, chatSettings: waitSettings };
+            continue;
+          }
+          if (waited.timedOut) {
+            lastError = "Account concurrency limit reached";
+            lastStatus = HTTP_STATUS.RATE_LIMITED;
+            lastHeaders = { "Retry-After": "1", "x-9r-local-concurrency": "1" };
+          }
+        }
+      }
+      if (credentials?.allRateLimited || (excludeConnectionIds.size > 0 && lastStatus === 429 && lastHeaders?.["x-9r-local-concurrency"] !== "1")) {
+        const bgHdr = request?.headers?.get?.("x-9r-background") ?? request?.headers?.["x-9r-background"] ?? clientRawRequest?.headers?.["x-9r-background"];
+        const urgentHdr = request?.headers?.get?.("x-9r-urgent") ?? request?.headers?.["x-9r-urgent"] ?? clientRawRequest?.headers?.["x-9r-urgent"];
+        if (bgHdr === "true" || urgentHdr === "false") {
+          const rawHeaders = clientRawRequest?.headers
+            || (typeof request?.headers?.entries === "function"
+              ? Object.fromEntries(request.headers.entries())
+              : request?.headers);
+          const parkSessionId = clientRawRequest?.sessionId || resolveSessionIdentity({ headers: rawHeaders, body })?.sessionId;
+          if (parkSessionId) {
+            parkSessionOnQuotaWall({
+              sessionId: parkSessionId,
+              provider,
+              comboId: body?.model || "",
+              reason: lastError || credentials?.lastError || "quota_exhausted",
+              urgent: false,
+              resetAt: credentials?.retryAfter || "",
+            }).catch(() => {});
+          }
+        }
+      }
       if (credentials?.allRateLimited) {
         const errorMsg = lastError || credentials.lastError || "Unavailable";
         const status = HTTP_STATUS.SERVICE_UNAVAILABLE;
@@ -771,12 +948,25 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
     }
 
-    const chatSettings = await getSettings();
+    if (!chatSettings) chatSettings = await getSettings();
+    const qState = credentials.connectionId && credentials.connectionId !== "noauth"
+      ? quarantineMap?.[credentials.connectionId]
+      : null;
+    if (qState?.quarantined && !qState?.probeReady) {
+      if (accountSlot) accountSlot.release();
+      log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} QUARANTINED → NEXT ACCOUNT`);
+      excludeConnectionIds.add(credentials.connectionId);
+      lastError = "Provider connection quarantined";
+      lastStatus = HTTP_STATUS.UNAUTHORIZED;
+      lastHeaders = null;
+      continue;
+    }
     const circuitKey = credentials.connectionId && credentials.connectionId !== "noauth"
       ? `${provider}:${credentials.connectionId}`
       : null;
     const circuit = checkCircuitState(circuitKey);
     if (circuit.open) {
+      if (accountSlot) accountSlot.release();
       const retrySec = Math.max(1, Math.ceil(circuit.retryAfterMs / 1000));
       log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} CIRCUIT OPEN (${retrySec}s) → NEXT ACCOUNT`);
       excludeConnectionIds.add(credentials.connectionId);
@@ -789,18 +979,21 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     const effectiveAccountLimit = chatSettings?.adaptiveAccountConcurrency
       ? getEffectiveAccountLimit(credentials.connectionId, chatSettings)
       : resolveAccountConcurrencyLimit(chatSettings);
-    const accountSlot = acquireAccountSlot(
-      credentials.connectionId,
-      effectiveAccountLimit
-    );
-    if (!accountSlot.acquired) {
-      if (circuit.halfOpen) releaseCircuitProbe(circuitKey);
-      log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} CONCURRENCY LIMIT (${accountSlot.active}/${accountSlot.limit}) → NEXT ACCOUNT`);
-      excludeConnectionIds.add(credentials.connectionId);
-      lastError = "Account concurrency limit reached";
-      lastStatus = HTTP_STATUS.RATE_LIMITED;
-      lastHeaders = { "Retry-After": "1" };
-      continue;
+    if (!accountSlot) {
+      accountSlot = acquireAccountSlot(
+        credentials.connectionId,
+        effectiveAccountLimit
+      );
+      if (!accountSlot.acquired) {
+        if (circuit.halfOpen) releaseCircuitProbe(circuitKey);
+        log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} CONCURRENCY LIMIT (${accountSlot.active}/${accountSlot.limit}) → NEXT ACCOUNT`);
+        saturatedCandidates.set(credentials.connectionId, credentials);
+        excludeConnectionIds.add(credentials.connectionId);
+        lastError = "Account concurrency limit reached";
+        lastStatus = HTTP_STATUS.RATE_LIMITED;
+        lastHeaders = { "Retry-After": "1", "x-9r-local-concurrency": "1" };
+        continue;
+      }
     }
 
     let slotHandedOff = false;
@@ -819,11 +1012,13 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       const hasBudgetCap = hasAnyBudgetCap(chatSettings, reqHeaders);
       let attemptCostEst = 0;
       if (hasBudgetCap) {
+        const budgetT0 = performance.now();
         let capabilities;
         try {
           attemptPricing = await getPricingForModel(provider, model);
           capabilities = getCapabilitiesForModel(provider, model);
         } catch (err) {
+          if (timing) timing.budgetMs += performance.now() - budgetT0;
           log.warn("BUDGET", `Cost source lookup failed for ${provider}/${model}: ${err.message}`);
           return budgetDeniedResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, `Unable to verify cost bounds for ${provider}/${model}`);
         }
@@ -836,6 +1031,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
           settings: chatSettings,
         });
         if (!costBound.ok) {
+          if (timing) timing.budgetMs += performance.now() - budgetT0;
           log.warn("BUDGET", `Refusing capped request for ${provider}/${model}: ${costBound.reason}`);
           return budgetDeniedResponse(HTTP_STATUS.BAD_REQUEST, costBound.reason);
         }
@@ -850,9 +1046,11 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
             estimatedCostUsd: attemptCostEst,
           });
         } catch (err) {
+          if (timing) timing.budgetMs += performance.now() - budgetT0;
           log.warn("BUDGET", `Budget reservation failed for ${provider}/${model}: ${err.message}`);
           return budgetDeniedResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, `Budget reservation failed: ${err.message}`);
         }
+        if (timing) timing.budgetMs += performance.now() - budgetT0;
         if (!reservation?.allowed || !reservation.reservationId) {
           const budgetReason = reservation?.layer
             ? `${reservation.layer} budget limit exceeded ($${reservation.spent.toFixed(4)} / $${reservation.effectiveCap.toFixed(4)})`
@@ -862,7 +1060,11 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         attemptReservationId = reservation.reservationId;
       }
 
-      refreshedCredentials = await checkAndRefreshToken(provider, credentials);
+      const oauthT0 = performance.now();
+      refreshedCredentials = await checkAndRefreshToken(provider, credentials, { signal: requestSignal });
+      if (requestSignal?.aborted) {
+        return errorResponse(499, "Request aborted");
+      }
 
       if ((provider === "antigravity" || provider === "agy" || provider === "gemini-cli") && !refreshedCredentials.projectId) {
         const pid = await getProjectIdForConnection(credentials.connectionId, refreshedCredentials.accessToken, provider);
@@ -871,6 +1073,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
           updateProviderCredentials(credentials.connectionId, { projectId: pid }).catch(() => { });
         }
       }
+      if (timing) timing.oauthMs += performance.now() - oauthT0;
 
       const attemptRawRequest = attemptReservationId
         ? { ...(clientRawRequest || {}), budgetReservationId: attemptReservationId }
@@ -896,6 +1099,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         : null;
 
       const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
+      const coreT0 = performance.now();
       result = await handleChatCore({
         body: { ...body, model: `${provider}/${model}` },
         modelInfo: { provider, model },
@@ -945,10 +1149,43 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
           clearAntigravityStrikes(credentials.connectionId, model);
         }
       });
+      if (timing) timing.coreMs += performance.now() - coreT0;
+
+      if (
+        credentials.connectionId &&
+        credentials.connectionId !== "noauth" &&
+        (result.success || result.status === 401 || result.status === 403)
+      ) {
+        recordProviderAuthOutcome({
+          connectionId: credentials.connectionId,
+          provider,
+          email: credentials._connection?.email || credentials.email || "",
+          statusCode: result.success ? 200 : result.status,
+          onAlert: (a) =>
+            raiseRemoteAlert({
+              kind: "provider_quarantine",
+              severity: "warn",
+              title: `Provider quarantined: ${a?.provider || provider}`,
+              body: `Connection ${a?.email || a?.connectionId || credentials.connectionId} hit ${a?.strikes ?? 0} auth failures (HTTP ${a?.lastStatus ?? result.status}).`,
+              payload: {
+                connectionId: a?.connectionId || credentials.connectionId,
+                provider: a?.provider || provider,
+                email: a?.email || credentials._connection?.email || "",
+                strikes: a?.strikes ?? 0,
+                lastStatus: a?.lastStatus ?? result.status,
+                nextProbeAt: a?.nextProbeAt || null,
+              },
+            }).catch(() => {}),
+        }).catch(() => {});
+      }
 
       if (result.success) {
+        if (requestSignal?.aborted) {
+          result.response?.body?.cancel?.(requestSignal.reason)?.catch?.(() => {});
+          return errorResponse(499, "Request aborted");
+        }
         recordAccountLatencyOutcome(credentials.connectionId, {
-          latencyMs: Date.now() - attemptStart,
+          latencyMs: Number.isFinite(result.upstreamTtfbMs) ? result.upstreamTtfbMs : (Date.now() - attemptStart),
           ok: true,
           rateLimited: false,
           maxLimit: resolveAccountConcurrencyLimit(chatSettings),
@@ -957,7 +1194,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         circuitSettled = true;
         const settledResponse = await attachBudgetSettlementToResponse(result.response, attemptReservationId, attemptPricing);
         budgetHandedOff = true;
-        const wrappedResponse = attachSlotToResponse(settledResponse, accountSlot.release);
+        const wrappedResponse = attachSlotToResponse(settledResponse, accountSlot.release, { signal: requestSignal });
         slotHandedOff = true;
         return wrappedResponse;
       }
@@ -1007,7 +1244,15 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
       if (!slotHandedOff) accountSlot.release();
       if (circuit.halfOpen && !circuitSettled) {
-        if (result && !result.success && result.status > 0 && result.status < 500) {
+        if (
+          result &&
+          !result.success &&
+          result.status > 0 &&
+          result.status < 500 &&
+          result.status !== 408 &&
+          result.status !== 429 &&
+          result.status !== 499
+        ) {
           recordCircuitSuccess(circuitKey);
         } else {
           releaseCircuitProbe(circuitKey);

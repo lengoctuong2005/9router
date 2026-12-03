@@ -13,6 +13,39 @@ import { appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
+import { toOpenAIFinish } from "../../translator/concerns/finishReason.js";
+import { buildToolTruncationErrorPayload, isInvalidToolJson } from "../../utils/streamHelpers.js";
+
+export function detectTruncatedNonStreamingTools(body) {
+  if (!body || typeof body !== "object") return [];
+  const truncated = [];
+  const choice = body.choices?.[0];
+  if (choice) {
+    const reason = String(choice.finish_reason || "").toLowerCase();
+    if (reason === "length" || reason === "max_tokens") {
+      for (const tc of choice.message?.tool_calls || []) {
+        if (isInvalidToolJson(tc?.function?.arguments)) {
+          truncated.push(tc?.function?.name || "tool");
+        }
+      }
+    }
+  }
+  if (body.status === "incomplete" && body.incomplete_details?.reason === "max_output_tokens" && Array.isArray(body.output)) {
+    for (const item of body.output) {
+      if ((item?.type === RESPONSES_ITEM.FUNCTION_CALL || item?.type === "custom_tool_call") && isInvalidToolJson(item.arguments)) {
+        truncated.push(item.name || "tool");
+      }
+    }
+  }
+  if (body.stop_reason === "max_tokens" && Array.isArray(body.content)) {
+    for (const block of body.content) {
+      if (block?.type === "tool_use" && typeof block.input === "string" && isInvalidToolJson(block.input)) {
+        truncated.push(block.name || "tool");
+      }
+    }
+  }
+  return [...new Set(truncated)];
+}
 
 /**
  * Convert an OpenAI Chat Completions non-streaming response body into the
@@ -72,7 +105,10 @@ function openAICompletionToResponses(responseBody, customToolNames = null) {
   }
 
   const usage = responseBody.usage || {};
-  const status = choice.finish_reason === "tool_calls" ? "completed" : (choice.finish_reason === "stop" ? "completed" : (choice.finish_reason || "completed"));
+  const isLength = choice.finish_reason === "length" || choice.finish_reason === "max_tokens";
+  const status = isLength
+    ? "incomplete"
+    : (choice.finish_reason === "tool_calls" ? "completed" : (choice.finish_reason === "stop" ? "completed" : (choice.finish_reason || "completed")));
 
   return {
     id: `resp_${responseBody.id || ""}`.replace(/^resp_chatcmpl-/, "resp_"),
@@ -80,6 +116,7 @@ function openAICompletionToResponses(responseBody, customToolNames = null) {
     created_at: responseBody.created || Math.floor(Date.now() / 1000),
     model: responseBody.model || "unknown",
     status,
+    ...(isLength ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
     background: false,
     error: null,
     output,
@@ -143,7 +180,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
     if (toolCalls.length > 0) message.tool_calls = toolCalls;
     if (!message.content && !message.tool_calls) message.content = "";
 
-    let finishReason = (candidate.finishReason || "stop").toLowerCase();
+    let finishReason = toOpenAIFinish(candidate.finishReason || "STOP", "gemini");
     if (finishReason === "stop" && toolCalls.length > 0) finishReason = "tool_calls";
 
     const result = {
@@ -201,9 +238,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
     if (toolCalls.length > 0) message.tool_calls = toolCalls;
     if (!message.content && !message.tool_calls) message.content = "";
 
-    let finishReason = responseBody.stop_reason || "stop";
-    if (finishReason === "end_turn") finishReason = "stop";
-    if (finishReason === "tool_use") finishReason = "tool_calls";
+    let finishReason = toOpenAIFinish(responseBody.stop_reason || "end_turn", "claude");
 
     const result = {
       id: `chatcmpl-${responseBody.id || Date.now()}`,
@@ -282,6 +317,21 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   // Decloak tool_use names once on raw Claude body, before any translation (INPUT side)
   responseBody = decloakToolNames(responseBody, toolNameMap);
 
+  const rawTruncatedTools = detectTruncatedNonStreamingTools(responseBody);
+  if (rawTruncatedTools.length > 0) {
+    const payload = buildToolTruncationErrorPayload(rawTruncatedTools);
+    appendLog({ status: "FAILED 422" });
+    return {
+      success: false,
+      status: 422,
+      error: payload.message,
+      response: new Response(JSON.stringify({ error: payload }), {
+        status: 422,
+        headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+      }),
+    };
+  }
+
   const usage = extractUsageFromResponse(responseBody);
   appendLog({ tokens: usage, status: "200 OK" });
   onUsageRecorded?.(usage);
@@ -301,7 +351,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     const choice = translatedResponse.choices[0];
     const msg = choice.message;
     const hasToolCalls = Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0;
-    if (hasToolCalls && choice.finish_reason !== "tool_calls") {
+    if (hasToolCalls && choice.finish_reason !== "tool_calls" && choice.finish_reason !== "length" && choice.finish_reason !== "max_tokens") {
       choice.finish_reason = "tool_calls";
     }
   }

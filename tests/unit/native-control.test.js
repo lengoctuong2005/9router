@@ -545,7 +545,7 @@ describe("/api/native-control", () => {
     }
   });
 
-  it("filters MCP catalog by readOnlyHint in read-only modes while keeping unannotated tools and reporting token savings", () => {
+  it("filters MCP catalog by readOnlyHint in read-only modes, failing closed on unannotated tools, and reporting token savings", () => {
     const ecoMode = SMART_MODES.find((m) => m.id === "eco");
     const codeMode = SMART_MODES.find((m) => m.id === "code");
     assert.equal(buildMcpFilterResult(ecoMode).readOnlyFiltered, true);
@@ -616,7 +616,7 @@ describe("/api/native-control", () => {
     });
     assert.equal(ecoSummary.readOnlyFiltered, true);
     assert.equal(ecoSummary.totalTools, 5);
-    assert.equal(ecoSummary.enabledTools, 3);
+    assert.equal(ecoSummary.enabledTools, 1);
     assert.equal(ecoSummary.unannotatedTools, 2);
     assert.equal(ecoSummary.estSchemaTokens, ecoSummary.estSchemaTokensAfter);
     assert.equal(ecoSummary.estSchemaTokensBefore > ecoSummary.estSchemaTokensAfter, true);
@@ -630,7 +630,7 @@ describe("/api/native-control", () => {
       activeMcpServers: ["git", "memory", "time"],
     });
     assert.equal(researchSummary.readOnlyFiltered, true);
-    assert.equal(researchSummary.enabledTools, 3);
+    assert.equal(researchSummary.enabledTools, 1);
     assert.equal(researchSummary.unannotatedTools, 2);
 
     const codeSummary = summarizeMcpCatalog(sampleTools, {
@@ -676,5 +676,65 @@ describe("/api/native-control", () => {
 
     const savedPhysical = JSON.parse(fs.readFileSync(tempControlStatePath, "utf8"));
     assert.equal(savedPhysical.effectiveRuleMap, null);
+  });
+
+  it("passes ultraLeanMcp code-mode options in applySmartMode and preserves toolsRev when bumping modeRev", async () => {
+    const revPath = path.join(tempControlHome, ".9router", "mcp-tools.rev");
+    fs.mkdirSync(path.dirname(revPath), { recursive: true });
+    fs.writeFileSync(
+      revPath,
+      JSON.stringify({
+        toolsRev: 12345,
+        modeRev: 0,
+        rev: 12345,
+        event: "notifications/tools/list_changed",
+        server: "git",
+        updatedAt: "2026-12-03T00:00:00.000Z",
+      }) + "\n",
+      { mode: 0o600 }
+    );
+
+    const { applySmartMode } = await import("../../src/lib/control/controlRegistry.js");
+    const existingState = fs.existsSync(tempControlStatePath)
+      ? JSON.parse(fs.readFileSync(tempControlStatePath, "utf8"))
+      : {};
+    existingState.ultraLeanMcp = true;
+    existingState.codeModeHarnesses = ["opencode"];
+    fs.writeFileSync(tempControlStatePath, JSON.stringify(existingState, null, 2), { mode: 0o600 });
+
+    const res = await applySmartMode("eco", {
+      tools: [
+        {
+          name: "git_status",
+          server: "git",
+          enabled: true,
+          annotations: { readOnlyHint: true },
+          description: "status",
+          inputSchema: { type: "object", properties: {} },
+        },
+        {
+          name: "secret_unannotated",
+          server: "git",
+          enabled: true,
+          description: "unannotated",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
+    });
+
+    assert.equal(res.mcp.strategy, "code-mode");
+    assert.equal(res.mcp.harness, "opencode");
+    assert.deepEqual(
+      res.mcp.tools.map((t) => t.name),
+      ["mcp_discover", "mcp_execute"]
+    );
+    assert.equal(res.mcp.index.length, 1);
+    assert.equal(res.mcp.index[0].qualifiedName, "git:git_status");
+
+    const revAfter = JSON.parse(fs.readFileSync(revPath, "utf8").trim());
+    assert.equal(revAfter.toolsRev, 12345);
+    assert.ok(revAfter.modeRev > 0);
+    assert.ok(revAfter.rev > 12345);
+    assert.equal(revAfter.event, "mode/changed");
   });
 });

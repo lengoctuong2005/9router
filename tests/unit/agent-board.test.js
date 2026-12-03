@@ -322,4 +322,32 @@ describe("agentBoard", () => {
     expect(hb.cwd).toBe(fs.realpathSync(subDir));
     expect(hb.pid).toBe(4242);
   });
+
+  it("endAgent preserves user-created linked worktrees outside .worktrees/", async () => {
+    const { execFileSync } = require("node:child_process");
+    const repoDir = path.join(tmpDir, "git-repo");
+    const userWorktree = path.join(tmpDir, "user-linked-wt");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "hello\n");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["worktree", "add", userWorktree, "-b", "feat/user-wt"], { cwd: repoDir, stdio: "ignore" });
+
+    await registerAgent({
+      sessionId: "s-user-wt",
+      harness: "claude",
+      cwd: userWorktree,
+      projectRoot: repoDir,
+      repoRoot: repoDir,
+      worktreeRoot: userWorktree,
+      branch: "feat/user-wt",
+    });
+
+    await endAgent("s-user-wt", { worktreePath: userWorktree });
+    expect(fs.existsSync(userWorktree)).toBe(true);
+    expect(fs.existsSync(path.join(userWorktree, "README.md"))).toBe(true);
+  });
 });

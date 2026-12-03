@@ -1,6 +1,11 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { authorizeAdminRequest, jsonResponse } from "@/lib/auth/nativeAdminGuard";
 import { hasTrustedPeerHeaders } from "@/lib/auth/trustedPeer";
+import { getDataDir } from "@/lib/dataDir.js";
 import { getSettings, validateApiKey } from "@/lib/db/index.js";
+import { getConsistentMachineId } from "@/shared/utils/machineId";
 import {
   getGuideStatus,
   listKnowledgeItems,
@@ -27,6 +32,8 @@ const DEDICATED_ADMIN_ORIGIN_KEYS = [
   "ADMIN_ORIGIN",
 ];
 
+const CLI_TOKEN_HEADER = "x-9r-cli-token";
+const CLI_TOKEN_SALT = "9r-cli-auth";
 const LOOPBACK_IPS = new Set(["127.0.0.1", "::1"]);
 const READ_ONLY_HOOK_ACTIONS = new Set([
   "status",
@@ -34,9 +41,9 @@ const READ_ONLY_HOOK_ACTIONS = new Set([
   "btw",
   "search",
   "read_asset",
-  "checkpoint.save",
   "handoff.build",
 ]);
+let cachedCliToken = null;
 const ROUTE_ALLOWED_KEYS = new Set(["action", "prompt", "cwd", "sessionKey", "keyId", "maxTokens", "harness"]);
 const READ_ASSET_ALLOWED_KEYS = new Set(["action", "type", "id", "offset", "maxChars"]);
 const SEARCH_ALLOWED_KEYS = new Set(["action", "tab", "q", "query", "category", "status", "limit", "offset"]);
@@ -72,28 +79,42 @@ function isLoopbackIp(rawIp) {
   return LOOPBACK_IPS.has(ip);
 }
 
-function getAllowedLoopbackOrigins() {
-  const rawPort = process.env.PORT;
-  const port = typeof rawPort === "string" && /^\d+$/.test(rawPort.trim()) ? rawPort.trim() : "20128";
-  return new Set([
-    `http://127.0.0.1:${port}`,
-    `http://localhost:${port}`,
-    `http://[::1]:${port}`,
-  ]);
+function getAllowedLoopbackPorts() {
+  const ports = new Set();
+  for (const rawPort of [process.env.PORT, process.env.NINEROUTER_PUBLIC_PORT]) {
+    if (typeof rawPort === "string" && /^\d+$/.test(rawPort.trim())) {
+      ports.add(rawPort.trim());
+    }
+  }
+  if (ports.size === 0) ports.add("20128");
+  return ports;
 }
 
-function isDirectLoopbackRequest(request) {
+function getAllowedLoopbackOrigins() {
+  const origins = new Set();
+  for (const port of getAllowedLoopbackPorts()) {
+    origins.add(`http://127.0.0.1:${port}`);
+    origins.add(`http://localhost:${port}`);
+    origins.add(`http://[::1]:${port}`);
+  }
+  return origins;
+}
+
+function isDirectLoopbackRequest(request, { requireOrigin = true } = {}) {
   if (!hasTrustedPeerHeaders(request)) return false;
   if (request.headers?.get?.("x-9r-via-proxy")) return false;
   const clientIp = request.headers?.get?.("x-9r-real-ip") || request.headers?.get?.("x-9r-client-ip");
   if (!isLoopbackIp(clientIp)) return false;
 
   const host = (request.headers?.get?.("host") || "").trim().toLowerCase();
-  const rawPort = process.env.PORT;
-  const port = typeof rawPort === "string" && /^\d+$/.test(rawPort.trim()) ? rawPort.trim() : "20128";
-  if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}` && host !== `[::1]:${port}`) {
-    return false;
+  let hostMatches = false;
+  for (const port of getAllowedLoopbackPorts()) {
+    if (host === `127.0.0.1:${port}` || host === `localhost:${port}` || host === `[::1]:${port}`) {
+      hostMatches = true;
+      break;
+    }
   }
+  if (!hostMatches) return false;
 
   const secFetchSite = request.headers?.get?.("sec-fetch-site");
   if (typeof secFetchSite === "string" && secFetchSite.trim()) {
@@ -102,24 +123,59 @@ function isDirectLoopbackRequest(request) {
   }
 
   const originHeader = request.headers?.get?.("origin");
-  if (typeof originHeader !== "string" || !originHeader.trim()) {
+  if (typeof originHeader === "string" && originHeader.trim()) {
+    const normalizedOrigin = originHeader.trim().replace(/\/+$/, "").toLowerCase();
+    if (!getAllowedLoopbackOrigins().has(normalizedOrigin)) return false;
+  } else if (requireOrigin) {
     return false;
   }
-  const normalizedOrigin = originHeader.trim().replace(/\/+$/, "").toLowerCase();
-  if (!getAllowedLoopbackOrigins().has(normalizedOrigin)) return false;
 
   return true;
 }
 
-async function authorizeGuideReadOrHook(request) {
-  const adminAuth = await authorizeAdminRequest(request, {
-    requireWriteOrigin: true,
-    dedicatedOriginKeys: DEDICATED_ADMIN_ORIGIN_KEYS,
-  });
-  if (adminAuth.ok) return { ok: true, settings: adminAuth.settings };
+function ensureCliTokenFile(token) {
+  if (!token) return;
+  try {
+    const dir = getDataDir();
+    const tokenPath = path.join(dir, ".cli-token");
+    let existing = "";
+    try {
+      existing = fs.readFileSync(tokenPath, "utf8").trim();
+    } catch {}
+    if (existing === token) return;
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmpPath = path.join(dir, `.cli-token.tmp.${process.pid}.${Date.now()}`);
+    fs.writeFileSync(tmpPath, `${token}\n`, { encoding: "utf8", mode: 0o600 });
+    try {
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {}
+    fs.renameSync(tmpPath, tokenPath);
+  } catch {}
+}
 
-  if (!isDirectLoopbackRequest(request)) {
+async function getCliToken() {
+  if (!cachedCliToken) cachedCliToken = await getConsistentMachineId(CLI_TOKEN_SALT);
+  ensureCliTokenFile(cachedCliToken);
+  return cachedCliToken;
+}
+
+async function hasValidLocalCliToken(request) {
+  const token = request.headers?.get?.(CLI_TOKEN_HEADER);
+  if (typeof token !== "string" || !token.trim()) return false;
+  const expected = await getCliToken();
+  if (!expected) return false;
+  const a = crypto.createHash("sha256").update(token.trim()).digest();
+  const b = crypto.createHash("sha256").update(String(expected)).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function authorizeLoopbackTokenOrKey(request, adminAuth) {
+  if (!isDirectLoopbackRequest(request, { requireOrigin: false })) {
     return { ok: false, response: adminAuth.response };
+  }
+
+  if (await hasValidLocalCliToken(request)) {
+    return { ok: true, settings: await getSettings().catch(() => ({})) };
   }
 
   const authHeader = request.headers?.get?.("authorization") || "";
@@ -135,6 +191,23 @@ async function authorizeGuideReadOrHook(request) {
     return { ok: true, settings: await getSettings() };
   }
 
+  return null;
+}
+
+async function authorizeGuideReadOrHook(request) {
+  const adminAuth = await authorizeAdminRequest(request, {
+    requireWriteOrigin: true,
+    dedicatedOriginKeys: DEDICATED_ADMIN_ORIGIN_KEYS,
+  });
+  if (adminAuth.ok) return { ok: true, settings: adminAuth.settings };
+
+  const tokenAuth = await authorizeLoopbackTokenOrKey(request, adminAuth);
+  if (tokenAuth) return tokenAuth;
+
+  if (!isDirectLoopbackRequest(request, { requireOrigin: true })) {
+    return { ok: false, response: adminAuth.response };
+  }
+
   let settings;
   try {
     settings = await getSettings();
@@ -142,7 +215,24 @@ async function authorizeGuideReadOrHook(request) {
     return { ok: false, response: jsonResponse({ error: "Unable to verify authentication settings" }, 503) };
   }
 
+  if (settings?.requireLogin !== false) {
+    return { ok: false, response: adminAuth.response };
+  }
+
   return { ok: true, settings };
+}
+
+async function authorizeGuideWriteHook(request) {
+  const adminAuth = await authorizeAdminRequest(request, {
+    requireWriteOrigin: true,
+    dedicatedOriginKeys: DEDICATED_ADMIN_ORIGIN_KEYS,
+  });
+  if (adminAuth.ok) return { ok: true, settings: adminAuth.settings };
+
+  const tokenAuth = await authorizeLoopbackTokenOrKey(request, adminAuth);
+  if (tokenAuth) return tokenAuth;
+
+  return { ok: false, response: adminAuth.response };
 }
 
 function clampInt(value, min, max, fallback) {
@@ -373,6 +463,7 @@ function buildHandoffDraft({ sessionKey, goal, cwd, files, checkpoint }) {
 }
 
 export async function GET(request) {
+  await getCliToken().catch(() => {});
   const auth = await authorizeAdminRequest(request, {
     requireWriteOrigin: false,
     dedicatedOriginKeys: DEDICATED_ADMIN_ORIGIN_KEYS,
@@ -396,6 +487,7 @@ export async function GET(request) {
 }
 
 export async function POST(request) {
+  await getCliToken().catch(() => {});
   const mediaType = (request.headers?.get?.("content-type") || "").split(";")[0].trim().toLowerCase();
   if (mediaType !== "application/json") {
     return jsonResponse({ error: "Unsupported Content-Type" }, 415);
@@ -415,10 +507,12 @@ export async function POST(request) {
 
   const auth = READ_ONLY_HOOK_ACTIONS.has(parsed.action)
     ? await authorizeGuideReadOrHook(request)
-    : await authorizeAdminRequest(request, {
-        requireWriteOrigin: true,
-        dedicatedOriginKeys: DEDICATED_ADMIN_ORIGIN_KEYS,
-      });
+    : parsed.action === "checkpoint.save"
+      ? await authorizeGuideWriteHook(request)
+      : await authorizeAdminRequest(request, {
+          requireWriteOrigin: true,
+          dedicatedOriginKeys: DEDICATED_ADMIN_ORIGIN_KEYS,
+        });
   if (!auth.ok) return auth.response;
 
   try {

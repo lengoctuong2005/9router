@@ -360,4 +360,37 @@ describe("agentBoard v2", () => {
     expect(pruned.prunedIds).toEqual([b1.id]);
     expect(listBackups(env).map((b) => b.id)).toEqual([b2.id]);
   });
+
+  it("enforces workspace confinement, symlink rejection, and non-repeating last restore", () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "shadow-confine-home-"));
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "shadow-confine-repo-"));
+    const outsideFile = path.join(os.tmpdir(), `shadow-outside-${Date.now()}.txt`);
+    fs.writeFileSync(outsideFile, "secret\n");
+    const env = { HOME: fakeHome, NATIVE_CONTROL_HOME: fakeHome };
+    try {
+      const f = path.join(repoDir, "app.js");
+      fs.writeFileSync(f, "v1\n");
+      const c1 = backup([f], { env, baseDir: repoDir, sessionId: "s-last", now: 1_700_000_000_000 });
+      fs.writeFileSync(f, "v2\n");
+      const c2 = backup([f], { env, baseDir: repoDir, sessionId: "s-last", now: 1_700_000_001_000 });
+      fs.writeFileSync(f, "v3\n");
+
+      const r1 = restore("last", { env, cwd: repoDir, sessionId: "s-last", force: true });
+      expect(r1.id).toBe(c2.id);
+      expect(fs.readFileSync(f, "utf8")).toBe("v2\n");
+
+      const r2 = restore("last", { env, cwd: repoDir, sessionId: "s-last", force: true });
+      expect(r2.id).toBe(c1.id);
+      expect(fs.readFileSync(f, "utf8")).toBe("v1\n");
+
+      const linkPath = path.join(repoDir, "link.txt");
+      fs.symlinkSync(outsideFile, linkPath);
+      expect(() => backup([linkPath], { env, baseDir: repoDir })).toThrow(/symlink/i);
+      expect(() => backup([outsideFile], { env, baseDir: repoDir })).toThrow(/escape/i);
+    } finally {
+      fs.rmSync(fakeHome, { recursive: true, force: true });
+      fs.rmSync(repoDir, { recursive: true, force: true });
+      fs.rmSync(outsideFile, { force: true });
+    }
+  });
 });

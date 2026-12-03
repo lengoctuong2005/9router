@@ -5,16 +5,19 @@ import { PRAGMA_SQL } from "../schema.js";
 
 const CHECKPOINT_INTERVAL_MS = 60 * 1000;
 
+const EMIT_PATCHED = Symbol.for("9router.nodeSqlite.emitPatched");
+
 export async function createNodeSqliteAdapter(filePath) {
-  // Suppress "ExperimentalWarning: SQLite is an experimental feature" from node:sqlite.
-  // Stable enough for production use as of Node 22.x (RC quality).
-  const origEmit = process.emit;
-  process.emit = function (name, data, ...rest) {
-    if (name === "warning" && data?.name === "ExperimentalWarning" && /SQLite/i.test(data.message || "")) {
-      return false;
-    }
-    return origEmit.call(process, name, data, ...rest);
-  };
+  if (!globalThis[EMIT_PATCHED]) {
+    globalThis[EMIT_PATCHED] = true;
+    const origEmit = process.emit;
+    process.emit = function (name, data, ...rest) {
+      if (name === "warning" && data?.name === "ExperimentalWarning" && /SQLite/i.test(data.message || "")) {
+        return false;
+      }
+      return origEmit.call(process, name, data, ...rest);
+    };
+  }
 
   // Dynamic import — fails on Node < 22.5 → driver.js falls back to sql.js
   const sqlite = await import("node:sqlite");
@@ -36,22 +39,32 @@ export async function createNodeSqliteAdapter(filePath) {
     return stmt;
   }
 
-  // Periodic WAL checkpoint to keep -wal/-shm small
   const checkpointTimer = setInterval(() => {
     try { db.exec("PRAGMA wal_checkpoint(PASSIVE)"); } catch {}
   }, CHECKPOINT_INTERVAL_MS);
   if (typeof checkpointTimer.unref === "function") checkpointTimer.unref();
 
+  let closed = false;
   function gracefulClose() {
+    if (closed) return;
+    closed = true;
+    clearInterval(checkpointTimer);
+    process.off("beforeExit", onBeforeExit);
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
     try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
     try { stmtCache.clear(); } catch {}
     try { db.close(); } catch {}
   }
-  const onShutdown = () => gracefulClose();
-  process.once("beforeExit", onShutdown);
-  process.once("SIGINT", () => { onShutdown(); process.exit(0); });
-  process.once("SIGTERM", () => { onShutdown(); process.exit(0); });
 
+  const onBeforeExit = () => gracefulClose();
+  const onSigint = () => gracefulClose();
+  const onSigterm = () => gracefulClose();
+  process.once("beforeExit", onBeforeExit);
+  process.once("SIGINT", onSigint);
+  process.once("SIGTERM", onSigterm);
+
+  let txDepth = 0;
   return {
     driver: "node:sqlite",
     run(sql, params = []) {
@@ -66,9 +79,31 @@ export async function createNodeSqliteAdapter(filePath) {
     },
     exec(sql) { return db.exec(sql); },
     transaction(fn) {
-      // node:sqlite has no transaction wrapper. Use SAVEPOINT for nested support.
+      if (txDepth === 0) {
+        let startedImmediate = false;
+        try {
+          db.exec("BEGIN IMMEDIATE");
+          startedImmediate = true;
+        } catch (err) {
+          if (!String(err?.message || "").toLowerCase().includes("within a transaction")) throw err;
+        }
+        if (startedImmediate) {
+          txDepth++;
+          try {
+            const r = fn();
+            db.exec("COMMIT");
+            return r;
+          } catch (e) {
+            try { db.exec("ROLLBACK"); } catch {}
+            throw e;
+          } finally {
+            txDepth--;
+          }
+        }
+      }
       const sp = `sp_${Math.random().toString(36).slice(2)}`;
       db.exec(`SAVEPOINT ${sp}`);
+      txDepth++;
       try {
         const r = fn();
         db.exec(`RELEASE ${sp}`);
@@ -76,11 +111,12 @@ export async function createNodeSqliteAdapter(filePath) {
       } catch (e) {
         try { db.exec(`ROLLBACK TO ${sp}`); db.exec(`RELEASE ${sp}`); } catch {}
         throw e;
+      } finally {
+        txDepth--;
       }
     },
     checkpoint() { try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {} },
     close() {
-      clearInterval(checkpointTimer);
       gracefulClose();
     },
     raw: db,

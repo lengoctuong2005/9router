@@ -7,6 +7,7 @@ import PropTypes from "prop-types";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import HeaderMenu from "@/shared/components/HeaderMenu";
 import HeaderLanguage from "@/shared/components/HeaderLanguage";
+import NineRemoteButton from "@/shared/components/NineRemoteButton";
 import ThemeToggle from "@/shared/components/ThemeToggle";
 import DonateModal from "@/shared/components/DonateModal";
 import { useHeaderSearchStore } from "@/store/headerSearchStore";
@@ -132,6 +133,20 @@ const getPageInfo = (pathname) => {
       title: "Smart Control",
       description: "Rotate MCP presets, rules, token savers, and agent permissions in one click",
       icon: "tune",
+      breadcrumbs: [],
+    };
+  if (pathname.includes("/agents"))
+    return {
+      title: "Agent Board",
+      description: "Monitor live agents, locks, and workflow tools",
+      icon: "groups",
+      breadcrumbs: [],
+    };
+  if (pathname.includes("/telegram"))
+    return {
+      title: "Telegram Bot",
+      description: "Configure Telegram notifications and remote bot controls",
+      icon: "send",
       breadcrumbs: [],
     };
   if (pathname.includes("/native-mcp"))
@@ -375,6 +390,7 @@ export default function Header({ onMenuClick, showMenuButton = true }) {
           <span className="material-symbols-outlined text-[18px]">volunteer_activism</span>
           <span className="hidden sm:inline">Donate</span>
         </button>
+        <NineRemoteButton />
         <ThemeToggle />
         <HeaderLanguage />
         <HeaderMenu onLogout={handleLogout} />

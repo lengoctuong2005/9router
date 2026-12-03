@@ -410,6 +410,9 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
     }
   }
 
+  const uniquifier = createToolCallIdUniquifier();
+  const remappedIdsQueue = {};
+
   // Convert Claude messages to Gemini contents
   if (claudeRequest.messages && Array.isArray(claudeRequest.messages)) {
     for (const msg of claudeRequest.messages) {
@@ -424,10 +427,14 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
             const cachedSig = block.id ? getGeminiThoughtSignatureSync(block.id, credentials?._clientSessionId, model) : null;
             const callSig = cachedSig || (!firstToolUseSeen ? signature : undefined);
             firstToolUseSeen = true;
+            const emittedId = uniquifier.next(block.id);
+            if (block.id) {
+              (remappedIdsQueue[block.id] ||= []).push(emittedId);
+            }
 
             const part = {
               functionCall: {
-                id: block.id,
+                id: emittedId,
                 name: sanitizeGeminiFunctionName(block.name),
                 args: block.input || {}
               }
@@ -445,9 +452,11 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
             const resolvedName = toolUseIdToName[block.tool_use_id]
               ? sanitizeGeminiFunctionName(toolUseIdToName[block.tool_use_id])
               : "tool";
+            const queue = block.tool_use_id ? remappedIdsQueue[block.tool_use_id] : null;
+            const emittedResultId = queue && queue.length > 0 ? queue.shift() : block.tool_use_id;
             parts.push({
               functionResponse: {
-                id: block.tool_use_id,
+                id: emittedResultId,
                 name: resolvedName,
                 response: { result: tryParseJSON(content) || content }
               }

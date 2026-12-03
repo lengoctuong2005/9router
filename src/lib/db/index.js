@@ -20,6 +20,7 @@ export {
   createProviderConnection, updateProviderConnection,
   deleteProviderConnection, deleteProviderConnectionsByProvider,
   reorderProviderConnections, cleanupProviderConnections,
+  acquireProviderRefreshLease, releaseProviderRefreshLease,
 } from "./repos/connectionsRepo.js";
 
 // Provider nodes

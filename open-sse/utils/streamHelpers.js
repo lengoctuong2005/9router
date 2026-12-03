@@ -40,6 +40,10 @@ export function parseSSELine(line, format = null) {
 
 // Check if chunk has valuable content (not empty)
 export function hasValuableContent(chunk, format) {
+  if (format === FORMATS.OPENAI && chunk?.error) {
+    return true;
+  }
+
   // OpenAI format
   if (format === FORMATS.OPENAI && chunk.choices?.[0]?.delta) {
     const delta = chunk.choices[0].delta;
@@ -189,4 +193,65 @@ export function buildStreamErrorBytes(statusCode, message, clientFormat) {
     : formatSSE({ error }, clientFormat) + SSE_DONE;
 
   return sharedEncoder.encode(sse);
+}
+
+export function isInvalidToolJson(raw) {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    JSON.parse(trimmed);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+export function buildToolTruncationMessage(toolNames = []) {
+  const names = [...new Set((toolNames || []).filter(Boolean))];
+  const label = names.length ? ` (${names.join(", ")})` : "";
+  return `Tool call JSON was truncated at max_tokens/length${label}. Split the edit into smaller fs_patch or fs_batch chunks and retry.`;
+}
+
+export function buildToolTruncationErrorPayload(toolNames = []) {
+  return {
+    type: "tool_call_truncated",
+    code: "tool_call_truncated",
+    message: buildToolTruncationMessage(toolNames),
+    tools: [...new Set((toolNames || []).filter(Boolean))],
+  };
+}
+
+export function buildToolTruncationErrorBytes(toolNames, clientFormat) {
+  const error = buildToolTruncationErrorPayload(toolNames);
+  if (clientFormat === FORMATS.CLAUDE) {
+    return sharedEncoder.encode(formatSSE({ type: "error", error }, FORMATS.CLAUDE));
+  }
+  if (clientFormat === FORMATS.OPENAI_RESPONSES) {
+    return sharedEncoder.encode(
+      formatSSE(
+        {
+          event: "response.failed",
+          data: {
+            type: "response.failed",
+            response: { status: "failed", error },
+          },
+        },
+        FORMATS.OPENAI_RESPONSES
+      ) + SSE_DONE
+    );
+  }
+  return sharedEncoder.encode(formatSSE({ error }, clientFormat) + SSE_DONE);
+}
+
+export function findTruncatedToolNames(entries = []) {
+  const names = [];
+  for (const entry of entries) {
+    if (!entry) continue;
+    const rawArgs = entry.arguments ?? entry.args ?? entry.partial_json ?? "";
+    if (isInvalidToolJson(rawArgs)) {
+      names.push(entry.name || "tool");
+    }
+  }
+  return [...new Set(names)];
 }

@@ -154,6 +154,44 @@ describe("P3-2 createStitchingStream", () => {
     expect(raw).toContain("backup unavailable");
     expect(raw).toContain("data: [DONE]");
   });
+
+  it("disables stitching when primary drops or closes with an unterminated trailing SSE fragment", async () => {
+    const primaryErrorDrop = makeSSEResponse(
+      [
+        'data: {"choices":[{"delta":{"content":"Working"}}]}\n\n',
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read"',
+      ],
+      { errorAfter: 2 }
+    );
+    const onMidStreamDropErr = vi.fn();
+    const stitchedErr = createStitchingStream(primaryErrorDrop, { onMidStreamDrop: onMidStreamDropErr });
+    await expect(readAllText(stitchedErr)).rejects.toThrow("upstream reset");
+    expect(onMidStreamDropErr).not.toHaveBeenCalled();
+
+    const primaryTruncatedEof = makeSSEResponse([
+      'data: {"choices":[{"delta":{"content":"Working"}}]}\n\n',
+      'data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"tu_1"',
+    ]);
+    const onMidStreamDropEof = vi.fn();
+    const stitchedEof = createStitchingStream(primaryTruncatedEof, { onMidStreamDrop: onMidStreamDropEof });
+    const eofRaw = await readAllText(stitchedEof);
+    expect(onMidStreamDropEof).not.toHaveBeenCalled();
+    expect(eofRaw).not.toContain("data: [DONE]");
+  });
+
+  it("disables stitching when primary emits a Claude server_tool_use block before dropping", async () => {
+    const primary = makeSSEResponse(
+      [
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Searching"}}\n\n',
+        'data: {"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srv_1","name":"web_search"}}\n\n',
+      ],
+      { errorAfter: 2 }
+    );
+    const onMidStreamDrop = vi.fn();
+    const stitched = createStitchingStream(primary, { onMidStreamDrop });
+    await expect(readAllText(stitched)).rejects.toThrow("upstream reset");
+    expect(onMidStreamDrop).not.toHaveBeenCalled();
+  });
 });
 
 describe("P3-2 raceHedgedCandidates", () => {

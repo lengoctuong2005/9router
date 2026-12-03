@@ -19,6 +19,7 @@ import {
   stopWorkerHost,
 } from "../../src/lib/workers/workerHost.js";
 import {
+  createThreeProcessSupervisor,
   isControlPlanePath,
   proxyToControlPlane,
   resolveTopologyMode,
@@ -536,5 +537,60 @@ describe("P2-1 topologySupervisor & real 9r-data / 9r-control SSE isolation", ()
         try { controlUds.kill("SIGKILL"); } catch {}
       }
     }
+  });
+
+  it("restarts crashed 3proc child with bounded backoff and clears stale PID on stopAll", async () => {
+    const dataDir = makeTempDataDir();
+    process.env.DATA_DIR = dataDir;
+    const dummyEntry = path.join(dataDir, "dummy-server.cjs");
+    fs.writeFileSync(dummyEntry, "setInterval(() => {}, 10000);\n");
+
+    const sup = await createThreeProcessSupervisor({
+      dataDir,
+      dataPort: 29998,
+      controlPort: 29999,
+      controlEntry: dummyEntry,
+      dataEntry: dummyEntry,
+      stdio: "ignore",
+      maxRestarts: 2,
+      restartBaseDelayMs: 50,
+    });
+
+    try {
+      const st1 = sup.getStatus();
+      expect(st1.controlPid).toBeTypeOf("number");
+      expect(st1.dataPid).toBeTypeOf("number");
+
+      process.kill(st1.controlPid, "SIGKILL");
+      await new Promise((r) => setTimeout(r, 250));
+
+      const st2 = sup.getStatus();
+      expect(st2.controlPid).toBeTypeOf("number");
+      expect(st2.controlPid).not.toBe(st1.controlPid);
+      expect(st2.restarts.control).toBe(1);
+    } finally {
+      await sup.stopAll();
+    }
+
+    const stAfter = sup.getStatus();
+    expect(stAfter.controlPid).toBeNull();
+    expect(stAfter.dataPid).toBeNull();
+  });
+
+  it("validates --host against shell injection and supports upgrade --help", async () => {
+    const { spawnSync } = await import("node:child_process");
+    const cliPath = path.join(REPO_ROOT, "cli", "cli.js");
+
+    const badHost = spawnSync(process.execPath, [cliPath, "--host", '127.0.0.1";id;#'], {
+      encoding: "utf8",
+    });
+    expect(badHost.status).toBe(1);
+    expect(badHost.stderr).toContain("Invalid host");
+
+    const upgradeHelp = spawnSync(process.execPath, [cliPath, "upgrade", "--help"], {
+      encoding: "utf8",
+    });
+    expect(upgradeHelp.status).toBe(0);
+    expect(upgradeHelp.stdout).toContain("9router upgrade");
   });
 });

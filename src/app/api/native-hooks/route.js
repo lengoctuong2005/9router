@@ -1,5 +1,10 @@
 import { authorizeAdminRequest, jsonResponse } from "@/lib/auth/nativeAdminGuard";
-import { listAllHooks, setHooksEnabled } from "@/lib/hooks/hookRegistry";
+import {
+  getRecentHookAuditEvents,
+  listAllHooks,
+  setHooksDryRun,
+  setHooksEnabled,
+} from "@/lib/hooks/hookRegistry";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,13 +20,16 @@ function parseExactTogglePayload(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return null;
   const keys = Object.keys(body);
   if (keys.length !== 2) return null;
-  if (!Object.prototype.hasOwnProperty.call(body, "enabled")) return null;
-  if (typeof body.enabled !== "boolean") return null;
+  const hasEnabled = Object.prototype.hasOwnProperty.call(body, "enabled") && typeof body.enabled === "boolean";
+  const hasDryRun = Object.prototype.hasOwnProperty.call(body, "dryRun") && typeof body.dryRun === "boolean";
+  if (!hasEnabled && !hasDryRun) return null;
+  const actionKind = hasDryRun ? "dryRun" : "enabled";
+  const flagValue = hasDryRun ? body.dryRun : body.enabled;
 
   if (Object.prototype.hasOwnProperty.call(body, "id")) {
     if (typeof body.id !== "string") return null;
     if (!HOOK_ID_PATTERN.test(body.id)) return null;
-    return { mode: "single", id: body.id, enabled: body.enabled };
+    return { mode: "single", actionKind, id: body.id, value: flagValue };
   }
 
   if (Object.prototype.hasOwnProperty.call(body, "ids")) {
@@ -34,7 +42,7 @@ function parseExactTogglePayload(body) {
       seen.add(item);
       ids.push(item);
     }
-    return { mode: "batch", ids, enabled: body.enabled };
+    return { mode: "batch", actionKind, ids, value: flagValue };
   }
 
   return null;
@@ -49,7 +57,8 @@ export async function GET(request) {
 
   try {
     const result = listAllHooks();
-    return jsonResponse(result, 200);
+    const auditEvents = await getRecentHookAuditEvents(20);
+    return jsonResponse({ ...result, auditEvents }, 200);
   } catch {
     return jsonResponse({ error: "Failed to read native hooks" }, 500);
   }
@@ -83,7 +92,9 @@ export async function POST(request) {
 
   let result;
   try {
-    result = await setHooksEnabled(targetIds, parsed.enabled);
+    result = parsed.actionKind === "dryRun"
+      ? await setHooksDryRun(targetIds, parsed.value)
+      : await setHooksEnabled(targetIds, parsed.value);
   } catch {
     return jsonResponse({ error: "Failed to update native hooks" }, 500);
   }
@@ -96,6 +107,7 @@ export async function POST(request) {
     return jsonResponse({
       id: hook.id,
       enabled: hook.enabled,
+      dryRun: Boolean(hook.dryRun),
       hook,
     }, 200);
   }
@@ -109,7 +121,7 @@ export async function POST(request) {
   }
 
   return jsonResponse({
-    enabled: parsed.enabled,
+    ...(parsed.actionKind === "dryRun" ? { dryRun: parsed.value } : { enabled: parsed.value }),
     updated: result.updated,
     notFound: result.notFound,
   }, 200);

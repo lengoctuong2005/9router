@@ -637,4 +637,69 @@ describe("P2-3 9router doctor", () => {
       fs.rmSync(fx.root, { recursive: true, force: true });
     }
   });
+
+  it("ignores unrelated localhost ports in IDE/MCP configs while flagging 9Router config drift", async () => {
+    const fx = createTempFixture();
+    try {
+      const dbPath = path.join(fx.dbDir, "data.sqlite");
+      createValidDb(dbPath);
+      const vaultKey = path.join(fx.dataDir, ".vault-key");
+      fs.writeFileSync(vaultKey, "test-vault-key", { mode: 0o600 });
+      fs.chmodSync(vaultKey, 0o600);
+
+      const claudeDir = path.join(fx.homeDir, ".claude");
+      fs.mkdirSync(claudeDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(
+        path.join(claudeDir, "settings.json"),
+        JSON.stringify(
+          {
+            mcpServers: {
+              postgres: { url: "http://localhost:5432" },
+              contextforge: { endpoint: "http://127.0.0.1:14445/mcp" },
+            },
+            env: {
+              ANTHROPIC_BASE_URL: "http://127.0.0.1:20128/v1",
+            },
+          },
+          null,
+          2
+        ),
+        { mode: 0o600 }
+      );
+      fs.chmodSync(path.join(claudeDir, "settings.json"), 0o600);
+
+      const hostsPath = path.join(fx.root, "hosts");
+      fs.writeFileSync(hostsPath, "127.0.0.1 localhost\n");
+
+      const cleanReport = await runDoctor({
+        dataDir: fx.dataDir,
+        homeDir: fx.homeDir,
+        port: 20128,
+        probeNetwork: false,
+        hostsPath,
+      });
+      const cleanDrift = cleanReport.checks.find((c) => c.id === "cli_config_drift");
+      expect(cleanDrift.status).toBe("pass");
+
+      fs.writeFileSync(
+        path.join(claudeDir, "settings.json"),
+        JSON.stringify({ baseURL: "http://127.0.0.1:20199/v1" }, null, 2),
+        { mode: 0o600 }
+      );
+      fs.chmodSync(path.join(claudeDir, "settings.json"), 0o600);
+
+      const driftedReport = await runDoctor({
+        dataDir: fx.dataDir,
+        homeDir: fx.homeDir,
+        port: 20128,
+        probeNetwork: false,
+        hostsPath,
+      });
+      const drifted = driftedReport.checks.find((c) => c.id === "cli_config_drift");
+      expect(drifted.status).toBe("warn");
+      expect(drifted.details.drifted[0].detectedPort).toBe(20199);
+    } finally {
+      fs.rmSync(fx.root, { recursive: true, force: true });
+    }
+  });
 });

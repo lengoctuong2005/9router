@@ -9,6 +9,7 @@ import { buildUsage } from "../concerns/usage.js";
 import { fallbackToolCallId } from "../concerns/toolCall.js";
 import { reasoningDelta, extractReasoningText } from "../concerns/reasoning.js";
 import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, OPENAI_FINISH, MODEL_FALLBACK } from "../schema/index.js";
+import { buildToolTruncationErrorPayload, isInvalidToolJson } from "../../utils/streamHelpers.js";
 
 /**
  * Translate OpenAI chunk to Responses API events
@@ -153,20 +154,37 @@ export function openaiToOpenAIResponsesResponse(chunk, state) {
 
   // Handle finish_reason
   if (choice.finish_reason) {
+    state.finishReason = choice.finish_reason;
+    const isLengthTruncated = choice.finish_reason === OPENAI_FINISH.LENGTH || choice.finish_reason === "max_tokens";
+    if (isLengthTruncated && state.funcArgsBuf) {
+      const truncatedTools = [];
+      for (const [tcIdx, rawArgs] of Object.entries(state.funcArgsBuf)) {
+        if (isInvalidToolJson(rawArgs)) {
+          truncatedTools.push(state.funcNames?.[tcIdx] || "tool");
+        }
+      }
+      if (truncatedTools.length > 0) {
+        const error = buildToolTruncationErrorPayload(truncatedTools);
+        state.completedSent = true;
+        return [{
+          event: "response.failed",
+          data: {
+            type: "response.failed",
+            sequence_number: ++state.seq,
+            response: {
+              id: state.responseId,
+              object: "response",
+              created_at: state.created,
+              status: "failed",
+              error,
+            },
+          },
+        }];
+      }
+    }
     for (const i in state.msgItemAdded) closeMessage(state, emit, i);
     closeReasoning(state, emit);
     for (const i in state.funcCallIds) closeToolCall(state, emit, i);
-    // Upstreams report usage either on the finish chunk itself or on a trailing chunk
-    // whose `choices` array is empty (OpenAI does the latter). Emitting
-    // response.completed here would freeze the payload before that trailing chunk is
-    // parsed, so when usage is not known yet we leave completion to flushEvents(),
-    // which runs once the upstream stream ends and by then has seen every chunk.
-    //
-    // That only holds on the direct openai:openai-responses route. When this converter
-    // runs as the second hop of a pivot (Claude/Gemini/Kiro upstream), translateResponse()
-    // drops the terminal null chunk before reaching us — the first hop returns null for
-    // it, leaving nothing to iterate — so flushEvents() is never called and deferring
-    // would swallow the terminal event entirely. Keep the old behaviour there.
     const flushReachesUs = state.targetFormat === FORMATS.OPENAI;
     if (state.responsesUsage || !flushReachesUs) sendCompleted(state, emit);
     else state.completionPending = true;
@@ -461,13 +479,16 @@ function collectCompletedOutputItems(state) {
 function sendCompleted(state, emit) {
   if (!state.completedSent) {
     state.completedSent = true;
-    emit("response.completed", {
-      type: "response.completed",
+    const isIncomplete = state.finishReason === OPENAI_FINISH.LENGTH || state.finishReason === "max_tokens";
+    const eventType = isIncomplete ? "response.incomplete" : "response.completed";
+    emit(eventType, {
+      type: eventType,
       response: {
         id: state.responseId,
         object: "response",
         created_at: state.created,
-        status: "completed",
+        status: isIncomplete ? "incomplete" : "completed",
+        ...(isIncomplete ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
         background: false,
         error: null,
         output: collectCompletedOutputItems(state),
@@ -583,6 +604,8 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
       idx = state.toolCallIndex++;
       if (key) state.respToolChatIndex.set(key, idx);
     }
+    state.respToolNames ??= new Map();
+    state.respToolNames.set(idx, item.name || "tool");
 
     return buildChunk(
       { id: state.chatId, created: state.created, model: state.model || MODEL_FALLBACK },
@@ -607,6 +630,8 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
     const idx = known ?? Math.max(0, (state.toolCallIndex || 1) - 1);
     state.respToolArgsEmitted ??= new Set();
     state.respToolArgsEmitted.add(idx);
+    state.respToolArgsBuf ??= new Map();
+    state.respToolArgsBuf.set(idx, (state.respToolArgsBuf.get(idx) || "") + argsDelta);
     return buildChunk(
       { id: state.chatId, created: state.created, model: state.model || MODEL_FALLBACK },
       { tool_calls: [{ index: idx, function: { arguments: argsDelta } }] }
@@ -624,6 +649,8 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
       state.respToolArgsEmitted ??= new Set();
       if (!state.respToolArgsEmitted.has(idx)) {
         state.respToolArgsEmitted.add(idx);
+        state.respToolArgsBuf ??= new Map();
+        state.respToolArgsBuf.set(idx, fullArgs);
         return buildChunk(
           { id: state.chatId, created: state.created, model: state.model || MODEL_FALLBACK },
           { tool_calls: [{ index: idx, function: { arguments: fullArgs } }] }
@@ -633,37 +660,57 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
     return null;
   }
 
-  // Response completed
-  if (eventType === "response.completed" || eventType === "response.done") {
-    // Extract usage from response.completed event
+  // Response completed or incomplete
+  if (eventType === "response.completed" || eventType === "response.done" || eventType === "response.incomplete") {
     const responseUsage = data.response?.usage;
     if (responseUsage && typeof responseUsage === "object") {
       const inputTokens = responseUsage.input_tokens || responseUsage.prompt_tokens || 0;
       const outputTokens = responseUsage.output_tokens || responseUsage.completion_tokens || 0;
-      // OpenAI Responses API: input_tokens already includes cached_tokens
-      // Cache info is in input_tokens_details.cached_tokens
       const cacheReadTokens = responseUsage.input_tokens_details?.cached_tokens || responseUsage.cache_read_input_tokens || 0;
-      
+
       state.usage = buildUsage({ promptTokens: inputTokens, completionTokens: outputTokens, totalTokens: inputTokens + outputTokens, cachedTokens: cacheReadTokens });
     }
-    
+
+    const isMaxTokensIncomplete = eventType === "response.incomplete" &&
+      data.response?.incomplete_details?.reason === "max_output_tokens";
+    if (isMaxTokensIncomplete) {
+      const truncatedTools = [];
+      if (Array.isArray(data.response?.output)) {
+        for (const item of data.response.output) {
+          if ((item?.type === RESPONSES_ITEM.FUNCTION_CALL || item?.type === "custom_tool_call") && isInvalidToolJson(item.arguments)) {
+            truncatedTools.push(item.name || "tool");
+          }
+        }
+      }
+      if (state.respToolArgsBuf instanceof Map) {
+        for (const [idx, rawArgs] of state.respToolArgsBuf.entries()) {
+          if (isInvalidToolJson(rawArgs)) {
+            truncatedTools.push(state.respToolNames?.get(idx) || "tool");
+          }
+        }
+      }
+      if (truncatedTools.length > 0) {
+        state.finishReasonSent = true;
+        return { error: buildToolTruncationErrorPayload(truncatedTools) };
+      }
+    }
+
     if (!state.finishReasonSent) {
-      const finishReason = computeFinishReason(state);
+      const finishReason = isMaxTokensIncomplete ? OPENAI_FINISH.LENGTH : computeFinishReason(state);
 
       state.finishReasonSent = true;
-      state.finishReason = finishReason; // Mark for usage injection in stream.js
-      
+      state.finishReason = finishReason;
+
       const finalChunk = buildChunk(
         { id: state.chatId, created: state.created, model: state.model || MODEL_FALLBACK },
         {},
         finishReason
       );
 
-      // Include usage in final chunk if available
       if (state.usage && typeof state.usage === "object") {
         finalChunk.usage = state.usage;
       }
-      
+
       return finalChunk;
     }
     return null;

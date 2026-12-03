@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { computeResourceBudget } from "../src/lib/workers/housekeeper.js";
 
 export function createIsolatedTestEnv(baseEnv = process.env) {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-isolated-"));
@@ -14,10 +15,17 @@ export function createIsolatedTestEnv(baseEnv = process.env) {
   const realGeminiScripts = path.join(os.homedir(), ".gemini", "scripts");
   if (fs.existsSync(realGeminiScripts)) {
     fs.mkdirSync(path.join(homeDir, ".gemini"), { recursive: true, mode: 0o700 });
-    fs.symlinkSync(realGeminiScripts, path.join(homeDir, ".gemini", "scripts"));
+    fs.symlinkSync(
+      realGeminiScripts,
+      path.join(homeDir, ".gemini", "scripts"),
+      process.platform === "win32" ? "junction" : undefined
+    );
   }
+  const budget = computeResourceBudget();
+  const nodeOptions = baseEnv.NODE_OPTIONS || budget.nodeOptions;
   return {
     rootDir,
+    budget,
     env: {
       ...baseEnv,
       HOME: homeDir,
@@ -28,7 +36,9 @@ export function createIsolatedTestEnv(baseEnv = process.env) {
       NINEROUTER_SHADOW_ROOT: shadowDir,
       NEXT_TELEMETRY_DISABLED: "1",
       TZ: "UTC",
-      NODE_OPTIONS: [baseEnv.NODE_OPTIONS, "--max-old-space-size=4096"].filter(Boolean).join(" "),
+      CARGO_BUILD_JOBS: baseEnv.CARGO_BUILD_JOBS || budget.env.CARGO_BUILD_JOBS,
+      VITEST_MAX_WORKERS: baseEnv.VITEST_MAX_WORKERS || budget.env.VITEST_MAX_WORKERS,
+      NODE_OPTIONS: nodeOptions,
     },
     cleanup() {
       fs.rmSync(rootDir, { recursive: true, force: true });
@@ -38,11 +48,18 @@ export function createIsolatedTestEnv(baseEnv = process.env) {
 
 export function runIsolatedVitest(targets = [], extraArgs = []) {
   const iso = createIsolatedTestEnv();
-  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
-  const vitestBin = path.join(repoRoot, "tests", "node_modules", ".bin", "vitest");
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const vitestEntry = path.join(repoRoot, "tests", "node_modules", "vitest", "vitest.mjs");
   const configPath = path.join(repoRoot, "tests", "vitest.config.js");
   try {
-    const res = spawnSync(vitestBin, ["run", "--config", configPath, ...extraArgs, ...targets], {
+    if (!iso.budget.allowed && !extraArgs.includes("--allow-low-ram") && process.env.NINEROUTER_IGNORE_RAM_GUARD !== "1") {
+      console.error(`[resource-governor] Deferred vitest run: ${iso.budget.reason} (free=${iso.budget.metrics.freeRamPct}%)`);
+      return 75;
+    }
+    const filteredArgs = extraArgs.filter((a) => a !== "--allow-low-ram");
+    const hasMaxWorkersArg = filteredArgs.some((a) => a === "--maxWorkers" || a.startsWith("--maxWorkers="));
+    const workerArgs = hasMaxWorkersArg ? [] : [`--maxWorkers=${iso.env.VITEST_MAX_WORKERS}`];
+    const res = spawnSync(process.execPath, [vitestEntry, "run", "--config", configPath, ...workerArgs, ...filteredArgs, ...targets], {
       cwd: repoRoot,
       env: iso.env,
       stdio: "inherit",

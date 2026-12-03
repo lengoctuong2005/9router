@@ -27,6 +27,8 @@ function normalizeEnvAndOptions(envOrOptions) {
     "onlyPaths" in envOrOptions ||
     "baseDir" in envOrOptions ||
     "causalEnvelope" in envOrOptions ||
+    "checkpointId" in envOrOptions ||
+    "createdPaths" in envOrOptions ||
     "sessionId" in envOrOptions ||
     "session_id" in envOrOptions ||
     "traceId" in envOrOptions ||
@@ -86,7 +88,51 @@ export function backup(paths, envOrOptions = process.env) {
   const { env, options } = normalizeEnvAndOptions(envOrOptions);
   const now = Number.isFinite(options.now) ? options.now : Date.now();
   const baseDir = options.baseDir ? String(options.baseDir) : null;
-  const pathList = Array.isArray(paths) ? paths : [paths];
+  const workspaceRoot = baseDir ? assertNoSymlinkPath(path.resolve(baseDir)) : null;
+  const pathList = paths == null ? [] : Array.isArray(paths) ? paths : [paths];
+
+  const sessionId =
+    typeof options.sessionId === "string" && options.sessionId.trim()
+      ? options.sessionId.trim()
+      : null;
+
+  let checkpointId = null;
+  if (options.checkpointId !== undefined && options.checkpointId !== null) {
+    if (
+      typeof options.checkpointId !== "string" ||
+      !options.checkpointId.trim() ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(options.checkpointId.trim())
+    ) {
+      throw createError("Invalid checkpointId", 400);
+    }
+    checkpointId = options.checkpointId.trim();
+  }
+
+  const createdFiles = [];
+  const seenCreated = new Set();
+  if (options.createdPaths !== undefined) {
+    if (!Array.isArray(options.createdPaths)) {
+      throw createError("Invalid createdPaths", 400);
+    }
+    for (const rawCreated of options.createdPaths) {
+      if (typeof rawCreated !== "string" || !rawCreated.trim() || rawCreated.includes("\0")) {
+        throw createError("Invalid createdPath", 400);
+      }
+      const trimmed = rawCreated.trim();
+      if (!baseDir && !path.isAbsolute(trimmed)) {
+        throw createError(`Refusing relative createdPath: ${trimmed}`, 400);
+      }
+      const candidateAbs = baseDir ? path.resolve(baseDir, trimmed) : path.resolve(trimmed);
+      assertNoSymlinkPath(candidateAbs, workspaceRoot);
+      const resolved = resolveSafeOriginalPath(trimmed, baseDir);
+      if (!resolved || !path.isAbsolute(resolved)) {
+        throw createError(`Invalid createdPath: ${trimmed}`, 400);
+      }
+      if (seenCreated.has(resolved)) continue;
+      seenCreated.add(resolved);
+      createdFiles.push({ originalPath: resolved, afterSha256: null });
+    }
+  }
 
   const rootDir = resolveShadowBackupRoot(env);
   const dateStr = formatDateYmd(now);
@@ -107,15 +153,23 @@ export function backup(paths, envOrOptions = process.env) {
   const seen = new Set();
 
   for (let i = 0; i < pathList.length; i += 1) {
-    const resolved = resolveSafeOriginalPath(pathList[i], baseDir);
+    const rawPath = pathList[i];
+    if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) continue;
+    const candidateAbs = baseDir ? path.resolve(baseDir, rawPath.trim()) : path.resolve(rawPath.trim());
+    assertNoSymlinkPath(candidateAbs, workspaceRoot);
+    const resolved = resolveSafeOriginalPath(rawPath, baseDir);
     if (!resolved || seen.has(resolved)) continue;
     seen.add(resolved);
-    if (!fs.existsSync(resolved)) continue;
+    let stat;
+    try {
+      stat = fs.lstatSync(resolved);
+    } catch (err) {
+      if (err && err.code === "ENOENT") continue;
+      throw err;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) continue;
 
-    const stat = fs.statSync(resolved);
-    if (!stat.isFile()) continue;
-
-    const data = fs.readFileSync(resolved);
+    const { buf: data } = readRegularFileNoSymlink(resolved);
     const sha256 = sha256Buffer(data);
     const safeBase = path.basename(resolved).replace(/[^A-Za-z0-9._-]/g, "_");
     const relBackupFile = path.join("files", `${i}_${safeBase}`);
@@ -144,8 +198,12 @@ export function backup(paths, envOrOptions = process.env) {
     id,
     date: dateStr,
     createdAt: now,
+    ...(workspaceRoot ? { projectRoot: workspaceRoot } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(checkpointId ? { checkpointId } : {}),
     ...(hasCausal ? { causalEnvelope: causal } : {}),
     files: entries,
+    ...(createdFiles.length > 0 ? { createdFiles } : {}),
   };
   const manifestPath = path.join(backupDir, "manifest.json");
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), { mode: 0o600 });
@@ -157,8 +215,76 @@ export function backup(paths, envOrOptions = process.env) {
     dir: backupDir,
     manifestPath,
     createdAt: now,
+    ...(workspaceRoot ? { projectRoot: workspaceRoot } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(checkpointId ? { checkpointId } : {}),
     ...(hasCausal ? { causalEnvelope: causal } : {}),
     files: entries,
+    ...(createdFiles.length > 0 ? { createdFiles } : {}),
+  };
+}
+
+export function sealBackup(idOrCheckpointId, afterHashes, envOrOptions = process.env) {
+  if (
+    typeof idOrCheckpointId !== "string" ||
+    !idOrCheckpointId.trim() ||
+    !/^[A-Za-z0-9_-]{1,128}$/.test(idOrCheckpointId.trim())
+  ) {
+    throw createError("Invalid backup id", 400);
+  }
+  if (!afterHashes || typeof afterHashes !== "object" || Array.isArray(afterHashes)) {
+    throw createError("Invalid afterHashes", 400);
+  }
+
+  const { env, options } = normalizeEnvAndOptions(envOrOptions);
+  const baseDir = options.baseDir ? String(options.baseDir) : null;
+  const workspaceRoot = baseDir ? assertNoSymlinkPath(path.resolve(baseDir)) : null;
+  const hashMap = new Map();
+  for (const [rawPath, rawSha] of Object.entries(afterHashes)) {
+    const sha = normalizeSha256(rawSha);
+    if (!sha) {
+      throw createError(`Invalid sha256 digest for ${rawPath}`, 400);
+    }
+    if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) continue;
+    const candidateAbs = baseDir ? path.resolve(baseDir, rawPath.trim()) : path.resolve(rawPath.trim());
+    assertNoSymlinkPath(candidateAbs, workspaceRoot);
+    const resolved = resolveSafeOriginalPath(rawPath, baseDir);
+    if (resolved) hashMap.set(resolved, sha);
+  }
+
+  const key = idOrCheckpointId.trim();
+  const rootDir = resolveShadowBackupRoot(env);
+  const backups = listBackups(env);
+  const found = backups.find((b) => b.id === key) || backups.find((b) => b.checkpointId === key);
+  if (!found) {
+    throw createError(`Shadow backup not found: ${idOrCheckpointId}`, 404);
+  }
+
+  const manifest = JSON.parse(fs.readFileSync(found.manifestPath, "utf8"));
+  let sealedCount = 0;
+  for (const entry of manifest.files || []) {
+    if (hashMap.has(entry.originalPath) && !entry.afterSha256) {
+      entry.afterSha256 = hashMap.get(entry.originalPath);
+      sealedCount += 1;
+    }
+  }
+  for (const entry of manifest.createdFiles || []) {
+    if (hashMap.has(entry.originalPath) && !entry.afterSha256) {
+      entry.afterSha256 = hashMap.get(entry.originalPath);
+      sealedCount += 1;
+    }
+  }
+
+  fs.writeFileSync(found.manifestPath, JSON.stringify(manifest, null, 2), { mode: 0o600 });
+  try {
+    fs.chmodSync(found.manifestPath, 0o600);
+  } catch {}
+  listCache.delete(rootDir);
+
+  return {
+    id: found.id,
+    checkpointId: found.checkpointId || null,
+    sealedCount,
   };
 }
 
@@ -203,23 +329,59 @@ export function listBackups(envOrOptions = process.env) {
   return results;
 }
 
-export function restore(id, options = {}) {
-  if (typeof id !== "string" || !id.trim() || !/^[A-Za-z0-9_-]+$/.test(id.trim())) {
+export function restore(idOrLast, options = {}) {
+  if (typeof idOrLast !== "string" || !idOrLast.trim() || !/^[A-Za-z0-9_-]+$/.test(idOrLast.trim())) {
     throw createError("Invalid backup id", 400);
   }
+  const key = idOrLast.trim();
   const env = options.env || process.env;
+  const rawWorkspace = options.projectRoot || options.cwd || options.baseDir || null;
+  const workspaceRoot = rawWorkspace ? assertNoSymlinkPath(path.resolve(String(rawWorkspace))) : null;
   const backups = listBackups(env);
-  const found = backups.find((b) => b.id === id.trim());
+  let found;
+  if (key === "last") {
+    const sessionId =
+      typeof options.sessionId === "string" && options.sessionId.trim()
+        ? options.sessionId.trim()
+        : null;
+    found = backups.find((b) => {
+      if (b.restoredAt) return false;
+      if (sessionId && b.sessionId !== sessionId && b.causalEnvelope?.session_id !== sessionId) {
+        return false;
+      }
+      if (workspaceRoot) {
+        if (b.projectRoot) {
+          return path.resolve(b.projectRoot) === workspaceRoot;
+        }
+        const pathsInBackup = [
+          ...(b.files || []).map((f) => f.originalPath),
+          ...(b.createdFiles || []).map((f) => f.originalPath),
+        ];
+        if (
+          pathsInBackup.length === 0 ||
+          !pathsInBackup.every((p) => p === workspaceRoot || p.startsWith(workspaceRoot + path.sep))
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+  } else {
+    found = backups.find((b) => b.id === key) || backups.find((b) => b.checkpointId === key);
+  }
   if (!found) {
-    throw createError(`Shadow backup not found: ${id}`, 404);
+    throw createError(`Shadow backup not found: ${idOrLast}`, 404);
   }
 
-  const originalSet = new Set((found.files || []).map((f) => f.originalPath));
+  const originalSet = new Set([
+    ...(found.files || []).map((f) => f.originalPath),
+    ...(found.createdFiles || []).map((f) => f.originalPath),
+  ]);
   let onlySet = null;
   if (Array.isArray(options.onlyPaths) && options.onlyPaths.length > 0) {
     onlySet = new Set();
     for (const p of options.onlyPaths) {
-      const norm = resolveSafeOriginalPath(p);
+      const norm = resolveSafeOriginalPath(p, rawWorkspace ? String(rawWorkspace) : null);
       if (!norm || !originalSet.has(norm)) {
         throw createError(`Refusing to restore outside original backup paths: ${p}`, 403);
       }
@@ -232,7 +394,9 @@ export function restore(id, options = {}) {
   }
 
   const force = Boolean(options.force);
+  const dryRun = Boolean(options.dryRun);
   const restored = [];
+  const removed = [];
   const skipped = [];
 
   for (const entry of found.files || []) {
@@ -247,21 +411,115 @@ export function restore(id, options = {}) {
       continue;
     }
 
-    if (fs.existsSync(entry.originalPath) && !force) {
-      const currentStat = fs.statSync(entry.originalPath);
-      if (currentStat.mtimeMs > Number(found.createdAt || 0)) {
+    let targetStat = null;
+    try {
+      assertNoSymlinkPath(entry.originalPath, workspaceRoot);
+      targetStat = fs.lstatSync(entry.originalPath);
+    } catch (err) {
+      if (err && err.status === 403) {
+        if (String(err.message || "").includes("escapes workspace root")) {
+          throw err;
+        }
+        skipped.push({ path: entry.originalPath, reason: "symlink_refused" });
+        continue;
+      }
+      if (!err || err.code !== "ENOENT") throw err;
+    }
+
+    if (targetStat && !targetStat.isFile()) {
+      skipped.push({ path: entry.originalPath, reason: "non_regular_target" });
+      continue;
+    }
+
+    if (targetStat && !force) {
+      if (entry.afterSha256) {
+        const currentSha256 = sha256Buffer(readRegularFileNoSymlink(entry.originalPath).buf);
+        if (currentSha256 !== entry.afterSha256) {
+          skipped.push({ path: entry.originalPath, reason: "modified_after_agent_edit" });
+          continue;
+        }
+      } else if (targetStat.mtimeMs > Number(found.createdAt || 0)) {
         skipped.push({ path: entry.originalPath, reason: "newer_file_exists" });
         continue;
       }
     }
 
-    fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
-    fs.copyFileSync(srcFile, entry.originalPath);
+    if (!dryRun) {
+      mkdirAnchoredNoSymlink(path.dirname(entry.originalPath), workspaceRoot);
+      const restoreMode = targetStat ? (targetStat.mode & 0o777) || 0o644 : 0o644;
+      writePrivateAtomicFile(entry.originalPath, fs.readFileSync(srcFile), {
+        workspaceRoot,
+        mode: restoreMode,
+      });
+    }
     restored.push(entry.originalPath);
   }
 
-  listCache.delete(resolveShadowBackupRoot(env));
-  return { id: found.id, restored, skipped };
+  for (const entry of found.createdFiles || []) {
+    if (onlySet && !onlySet.has(entry.originalPath)) continue;
+    if (!path.isAbsolute(entry.originalPath)) {
+      throw createError(`Refusing non-absolute restore path: ${entry.originalPath}`, 403);
+    }
+
+    let targetStat = null;
+    try {
+      assertNoSymlinkPath(entry.originalPath, workspaceRoot);
+      targetStat = fs.lstatSync(entry.originalPath);
+    } catch (err) {
+      if (err && err.status === 403) {
+        if (String(err.message || "").includes("escapes workspace root")) {
+          throw err;
+        }
+        skipped.push({ path: entry.originalPath, reason: "symlink_refused" });
+        continue;
+      }
+      if (!err || err.code !== "ENOENT") throw err;
+    }
+    if (!targetStat) continue;
+    if (targetStat.isSymbolicLink()) {
+      skipped.push({ path: entry.originalPath, reason: "symlink_refused" });
+      continue;
+    }
+    if (!targetStat.isFile()) {
+      skipped.push({ path: entry.originalPath, reason: "non_regular_target" });
+      continue;
+    }
+    if (!force) {
+      if (entry.afterSha256) {
+        const currentSha256 = sha256Buffer(readRegularFileNoSymlink(entry.originalPath).buf);
+        if (currentSha256 !== entry.afterSha256) {
+          skipped.push({ path: entry.originalPath, reason: "modified_after_agent_edit" });
+          continue;
+        }
+      } else if (targetStat.mtimeMs > Number(found.createdAt || 0) + 1500) {
+        skipped.push({ path: entry.originalPath, reason: "newer_file_exists" });
+        continue;
+      }
+    }
+    if (!dryRun) {
+      fs.unlinkSync(entry.originalPath);
+    }
+    removed.push(entry.originalPath);
+  }
+
+  if (!dryRun) {
+    if (restored.length > 0 || removed.length > 0) {
+      try {
+        const manifest = JSON.parse(fs.readFileSync(found.manifestPath, "utf8"));
+        manifest.restoredAt = Date.now();
+        writePrivateAtomicFile(found.manifestPath, JSON.stringify(manifest, null, 2), { mode: 0o600 });
+      } catch {}
+    }
+    listCache.delete(resolveShadowBackupRoot(env));
+  }
+  return {
+    id: found.id,
+    checkpointId: found.checkpointId || found.id,
+    dryRun,
+    restored,
+    removed,
+    skipped,
+  };
 }
 
 export function prune(retentionHours = 24, options = {}) {
@@ -419,7 +677,7 @@ function readRegularFileNoSymlink(filePath, maxBytes = MAX_CAS_BLOB_BYTES) {
   }
 }
 
-function writePrivateAtomicFile(targetPath, data, { noClobber = false, workspaceRoot = null } = {}) {
+function writePrivateAtomicFile(targetPath, data, { noClobber = false, workspaceRoot = null, mode = 0o600 } = {}) {
   assertNoSymlinkPath(targetPath, workspaceRoot);
   const dir = path.dirname(targetPath);
   const tmpName = `.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
@@ -429,14 +687,14 @@ function writePrivateAtomicFile(targetPath, data, { noClobber = false, workspace
     fs.constants.O_CREAT |
     fs.constants.O_EXCL |
     (fs.constants.O_NOFOLLOW || 0);
-  const fd = fs.openSync(tmpPath, openFlags, 0o600);
+  const fd = fs.openSync(tmpPath, openFlags, mode);
   let closed = false;
   try {
     fs.writeFileSync(fd, data);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     closed = true;
-    fs.chmodSync(tmpPath, 0o600);
+    fs.chmodSync(tmpPath, mode);
     if (noClobber) {
       try {
         fs.linkSync(tmpPath, targetPath);

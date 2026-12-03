@@ -11,6 +11,7 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { stripUnsupportedParams } from "../translator/concerns/paramSupport.js";
 import { SSE_DONE } from "../utils/sseConstants.js";
 import { ANTHROPIC_API_VERSION } from "../providers/shared.js";
+import { withCredentialRefreshLock } from "../services/oauthCredentialManager.js";
 import crypto from "crypto";
 
 export class GithubExecutor extends BaseExecutor {
@@ -393,24 +394,27 @@ export class GithubExecutor extends BaseExecutor {
   }
 
   async refreshCredentials(credentials, log, proxyOptions = null) {
-    let copilotResult = await this.refreshCopilotToken(credentials.accessToken, log, proxyOptions);
+    if (!credentials) return null;
+    return withCredentialRefreshLock(this.provider, credentials, async () => {
+      let copilotResult = await this.refreshCopilotToken(credentials.accessToken, log, proxyOptions);
 
-    if (!copilotResult && credentials.refreshToken) {
-      const githubTokens = await this.refreshGitHubToken(credentials.refreshToken, log, proxyOptions);
-      if (githubTokens?.accessToken) {
-        copilotResult = await this.refreshCopilotToken(githubTokens.accessToken, log, proxyOptions);
-        if (copilotResult) {
-          return { ...githubTokens, copilotToken: copilotResult.token, copilotTokenExpiresAt: copilotResult.expiresAt };
+      if (!copilotResult && credentials.refreshToken) {
+        const githubTokens = await this.refreshGitHubToken(credentials.refreshToken, log, proxyOptions);
+        if (githubTokens?.accessToken) {
+          copilotResult = await this.refreshCopilotToken(githubTokens.accessToken, log, proxyOptions);
+          if (copilotResult) {
+            return { ...githubTokens, copilotToken: copilotResult.token, copilotTokenExpiresAt: copilotResult.expiresAt };
+          }
+          return githubTokens;
         }
-        return githubTokens;
       }
-    }
 
-    if (copilotResult) {
-      return { accessToken: credentials.accessToken, refreshToken: credentials.refreshToken, copilotToken: copilotResult.token, copilotTokenExpiresAt: copilotResult.expiresAt };
-    }
+      if (copilotResult) {
+        return { accessToken: credentials.accessToken, refreshToken: credentials.refreshToken, copilotToken: copilotResult.token, copilotTokenExpiresAt: copilotResult.expiresAt };
+      }
 
-    return null;
+      return null;
+    });
   }
 
   needsRefresh(credentials) {

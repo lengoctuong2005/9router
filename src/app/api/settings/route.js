@@ -13,7 +13,7 @@ const SETTINGS_RESPONSE_HEADERS = {
 };
 
 // Secrets must never be mass-assigned from request body (CWE-915)
-const PROTECTED_SETTING_KEYS = ["password", "passwordPolicyVersion", "mitmSudoEncrypted"];
+const PROTECTED_SETTING_KEYS = ["password", "passwordPolicyVersion", "mitmSudoEncrypted", "telegramBotToken"];
 
 const NUMERIC_BOUNDS = {
   modelsCacheTtlSec: [0, 300],
@@ -24,8 +24,9 @@ const NUMERIC_BOUNDS = {
 export async function GET() {
   try {
     const settings = await getSettings();
-    const { password, oidcClientSecret, ...safeSettings } = settings;
+    const { password, oidcClientSecret, telegramBotToken, ...safeSettings } = settings;
     safeSettings.oidcConfigured = !!(safeSettings.oidcIssuerUrl && safeSettings.oidcClientId && oidcClientSecret);
+    safeSettings.telegramConfigured = !!(telegramBotToken || process.env.TELEGRAM_BOT_TOKEN);
     
     const enableRequestLogs = process.env.ENABLE_REQUEST_LOGS === "true";
     const enableTranslator = process.env.ENABLE_TRANSLATOR === "true";
@@ -47,7 +48,9 @@ export async function PATCH(request) {
     const body = await request.json();
 
     // Strip protected secrets before any internal handling sets them
-    for (const key of PROTECTED_SETTING_KEYS) delete body[key];
+    for (const key of Object.keys(body)) {
+      if (PROTECTED_SETTING_KEYS.includes(key) || key.startsWith("telegram")) delete body[key];
+    }
 
     // If updating password, hash it
     if (body.newPassword) {
@@ -156,8 +159,9 @@ export async function PATCH(request) {
         .catch((error) => console.warn("[AutoPing] settings update failed:", error.message));
     }
 
-    const { password, oidcClientSecret, ...safeSettings } = settings;
+    const { password, oidcClientSecret, telegramBotToken, ...safeSettings } = settings;
     safeSettings.oidcConfigured = !!(safeSettings.oidcIssuerUrl && safeSettings.oidcClientId && oidcClientSecret);
+    safeSettings.telegramConfigured = !!(telegramBotToken || process.env.TELEGRAM_BOT_TOKEN);
     return NextResponse.json(safeSettings, { headers: SETTINGS_RESPONSE_HEADERS });
   } catch (error) {
     console.log("Error updating settings:", error);

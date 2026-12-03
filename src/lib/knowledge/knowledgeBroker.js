@@ -15,6 +15,7 @@ import {
 } from "@/lib/db/index.js";
 import { getControlState, SMART_MODES } from "@/lib/control/controlRegistry";
 import { listAllHooks } from "@/lib/hooks/hookRegistry";
+import { recordAssetUsage } from "@/lib/knowledge/curator";
 import { resolveHarnessPaths } from "@/lib/paths/harnessPaths";
 import { scanContextFileSecurity, scanHygiene } from "@/lib/knowledge/hygieneScanner";
 import { getActiveRequests } from "@/lib/usageDb";
@@ -1434,7 +1435,10 @@ export function listKnowledgeItems({
   offset = 0,
   env = process.env,
 } = {}) {
-  const safeLimit = Math.min(Math.max(Number(limit) || 60, 1), 250);
+  const safeLimit =
+    limit === "all" || limit === Infinity
+      ? Number.MAX_SAFE_INTEGER
+      : Math.min(Math.max(Number(limit) || 60, 1), 10000);
   const safeOffset = Math.max(Number(offset) || 0, 0);
   const effCategory = category && String(category).trim() ? String(category).trim() : "all";
   const effStatus = status && String(status).trim() ? String(status).trim() : "all";
@@ -1805,6 +1809,11 @@ export function readAssetContent(type, id, optionsOrEnv = {}, maybeEnv) {
   }
   const result = readAssetContentInternal(type, id, options, env);
   if (result) {
+    if (type === "skill" || type === "rule") {
+      try {
+        recordAssetUsage(result.id || id, "read", env);
+      } catch {}
+    }
     emitMeshSignal("inspect", { assetType: type, assetId: String(id).slice(0, 80) });
   }
   return result;
@@ -2255,6 +2264,7 @@ function syncFavoriteToDb(dbPath, { scope, category, key, value }) {
   try {
     const { DatabaseSync } = require("node:sqlite");
     db = new DatabaseSync(dbPath);
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA wal_autocheckpoint = 1000;");
     const cols = db.prepare("PRAGMA table_info(preferences)").all().map((c) => c.name);
     if (cols.length === 0) return;
     const colSet = new Set(cols);
@@ -2316,12 +2326,17 @@ export function upsertFavorite({ scope = "global", category = "general", key, va
 
   const targetFiles =
     scope === "project" && safeProjectDir
-      ? [path.join(safeProjectDir, "FAVORITES.md")]
-      : [path.join(paths.geminiRoot, "FAVORITES.md"), path.join(paths.claudeRoot, "FAVORITES.md")];
+      ? [{ filePath: path.join(safeProjectDir, "FAVORITES.md"), defaultHeader: "# User Favorites\n\n" }]
+      : [
+          { filePath: path.join(paths.geminiRoot, "FAVORITES.md"), defaultHeader: "# User Favorites\n\n" },
+          { filePath: path.join(paths.claudeRoot, "FAVORITES.md"), defaultHeader: "# User Favorites\n\n" },
+          { filePath: path.join(paths.geminiRoot, "USER_PREFERENCES.md"), defaultHeader: "# User Preferences\n\n" },
+          { filePath: path.join(paths.claudeRoot, "USER_PREFERENCES.md"), defaultHeader: "# User Preferences\n\n" },
+        ];
 
-  for (const filePath of targetFiles) {
+  for (const { filePath, defaultHeader } of targetFiles) {
     assertSafeFavoritesFile(filePath, paths);
-    let content = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "# User Favorites\n\n";
+    let content = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : defaultHeader;
     const sectionHeader = `## ${normCat}`;
     const entryLine = `- **${normKey}**: ${normVal}`;
     const keyRe = new RegExp(`^-\\s+(?:\\*\\*)?${normKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\*\\*)?:.*$`, "mi");
@@ -3207,6 +3222,18 @@ export function routePromptContext({
     score: c.score,
   }));
 
+  for (const item of selectedItems) {
+    if (item.source === "skill") {
+      try {
+        recordAssetUsage(item.id.startsWith("skill:") ? item.id.slice(6) : item.id, "route", env);
+      } catch {}
+    } else if (item.source === "rule") {
+      try {
+        recordAssetUsage(item.id.startsWith("rule:") ? item.id.slice(5) : item.id, "route", env);
+      } catch {}
+    }
+  }
+
   const injected = chunks.join("\n");
   const latencyMs = Date.now() - t0;
 
@@ -3266,6 +3293,31 @@ function checkpointTokenCount(summary, nextSteps, blockers, modeId) {
   return estTokensFromText(parts.filter(Boolean).join(" | "));
 }
 
+function pruneCompactionMap() {
+  while (compactionMap.size > MAX_SESSIONS) {
+    let oldestKey = null;
+    let oldestMs = Infinity;
+    for (const [k, v] of compactionMap.entries()) {
+      const ms = Date.parse(v?.savedAt || "") || 0;
+      if (oldestKey === null || ms < oldestMs) {
+        oldestKey = k;
+        oldestMs = ms;
+      }
+    }
+    if (oldestKey === null) break;
+    compactionMap.delete(oldestKey);
+  }
+}
+
+function prunePersistedCheckpoints(persisted) {
+  const entries = Object.entries(persisted || {}).filter(([, v]) => v && typeof v === "object");
+  if (entries.length <= MAX_SESSIONS) {
+    return Object.fromEntries(entries);
+  }
+  entries.sort((a, b) => (Date.parse(a[1]?.savedAt || "") || 0) - (Date.parse(b[1]?.savedAt || "") || 0));
+  return Object.fromEntries(entries.slice(entries.length - MAX_SESSIONS));
+}
+
 export function loadCompactionCheckpoints(env = process.env) {
   const filePath = getCheckpointFilePath(env);
   const persisted = readCheckpointsFile(filePath);
@@ -3274,6 +3326,7 @@ export function loadCompactionCheckpoints(env = process.env) {
       compactionMap.set(sid, entry);
     }
   }
+  pruneCompactionMap();
   return persisted;
 }
 
@@ -3322,13 +3375,17 @@ export function saveCompactionCheckpoint(
     savedAt,
   };
 
+  if (compactionMap.has(effSessionId)) {
+    compactionMap.delete(effSessionId);
+  }
   compactionMap.set(effSessionId, record);
+  pruneCompactionMap();
   sessionSeenMap.delete(effSessionId);
 
   const filePath = getCheckpointFilePath(effEnv);
   const persisted = readCheckpointsFile(filePath);
   persisted[effSessionId] = record;
-  writeJsonAtomic(filePath, persisted, 0o600);
+  writeJsonAtomic(filePath, prunePersistedCheckpoints(persisted), 0o600);
 
   return {
     sessionId: effSessionId,

@@ -66,6 +66,8 @@ vi.mock("../../open-sse/rtk/ponytail.js", () => ({
 vi.mock("../../open-sse/rtk/index.js", () => ({
   compressMessages: vi.fn(() => null),
   formatRtkLog: vi.fn(() => ""),
+  injectDejaVuHints: vi.fn(() => null),
+  pruneSupersededFileReads: vi.fn(() => null),
 }));
 
 vi.mock("../../open-sse/rtk/headroom.js", () => ({

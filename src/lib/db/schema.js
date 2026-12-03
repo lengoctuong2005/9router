@@ -3,7 +3,7 @@
 // pre-change safety backup in migrate.js: when the stored version is lower,
 // one lightweight DB backup is taken before applying schema changes. Forgetting
 // to bump only skips that backup — it does NOT break the additive auto-sync.
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const PRAGMA_SQL = `
 PRAGMA journal_mode = WAL;
@@ -13,6 +13,7 @@ PRAGMA mmap_size = 30000000;
 PRAGMA cache_size = -64000;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
+PRAGMA wal_autocheckpoint = 1000;
 `;
 
 // Declarative current schema. Used by syncSchemaFromTables() to
@@ -168,6 +169,52 @@ export const TABLES = {
       "CREATE INDEX IF NOT EXISTS idx_rd_session_trace ON requestDetails(session_id, trace_id)",
       "CREATE INDEX IF NOT EXISTS idx_rd_causal_parent ON requestDetails(causal_parent_id)",
     ],
+  },
+  atomic_budget_reservations: {
+    columns: {
+      id: "TEXT PRIMARY KEY",
+      dateKey: "TEXT NOT NULL",
+      keyId: "TEXT NOT NULL",
+      sessionId: "TEXT",
+      reservedCostUsd: "REAL NOT NULL",
+      createdAt: "INTEGER NOT NULL",
+      expiresAt: "INTEGER NOT NULL",
+      pid: "INTEGER",
+    },
+  },
+  atomic_budget_ledger: {
+    columns: {
+      dateKey: "TEXT NOT NULL",
+      scope: "TEXT NOT NULL",
+      key: "TEXT NOT NULL",
+      costUsd: "REAL NOT NULL",
+    },
+    primaryKey: "PRIMARY KEY (dateKey, scope, key)",
+  },
+  atomic_budget_settled: {
+    columns: {
+      reservationId: "TEXT PRIMARY KEY",
+      dateKey: "TEXT NOT NULL",
+      keyId: "TEXT NOT NULL",
+      sessionId: "TEXT",
+      costUsd: "REAL NOT NULL",
+      usageSynced: "INTEGER NOT NULL DEFAULT 0",
+      createdAt: "INTEGER NOT NULL",
+    },
+  },
+  provider_quarantine: {
+    columns: {
+      connection_id: "TEXT PRIMARY KEY",
+      provider: "TEXT",
+      email: "TEXT",
+      strikes: "INTEGER NOT NULL DEFAULT 0",
+      quarantined: "INTEGER NOT NULL DEFAULT 0",
+      last_status: "INTEGER",
+      last_error_at: "INTEGER",
+      quarantined_at: "INTEGER",
+      next_probe_at: "INTEGER",
+      updated_at: "INTEGER NOT NULL",
+    },
   },
 };
 

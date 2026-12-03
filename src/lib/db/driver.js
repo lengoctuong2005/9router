@@ -5,19 +5,19 @@ import { stripNullBytes } from "./helpers/nullBytes.js";
 if (!global._dbAdapter) global._dbAdapter = { instance: null, initPromise: null, logged: false };
 const state = global._dbAdapter;
 
-async function tryBunSqlite() {
+async function tryBunSqlite(filePath) {
   // Bun runtime only — built-in, no install needed
   if (!process.versions.bun) return null;
   try {
     const { createBunSqliteAdapter } = await import("./adapters/bunSqliteAdapter.js");
-    return await createBunSqliteAdapter(DATA_FILE);
+    return await createBunSqliteAdapter(filePath);
   } catch (e) {
     console.warn(`[DB] bun:sqlite unavailable: ${e.message}`);
     return null;
   }
 }
 
-async function tryBetterSqlite() {
+async function tryBetterSqlite(filePath) {
   // Skip on Bun — better-sqlite3 native bindings unsupported
   if (process.versions.bun) return null;
   // Skip on Node >= 24: the native addon SIGSEGVs on load there, which is a
@@ -26,31 +26,31 @@ async function tryBetterSqlite() {
   if (nodeMajor >= 24) return null;
   try {
     const { createBetterSqliteAdapter } = await import("./adapters/betterSqliteAdapter.js");
-    return createBetterSqliteAdapter(DATA_FILE);
+    return createBetterSqliteAdapter(filePath);
   } catch (e) {
     console.warn(`[DB] better-sqlite3 unavailable: ${e.message}`);
     return null;
   }
 }
 
-async function tryNodeSqlite() {
+async function tryNodeSqlite(filePath) {
   // Built-in since Node 22.5.0 — no install needed. Skip under Bun (no node:sqlite).
   if (process.versions.bun) return null;
   const [maj, min] = process.versions.node.split(".").map(Number);
   if (maj < 22 || (maj === 22 && min < 5)) return null;
   try {
     const { createNodeSqliteAdapter } = await import("./adapters/nodeSqliteAdapter.js");
-    return await createNodeSqliteAdapter(DATA_FILE);
+    return await createNodeSqliteAdapter(filePath);
   } catch (e) {
     console.warn(`[DB] node:sqlite unavailable: ${e.message}`);
     return null;
   }
 }
 
-async function trySqlJs() {
+async function trySqlJs(filePath) {
   try {
     const { createSqlJsAdapter } = await import("./adapters/sqljsAdapter.js");
-    return await createSqlJsAdapter(DATA_FILE);
+    return await createSqlJsAdapter(filePath);
   } catch (e) {
     console.warn(`[DB] sql.js unavailable: ${e.message}`);
     return null;
@@ -81,18 +81,18 @@ function withNullByteSafeParams(adapter) {
   };
 }
 
+export async function openSqliteAdapter(filePath) {
+  let adapter = await tryBunSqlite(filePath);
+  if (!adapter) adapter = await tryBetterSqlite(filePath);
+  if (!adapter) adapter = await tryNodeSqlite(filePath);
+  if (!adapter) adapter = await trySqlJs(filePath);
+  if (!adapter) throw new Error("[DB] No SQLite driver available (bun/better/node/sql.js all failed)");
+  return withNullByteSafeParams(adapter);
+}
+
 async function initAdapter() {
   ensureDirs();
-  // Order per runtime:
-  //   Bun:  bun:sqlite → sql.js
-  //   Node: better-sqlite3 → node:sqlite (≥22.5) → sql.js
-  let adapter = await tryBunSqlite();
-  if (!adapter) adapter = await tryBetterSqlite();
-  if (!adapter) adapter = await tryNodeSqlite();
-  if (!adapter) adapter = await trySqlJs();
-  if (!adapter) throw new Error("[DB] No SQLite driver available (bun/better/node/sql.js all failed)");
-
-  adapter = withNullByteSafeParams(adapter);
+  const adapter = await openSqliteAdapter(DATA_FILE);
 
   if (!state.logged) {
     console.log(`[DB] Driver: ${adapter.driver} | file: ${DATA_FILE}`);
@@ -100,13 +100,28 @@ async function initAdapter() {
   }
 
   const { runMigrationOnce } = await import("./migrate.js");
-  await runMigrationOnce(adapter);
+  try {
+    await runMigrationOnce(adapter);
+  } catch (err) {
+    try { adapter.close?.(); } catch {}
+    throw err;
+  }
   return adapter;
 }
 
 export async function getAdapter() {
   if (state.instance) return state.instance;
-  if (!state.initPromise) state.initPromise = initAdapter().then((a) => { state.instance = a; return a; });
+  if (!state.initPromise) {
+    state.initPromise = initAdapter()
+      .then((a) => {
+        state.instance = a;
+        return a;
+      })
+      .catch((err) => {
+        state.initPromise = null;
+        throw err;
+      });
+  }
   return state.initPromise;
 }
 

@@ -15,6 +15,7 @@
  */
 import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
+import { buildToolTruncationErrorPayload, isInvalidToolJson } from "../../utils/streamHelpers.js";
 
 function stopThinkingBlock(state, results) {
   if (!state.thinkingBlockStarted) return;
@@ -200,10 +201,15 @@ export function kiroToClaudeResponse(chunk, state) {
     stopThinkingBlock(state, results);
     stopTextBlock(state, results);
 
+    const isLengthTruncated = choice.finish_reason === "length" || choice.finish_reason === "max_tokens";
+    const truncatedTools = [];
+
     if (state.toolCalls) {
       for (const [idx, toolInfo] of state.toolCalls) {
         const buffered = state.toolArgBuffers?.get(idx);
-        if (buffered) {
+        if (buffered && isLengthTruncated && isInvalidToolJson(buffered)) {
+          truncatedTools.push(restoreToolName(state, toolInfo.name) || "tool");
+        } else if (buffered) {
           results.push({
             type: "content_block_delta",
             index: toolInfo.blockIndex,
@@ -212,6 +218,15 @@ export function kiroToClaudeResponse(chunk, state) {
         }
         results.push({ type: "content_block_stop", index: toolInfo.blockIndex });
       }
+    }
+
+    if (truncatedTools.length > 0) {
+      state.finishReason = choice.finish_reason;
+      results.push({
+        type: "error",
+        error: buildToolTruncationErrorPayload(truncatedTools),
+      });
+      return results;
     }
 
     state.finishReason = choice.finish_reason;

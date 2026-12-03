@@ -728,18 +728,29 @@ function checkCliConfigDrift(ctx) {
 
   const drifted = [];
   const inspected = [];
-  const urlRe = /https?:\/\/(?:localhost|127\.0\.0\.1):(\d{2,5})/g;
+  const urlRe = /https?:\/\/(?:localhost|127\.0\.0\.1):(\d{2,5})([^\s"'`,}]*)/g;
+  const strictKeyRe = /\b(ANTHROPIC_BASE_URL|OPENAI_BASE_URL|OPENAI_API_BASE|GEMINI_API_BASE)\b/i;
+  const genericBaseKeyRe = /\b(baseUrl|baseURL|endpoint)\b/i;
 
   for (const file of candidates) {
     if (!fs.existsSync(file)) continue;
     inspected.push(file);
     try {
       const content = fs.readFileSync(file, "utf8");
-      let match;
-      while ((match = urlRe.exec(content)) !== null) {
-        const foundPort = Number(match[1]);
-        if (foundPort !== ctx.port) {
-          drifted.push({ file, detectedPort: foundPort, expectedPort: ctx.port });
+      for (const line of content.split(/\r?\n/)) {
+        urlRe.lastIndex = 0;
+        let match;
+        while ((match = urlRe.exec(line)) !== null) {
+          const foundPort = Number(match[1]);
+          const suffix = match[2] || "";
+          const isNineRouterTarget =
+            strictKeyRe.test(line) ||
+            (genericBaseKeyRe.test(line) && (/\/v1\b/i.test(suffix) || /9router/i.test(line))) ||
+            /9router/i.test(suffix) ||
+            /9router/i.test(line);
+          if (isNineRouterTarget && foundPort !== ctx.port) {
+            drifted.push({ file, detectedPort: foundPort, expectedPort: ctx.port });
+          }
         }
       }
     } catch {}
@@ -758,6 +769,33 @@ function checkCliConfigDrift(ctx) {
   };
 }
 
+function sha256FileSync(filePath) {
+  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function findRepoRootForHooks(ctx) {
+  const candidates = [];
+  if (ctx?.repoRoot) candidates.push(ctx.repoRoot);
+  if (process.env.NINEROUTER_REPO_ROOT) candidates.push(process.env.NINEROUTER_REPO_ROOT);
+  let cur = __dirname;
+  for (let i = 0; i < 6; i += 1) {
+    candidates.push(cur);
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  for (const dir of candidates) {
+    if (
+      dir &&
+      fs.existsSync(path.join(dir, "scripts", "agent-board-hook.py")) &&
+      fs.existsSync(path.join(dir, "rust", "agent-board-hook", "Cargo.toml"))
+    ) {
+      return dir;
+    }
+  }
+  return null;
+}
+
 function checkRustHooks(ctx) {
   const hookFiles = [
     path.join(ctx.homeDir, ".claude", "settings.json"),
@@ -773,17 +811,6 @@ function checkRustHooks(ctx) {
     } catch {}
   }
 
-  if (referenced.length === 0) {
-    return {
-      id: "rust_hooks",
-      name: "Rust Hooks",
-      status: "pass",
-      summary: "No rust hooks configured",
-      details: { referenced: [] },
-      fixable: false,
-    };
-  }
-
   const missing = [];
   for (const bin of referenced) {
     const resolved = path.isAbsolute(bin) ? bin : path.resolve(ctx.homeDir, bin);
@@ -795,15 +822,98 @@ function checkRustHooks(ctx) {
     if (!ok) missing.push(bin);
   }
 
+  const drifted = [];
+  const checkedHashes = [];
+  const repoRoot = findRepoRootForHooks(ctx);
+  if (repoRoot) {
+    const releaseDir = path.join(repoRoot, "rust", "agent-board-hook", "target", "release");
+    const shareDir = path.join(ctx.homeDir, ".local", "share", "9router", "agent-board");
+    const localBinDir = path.join(ctx.homeDir, ".local", "bin");
+    const pairs = [
+      {
+        name: "9router-agent-hook (local bin)",
+        installed: path.join(localBinDir, "9router-agent-hook"),
+        source: path.join(releaseDir, "9router-agent-hook"),
+      },
+      {
+        name: "9router-agent-hook (agent-board)",
+        installed: path.join(shareDir, "9router-agent-hook"),
+        source: path.join(releaseDir, "9router-agent-hook"),
+      },
+      {
+        name: "9router-agents-rs (agent-board)",
+        installed: path.join(shareDir, "9router-agents-rs"),
+        source: path.join(releaseDir, "9router-agents"),
+      },
+      {
+        name: "9router-agents (local bin)",
+        installed: path.join(localBinDir, "9router-agents"),
+        source: path.join(releaseDir, "9router-agents"),
+      },
+      ...[
+        "9router-agent-mcp",
+        "9router-mcp-hub",
+        "9router-activity-hook",
+        "9router-pretool-guard",
+        "9router-post-verifier",
+        "9router-guide-hook",
+        "9router-auto-mode",
+        "9router-cas",
+      ].map((binName) => ({
+        name: `${binName} (agent-board)`,
+        installed: path.join(shareDir, binName),
+        source: path.join(releaseDir, binName),
+      })),
+      {
+        name: "agent-board-hook.py",
+        installed: path.join(shareDir, "agent-board-hook.py"),
+        source: path.join(repoRoot, "scripts", "agent-board-hook.py"),
+      },
+    ];
+    for (const pair of pairs) {
+      if (!fs.existsSync(pair.installed) || !fs.existsSync(pair.source)) continue;
+      try {
+        const installedHash = sha256FileSync(pair.installed);
+        const sourceHash = sha256FileSync(pair.source);
+        checkedHashes.push({ name: pair.name, installed: pair.installed, match: installedHash === sourceHash });
+        if (installedHash !== sourceHash) {
+          drifted.push({
+            name: pair.name,
+            installed: pair.installed,
+            source: pair.source,
+            installedHash: installedHash.slice(0, 12),
+            sourceHash: sourceHash.slice(0, 12),
+          });
+        }
+      } catch {}
+    }
+  }
+
+  if (referenced.length === 0 && drifted.length === 0) {
+    return {
+      id: "rust_hooks",
+      name: "Rust Hooks",
+      status: "pass",
+      summary:
+        checkedHashes.length > 0
+          ? `${checkedHashes.length} installed hook(s) match repo build`
+          : "No rust hooks configured",
+      details: { referenced: [], checkedHashes, drifted: [] },
+      fixable: false,
+    };
+  }
+
+  const hasIssue = missing.length > 0 || drifted.length > 0;
+  const parts = [];
+  if (missing.length > 0) parts.push(`${missing.length} rust hook binary(s) missing or not executable`);
+  if (drifted.length > 0) parts.push(`${drifted.length} installed hook(s) out of sync with repo build`);
+
   return {
     id: "rust_hooks",
     name: "Rust Hooks",
-    status: missing.length > 0 ? "warn" : "pass",
-    summary:
-      missing.length > 0
-        ? `${missing.length} rust hook binary(s) missing or not executable`
-        : `${referenced.length} rust hook binary(s) ready`,
-    details: { referenced, missing },
+    status: hasIssue ? "warn" : "pass",
+    summary: hasIssue ? parts.join("; ") : `${referenced.length} rust hook binary(s) ready`,
+    details: { referenced, missing, checkedHashes, drifted },
     fixable: false,
   };
 }

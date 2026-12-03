@@ -46,6 +46,8 @@ export function redactSecretText(text) {
   out = out.replace(/\bAIza[0-9A-Za-z\-_]{20,}\b/g, "[REDACTED]");
   out = out.replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]");
   out = out.replace(/\.vault-key\b/gi, "[REDACTED]");
+  out = out.replace(/\/bot\d{5,}:[^/\s"'<>]+/gi, "/bot[REDACTED]");
+  out = out.replace(/\b\d{6,12}:[A-Za-z0-9_-]{30,}\b/g, "[REDACTED]");
   out = out.replace(
     /([?&](?:api_key|key|token|access_token|refresh_token|id_token|secret)=)(?!\[REDACTED\])[^&#\s"'<>]+/gi,
     "$1[REDACTED]"
@@ -118,4 +120,25 @@ export function redactSecretsInValue(value, depth = 0, seen = new WeakSet()) {
   } finally {
     seen.delete(value);
   }
+}
+
+const SCRUB_ENV_KEY_RE =
+  /(?:KEY|TOKEN|SECRET|PASS(?:WORD|WD|PHRASE)?|CREDENTIAL|COOKIE|PRIVATE|VAULT|JWT|(?:^|_)AUTH(?:$|_|KEY|TOKEN))/i;
+const SCRUB_ENV_EXEMPT = new Set(["XAUTHORITY", "SSH_AUTH_SOCK"]);
+
+export function scrubChildEnv(baseEnv = process.env, extraAllowed = []) {
+  const allow = new Set(SCRUB_ENV_EXEMPT);
+  if (Array.isArray(extraAllowed)) {
+    for (const k of extraAllowed) {
+      if (typeof k === "string" && k) allow.add(k);
+    }
+  }
+  const clean = {};
+  if (!baseEnv || typeof baseEnv !== "object") return clean;
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (typeof v !== "string") continue;
+    if (!allow.has(k) && SCRUB_ENV_KEY_RE.test(k)) continue;
+    clean[k] = v;
+  }
+  return clean;
 }

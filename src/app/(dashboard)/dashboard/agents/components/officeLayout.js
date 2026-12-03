@@ -256,6 +256,47 @@ function buildLoungePositions(count) {
   ];
 }
 
+export function deriveContextTelemetry(agent) {
+  const rawPct = Number(agent?.context_pct ?? agent?.contextPct);
+  const tokens = Number(agent?.context_tokens ?? agent?.contextTokens ?? 0);
+  const limit = Number(agent?.context_limit ?? agent?.contextLimit ?? 0);
+  const computedPct =
+    Number.isFinite(rawPct) && rawPct >= 0
+      ? rawPct
+      : limit > 0 && tokens >= 0
+        ? (tokens / limit) * 100
+        : 0;
+  const contextPct = Math.min(100, Math.max(0, Math.round(computedPct)));
+  const contextTone =
+    contextPct >= 75 ? "#ef4444" : contextPct >= 55 ? "#f59e0b" : "#10b981";
+  const spendUsd = Number.isFinite(Number(agent?.spend_usd ?? agent?.spendUsd))
+    ? Math.max(0, Number(agent?.spend_usd ?? agent?.spendUsd))
+    : 0;
+  const cacheHitPct = Number.isFinite(Number(agent?.cache_hit_pct ?? agent?.cacheHitPct))
+    ? Math.min(100, Math.max(0, Number(agent?.cache_hit_pct ?? agent?.cacheHitPct)))
+    : 0;
+  return { contextPct, contextTone, spendUsd, cacheHitPct };
+}
+
+export function buildBeamGeometry(w, partner) {
+  const mx = Math.round((w.x + partner.x) / 2);
+  const my = Math.round((w.y + partner.y) / 2);
+  const sameRow = Math.abs(w.y - partner.y) < 30;
+  let controlX = mx;
+  let controlY = my;
+  if (sameRow && w.y < 230) {
+    controlY = 302;
+  } else if (sameRow && w.y >= 230) {
+    controlY = 154;
+  } else {
+    controlX = mx + (mx < 328 ? -46 : 46);
+    controlY = 236;
+  }
+  const labelX = Math.round(0.25 * w.x + 0.5 * controlX + 0.25 * partner.x);
+  const labelY = Math.round(0.25 * w.y + 0.5 * controlY + 0.25 * partner.y);
+  return { controlX, controlY, labelX, labelY };
+}
+
 export function computeOfficeScene({
   agents = [],
   claims = null,
@@ -283,12 +324,14 @@ export function computeOfficeScene({
     const harnessKey = String(agent?.harness || "other").toLowerCase();
     const theme = HARNESS_THEME[harnessKey] || HARNESS_THEME.other;
     const activity = deriveAgentActivity(agent, { events, claims, conflicts, rooms, now });
+    const telemetry = deriveContextTelemetry(agent);
     return {
       sessionId,
       agent,
       harness: harnessKey,
       theme,
       activity,
+      telemetry,
     };
   });
 
@@ -379,12 +422,16 @@ export function computeOfficeScene({
     const key = [w.sessionId, partner.sessionId].sort().join("|");
     if (beamSeen.has(key)) continue;
     beamSeen.add(key);
+    const geom = buildBeamGeometry(w, partner);
     conflictBeams.push({
       id: key,
+      sessionA: w.sessionId,
+      sessionB: partner.sessionId,
       x1: w.x,
       y1: w.y,
       x2: partner.x,
       y2: partner.y,
+      ...geom,
       file: w.activity.targetFile || partner.activity.targetFile || "conflict",
     });
   }
@@ -393,12 +440,15 @@ export function computeOfficeScene({
     (r) => r && r.status !== "closed"
   );
 
+  const conflictFiles = new Set(conflictBeams.map((b) => b.file).filter(Boolean)).size;
   const counts = {
     total: workers.length,
     working: deskGroup.length,
     meeting: meetingGroup.length,
     lounge: loungeGroup.length,
     conflict: workers.filter((w) => w.activity.mode === "conflict").length,
+    conflictPairs: conflictBeams.length,
+    conflictFiles,
   };
 
   return {
@@ -426,6 +476,9 @@ export function buildPreviewSceneData(now = Date.now()) {
       project_root: projectRoot,
       branch: "feat/agent-office",
       last_heartbeat: now - 3000,
+      context_pct: 42,
+      spend_usd: 0.012,
+      cache_hit_pct: 78,
       claims: [{ kind: "editing", path: "scripts/agent-board-hook.py" }],
     },
     {
@@ -437,6 +490,9 @@ export function buildPreviewSceneData(now = Date.now()) {
       project_root: projectRoot,
       branch: "feat/agent-office",
       last_heartbeat: now - 5000,
+      context_pct: 68,
+      spend_usd: 0.024,
+      cache_hit_pct: 54,
       claims: [{ kind: "editing", path: "src/app/api/native-agents/route.js" }],
     },
     {
@@ -448,6 +504,9 @@ export function buildPreviewSceneData(now = Date.now()) {
       project_root: projectRoot,
       branch: "feat/agent-office",
       last_heartbeat: now - 12000,
+      context_pct: 82,
+      spend_usd: 0.031,
+      cache_hit_pct: 61,
       claims: [],
     },
     {

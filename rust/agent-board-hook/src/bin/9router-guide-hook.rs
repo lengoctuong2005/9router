@@ -1,5 +1,7 @@
 use std::env;
+use std::fs;
 use std::io::{self, ErrorKind, IsTerminal, Read};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -38,6 +40,62 @@ fn get_port() -> u16 {
         .and_then(|s| s.trim().parse::<u16>().ok())
         .filter(|&p| p > 0)
         .unwrap_or(20128)
+}
+
+enum AuthToken {
+    Cli(String),
+    Bearer(String),
+}
+
+fn read_auth_token_with(
+    cli_token: Option<&str>,
+    data_dir: Option<&str>,
+    home_dir: Option<&str>,
+    api_key: Option<&str>,
+) -> Option<AuthToken> {
+    if let Some(tok) = cli_token {
+        let t = tok.trim();
+        if !t.is_empty() {
+            return Some(AuthToken::Cli(t.to_string()));
+        }
+    }
+    if let Some(data_dir) = data_dir {
+        let d = data_dir.trim();
+        if !d.is_empty() {
+            let path = PathBuf::from(d).join(".cli-token");
+            if let Ok(raw) = fs::read_to_string(path) {
+                let t = raw.trim();
+                if !t.is_empty() {
+                    return Some(AuthToken::Cli(t.to_string()));
+                }
+            }
+        }
+    }
+    if let Some(home) = home_dir {
+        let path = PathBuf::from(home).join(".9router").join(".cli-token");
+        if let Ok(raw) = fs::read_to_string(path) {
+            let t = raw.trim();
+            if !t.is_empty() {
+                return Some(AuthToken::Cli(t.to_string()));
+            }
+        }
+    }
+    if let Some(key) = api_key {
+        let k = key.trim();
+        if !k.is_empty() {
+            return Some(AuthToken::Bearer(k.to_string()));
+        }
+    }
+    None
+}
+
+fn read_auth_token() -> Option<AuthToken> {
+    read_auth_token_with(
+        env::var("NINEROUTER_CLI_TOKEN").ok().as_deref(),
+        env::var("DATA_DIR").ok().as_deref(),
+        env::var("HOME").ok().as_deref(),
+        env::var("NINEROUTER_API_KEY").ok().as_deref(),
+    )
 }
 
 fn read_stdin_bounded(max_bytes: usize, timeout_ms: u64) -> Option<String> {
@@ -79,14 +137,74 @@ fn parse_payload_object(raw: &str) -> Option<JsonValue> {
 
 fn build_request_payload(mode: &str, payload: &JsonValue) -> Option<JsonValue> {
     let prompt = value_as_string(payload.get("prompt").or_else(|| payload.get("user_prompt")));
-    if mode == "user_prompt" && prompt.trim().chars().count() < 12 {
-        return None;
+    let cwd = value_as_string(payload.get("cwd"));
+    let session_id = value_as_string(
+        payload
+            .get("session_id")
+            .or_else(|| payload.get("sessionKey")),
+    );
+    let hook_event = value_as_string(
+        payload
+            .get("hook_event_name")
+            .or_else(|| payload.get("hookEventName")),
+    );
+
+    let trimmed_prompt = prompt.trim_start();
+    if mode == "btw" || (mode == "user_prompt" && trimmed_prompt.starts_with("/btw ")) {
+        let btw_prompt = trimmed_prompt.strip_prefix("/btw ").unwrap_or(trimmed_prompt).trim();
+        if btw_prompt.is_empty() {
+            return None;
+        }
+        let mut obj = JsonValue::obj(vec![
+            ("action", JsonValue::str_val("btw")),
+            ("cwd", JsonValue::str_val(truncate_chars(&cwd, 512))),
+            ("prompt", JsonValue::str_val(truncate_chars(btw_prompt, 4000))),
+            ("harness", JsonValue::str_val("claude")),
+        ]);
+        if !session_id.is_empty() {
+            obj.set(
+                "sessionKey",
+                JsonValue::str_val(truncate_chars(&session_id, 128)),
+            );
+        }
+        return Some(obj);
     }
 
-    let cwd = value_as_string(payload.get("cwd"));
-    let session_id = value_as_string(payload.get("session_id"));
+    let goal = value_as_string(payload.get("goal"));
+    let summary = value_as_string(payload.get("summary"));
+    let is_handoff = mode == "handoff"
+        || hook_event.eq_ignore_ascii_case("handoff")
+        || (hook_event.eq_ignore_ascii_case("PreCompact") && !goal.trim().is_empty());
+
+    if is_handoff {
+        let effective_goal = if !goal.trim().is_empty() {
+            goal.trim()
+        } else if !summary.trim().is_empty() {
+            summary.trim()
+        } else {
+            prompt.trim()
+        };
+        if session_id.trim().is_empty() || effective_goal.is_empty() {
+            return None;
+        }
+        return Some(JsonValue::obj(vec![
+            ("action", JsonValue::str_val("handoff.build")),
+            (
+                "sessionKey",
+                JsonValue::str_val(truncate_chars(session_id.trim(), 128)),
+            ),
+            (
+                "goal",
+                JsonValue::str_val(truncate_chars(effective_goal, 2000)),
+            ),
+            ("cwd", JsonValue::str_val(truncate_chars(&cwd, 512))),
+        ]));
+    }
 
     if mode == "user_prompt" {
+        if prompt.trim().chars().count() < 12 {
+            return None;
+        }
         let mut obj = JsonValue::obj(vec![
             ("action", JsonValue::str_val("route")),
             ("cwd", JsonValue::str_val(truncate_chars(&cwd, 512))),
@@ -101,7 +219,6 @@ fn build_request_payload(mode: &str, payload: &JsonValue) -> Option<JsonValue> {
         }
         Some(obj)
     } else {
-        let summary = value_as_string(payload.get("summary"));
         Some(JsonValue::obj(vec![
             ("action", JsonValue::str_val("checkpoint.save")),
             ("cwd", JsonValue::str_val(truncate_chars(&cwd, 512))),
@@ -119,11 +236,16 @@ fn format_output(mode: &str, resp_body: &str) -> Option<String> {
         Ok(v @ JsonValue::Object(_)) => v,
         _ => return None,
     };
-    let injected = parsed.get("injected").and_then(|v| v.as_str())?;
+    let injected = parsed
+        .get("injected")
+        .or_else(|| parsed.get("handoff"))
+        .or_else(|| parsed.get("draftPrompt"))
+        .or_else(|| parsed.get("draft"))
+        .and_then(|v| v.as_str())?;
     if injected.trim().is_empty() {
         return None;
     }
-    if mode == "user_prompt" {
+    if mode == "user_prompt" || mode == "btw" {
         let out = JsonValue::obj(vec![(
             "hookSpecificOutput",
             JsonValue::obj(vec![
@@ -147,6 +269,8 @@ fn run() {
     let mode = match args.get(1).map(|s| s.as_str()) {
         Some("user_prompt") => "user_prompt",
         Some("pre_compact") => "pre_compact",
+        Some("btw") => "btw",
+        Some("handoff") | Some("handoff.build") => "handoff",
         _ => "user_prompt",
     };
 
@@ -160,17 +284,23 @@ fn run() {
 
     let port = get_port();
     let origin = format!("http://127.0.0.1:{}", port);
-    let headers = [
-        ("Content-Type", "application/json"),
-        ("Origin", origin.as_str()),
+    let mut headers: Vec<(&str, String)> = vec![
+        ("Content-Type", "application/json".to_string()),
+        ("Origin", origin),
     ];
+    match read_auth_token() {
+        Some(AuthToken::Cli(tok)) => headers.push(("x-9r-cli-token", tok)),
+        Some(AuthToken::Bearer(key)) => headers.push(("Authorization", format!("Bearer {}", key))),
+        None => {}
+    }
+    let header_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let body = req_payload.serialize();
     if let Ok(resp) = request_loopback(
         "POST",
         "127.0.0.1",
         port,
         "/api/native-guide",
-        &headers,
+        &header_refs,
         Some(&body),
         HTTP_TIMEOUT_MS,
         MAX_STDIN_BYTES,
@@ -242,7 +372,51 @@ mod tests {
         let out_pc = format_output("pre_compact", resp).unwrap();
         assert_eq!(out_pc, "use 9router_guide");
 
+        let out_handoff = format_output("handoff", r#"{"draftPrompt":"handoff prompt body"}"#).unwrap();
+        assert_eq!(out_handoff, "handoff prompt body");
+
         assert!(format_output("user_prompt", r#"{"injected":"   "}"#).is_none());
         assert!(format_output("user_prompt", "not-json").is_none());
+    }
+
+    #[test]
+    fn test_btw_and_handoff_payloads_and_auth_token() {
+        let btw_payload = parse_payload_object(
+            r#"{"prompt":"/btw explain route","cwd":"/tmp/app","session_id":"sess-2"}"#,
+        )
+        .unwrap();
+        let btw_req = build_request_payload("user_prompt", &btw_payload).unwrap();
+        assert_eq!(btw_req.get("action").and_then(|v| v.as_str()), Some("btw"));
+        assert_eq!(
+            btw_req.get("prompt").and_then(|v| v.as_str()),
+            Some("explain route")
+        );
+
+        let handoff_payload = parse_payload_object(
+            r#"{"hook_event_name":"PreCompact","goal":"finish release","cwd":"/tmp/app","session_id":"sess-2"}"#,
+        )
+        .unwrap();
+        let handoff_req = build_request_payload("pre_compact", &handoff_payload).unwrap();
+        assert_eq!(
+            handoff_req.get("action").and_then(|v| v.as_str()),
+            Some("handoff.build")
+        );
+        assert_eq!(
+            handoff_req.get("goal").and_then(|v| v.as_str()),
+            Some("finish release")
+        );
+        assert_eq!(
+            handoff_req.get("sessionKey").and_then(|v| v.as_str()),
+            Some("sess-2")
+        );
+
+        match read_auth_token_with(Some("cli-secret-123"), None, None, None) {
+            Some(AuthToken::Cli(t)) => assert_eq!(t, "cli-secret-123"),
+            _ => panic!("expected CLI token"),
+        }
+        match read_auth_token_with(None, None, None, Some("api-key-456")) {
+            Some(AuthToken::Bearer(k)) => assert_eq!(k, "api-key-456"),
+            _ => panic!("expected Bearer token"),
+        }
     }
 }

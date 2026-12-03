@@ -4,6 +4,7 @@ import { ROLE, CLAUDE_BLOCK, MODEL_FALLBACK } from "../schema/index.js";
 import { fromOpenAIFinish } from "../concerns/finishReason.js";
 import { extractReasoningText } from "../concerns/reasoning.js";
 import { extractTextContent } from "../formats/gemini.js";
+import { buildToolTruncationErrorPayload, isInvalidToolJson } from "../../utils/streamHelpers.js";
 
 // Legacy "proxy_" prefix used by older request translators. Response strips it
 // defensively so tool names from such turns resolve back (e.g. proxy_Read → Read
@@ -228,10 +229,15 @@ export function openaiToClaudeResponse(chunk, state) {
     stopThinkingBlock(state, results);
     stopTextBlock(state, results);
 
+    const isLengthTruncated = choice.finish_reason === "length" || choice.finish_reason === "max_tokens";
+    const truncatedTools = [];
+
     for (const [idx, toolInfo] of state.toolCalls) {
       // Emit buffered + sanitized args as single delta before stop
       const buffered = state.toolArgBuffers?.get(idx);
-      if (buffered) {
+      if (buffered && isLengthTruncated && isInvalidToolJson(buffered)) {
+        truncatedTools.push(toolInfo.name || "tool");
+      } else if (buffered) {
         const sanitized = sanitizeToolArgs(toolInfo.name, buffered);
         results.push({
           type: "content_block_delta",
@@ -243,6 +249,15 @@ export function openaiToClaudeResponse(chunk, state) {
         type: "content_block_stop",
         index: toolInfo.blockIndex
       });
+    }
+
+    if (truncatedTools.length > 0) {
+      state.finishReason = choice.finish_reason;
+      results.push({
+        type: "error",
+        error: buildToolTruncationErrorPayload(truncatedTools)
+      });
+      return results;
     }
 
     // Mark finish for later usage injection in stream.js

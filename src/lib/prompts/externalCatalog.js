@@ -1,5 +1,6 @@
 import { scanContextFileSecurity } from "@/lib/knowledge/hygieneScanner";
-import { enforceUntrustedBoundary } from "@/lib/security/taintGuard";
+import { enforceUntrustedBoundary, scanPromptHierarchyRisk } from "@/lib/security/taintGuard";
+import localUserPrompts from "./catalog-data/local-user-prompts.json";
 import {
   IMPORTED_CATALOG_PROMPTS,
   SOURCE_DISPOSITIONS,
@@ -859,18 +860,46 @@ const ALL_CATALOG_PROMPTS = [
   ...PASTED_OPERATOR_PROMPTS,
   ...CODILA_CURATED_PROMPTS,
   ...IMPORTED_CATALOG_PROMPTS.filter((entry) => !BUILTIN_CATALOG_IDS.has(entry.id)),
+  ...localUserPrompts.filter((entry) =>
+    scanContextFileSecurity(entry.prompt, entry.id).safe && scanPromptHierarchyRisk(entry.prompt).safe
+  ),
 ];
 
-export function listExternalSources({ kind, status, target } = {}) {
-  return EXTERNAL_SOURCES.filter((entry) => {
+export function listExternalSources({ kind, status, target, disposition } = {}) {
+  return EXTERNAL_SOURCES.map((entry) => {
+    const disp = getSourceDisposition(entry.id);
+    if (!disp) return { ...entry };
+    return {
+      ...entry,
+      disposition: disp.disposition,
+      reuseAllowed: disp.reuseAllowed,
+      licenseVerified: disp.licenseVerified,
+      importedCount: disp.importedCount,
+      safetyClass: disp.safetyClass,
+      reason: disp.reason,
+      ...(disp.verifiedLicense ? { verifiedLicense: disp.verifiedLicense } : {}),
+      ...(disp.immutableRef ? { immutableRef: disp.immutableRef } : {}),
+    };
+  }).filter((entry) => {
     if (kind && entry.kind !== kind) return false;
     if (status && entry.status !== status) return false;
+    if (disposition && entry.disposition !== disposition) return false;
     if (target) {
       const targets = entry.target.split(",").map((part) => part.trim());
       if (!targets.includes(target)) return false;
     }
     return true;
   });
+}
+
+export function getCatalogFacets() {
+  const categories = [...new Set(ALL_CATALOG_PROMPTS.map((entry) => entry.category).filter(Boolean))].sort();
+  const sources = [...new Set(ALL_CATALOG_PROMPTS.map((entry) => entry.sourceId || entry.source).filter(Boolean))].sort();
+  return {
+    totalPrompts: ALL_CATALOG_PROMPTS.length,
+    categories,
+    sources,
+  };
 }
 
 export function queryExternalCatalog({

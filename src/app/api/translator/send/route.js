@@ -1,5 +1,6 @@
 import { getProviderConnections, updateProviderConnection } from "@/lib/localDb.js";
 import { getExecutor } from "open-sse/index.js";
+import { refreshConnectionWithSingleFlight } from "@/sse/services/tokenRefresh";
 
 async function persistRefreshedCredentials(connection, newCredentials) {
   const updateData = {};
@@ -64,12 +65,18 @@ export async function POST(request) {
 
     let { response } = await executor.execute({ model, body, stream, credentials });
 
-    // Auto-refresh token on 401/403 and retry (same as chatCore.js)
     if (response.status === 401 || response.status === 403) {
-      const newCredentials = await executor.refreshCredentials(credentials, console);
+      const newCredentials = await refreshConnectionWithSingleFlight(
+        provider,
+        credentials,
+        (latestCreds) => executor.refreshCredentials(latestCreds, console),
+        { persist: false }
+      );
       if (newCredentials?.accessToken || newCredentials?.copilotToken) {
         Object.assign(credentials, newCredentials);
-        await persistRefreshedCredentials(connection, newCredentials);
+        if (!newCredentials.adoptedFromPeer) {
+          await persistRefreshedCredentials(connection, newCredentials);
+        }
         ({ response } = await executor.execute({ model, body, stream, credentials }));
       }
     }

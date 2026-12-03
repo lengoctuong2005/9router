@@ -2,6 +2,8 @@ import fs from "fs";
 import path from "path";
 import { spawn } from "child_process";
 import { DATA_DIR } from "@/lib/dataDir.js";
+import { scrubChildEnv } from "../../../open-sse/utils/secretRedactor.js";
+import { killProcessGroup } from "../workers/housekeeper.js";
 import { findHeadroomBinary, findPython310, HEADROOM_COMPRESSION_EXTRAS, EXTRA_MARKERS, getInstalledHeadroomExtras } from "./detect.js";
 
 const HEADROOM_DIR = path.join(DATA_DIR, "headroom");
@@ -112,7 +114,7 @@ export async function startHeadroomProxy({ port = DEFAULT_PORT, codeAware = fals
     stdio: ["ignore", outFd, outFd],
     detached: true,
     windowsHide: true,
-    env: { ...process.env },
+    env: scrubChildEnv(process.env),
   });
 
   if (!child.pid) {
@@ -152,11 +154,10 @@ export function stopHeadroomProxy() {
   const pid = getManagedPid();
   if (!pid) return { stopped: false, reason: "not_running" };
   try {
-    process.kill(pid, "SIGTERM");
-    // Give it a moment, then force if still alive.
+    killProcessGroup(pid, "SIGTERM");
     setTimeout(() => {
       if (isPidAlive(pid)) {
-        try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+        killProcessGroup(pid, "SIGKILL");
       }
     }, 2000);
     clearPid();
@@ -181,13 +182,12 @@ export async function restartHeadroomProxy(opts = {}) {
   }
   const pid = getManagedPid();
   if (pid) {
-    try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
-    // Wait up to ~3s for graceful exit, force-kill if still alive.
+    killProcessGroup(pid, "SIGTERM");
     for (let i = 0; i < 30 && isPidAlive(pid); i++) {
       await new Promise((r) => setTimeout(r, 100));
     }
     if (isPidAlive(pid)) {
-      try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+      killProcessGroup(pid, "SIGKILL");
       await new Promise((r) => setTimeout(r, 300));
     }
     clearPid();
@@ -235,7 +235,7 @@ export async function installHeadroomExtras(extras = []) {
   const child = spawn(py, args, {
     stdio: ["ignore", outFd, outFd],
     windowsHide: true,
-    env: { ...process.env },
+    env: scrubChildEnv(process.env),
   });
 
   return new Promise((resolve, reject) => {
@@ -277,7 +277,7 @@ export async function uninstallHeadroomExtras(extras = []) {
   const child = spawn(py, args, {
     stdio: ["ignore", outFd, outFd],
     windowsHide: true,
-    env: { ...process.env },
+    env: scrubChildEnv(process.env),
   });
 
   return new Promise((resolve, reject) => {

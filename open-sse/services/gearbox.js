@@ -1,6 +1,11 @@
 import { extractPromptState } from "./systemoneRouter.js";
 
 export const GEARBOX_LEVELS = Object.freeze(["L0", "L1", "L2", "L3", "L4"]);
+export const GEARBOX_PHASES = Object.freeze({
+  ARCHITECT: "architect",
+  MECHANIC: "mechanic",
+  SCOUT: "scout",
+});
 
 const MAX_UPSHIFT_SESSIONS = 2000;
 const UPSHIFT_SESSION_TTL_MS = 30 * 60_000;
@@ -8,6 +13,12 @@ const sessionUpshiftStore = new Map();
 
 const L0_SIDE_CHANNEL_VALUES = new Set(["heartbeat", "ping", "health", "healthcheck"]);
 const L1_SIDE_CHANNEL_VALUES = new Set(["1", "true", "title", "autocomplete", "compact", "summary", "classify"]);
+const ARCHITECT_L4_PHASES = new Set(["architect", "architecture", "design", "audit"]);
+const ARCHITECT_L3_PHASES = new Set(["plan", "planning", "review", "critic", "verify"]);
+const MECHANIC_PHASES = new Set(["mechanic", "implement", "edit", "patch", "build", "fix", "code", "exec"]);
+const SCOUT_PHASES = new Set(["scout", "explore", "search", "read", "triage"]);
+const MECHANIC_TOOL_RE = /^(?:edit|write|multiedit|notebookedit|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|file_write|file_patch|file_insert|file_batch|cmd_run|bash|run_command|run_shell_command)$/i;
+const SCOUT_TOOL_RE = /^(?:read|read_file|view_file|view_file_outline|file_read|glob|grep|grep_search|fs_search|fs_outline|repo_pulse|ls|list_directory)$/i;
 const HEARTBEAT_PROMPT_RE = /^(?:ping|health\s*check|healthcheck|heartbeat)\b/i;
 const SIDE_CHANNEL_PROMPT_RE = /\b(?:generate a short title|summarize this conversation|extract keywords|classify)\b/i;
 const HEAVY_SIGNAL_RE = /\b(?:refactor|architecture|migration|concurrency|security|audit|debug|stack\s*trace|root\s*cause|deadlock|race\s*condition|proof|theorem|optimize)\b/gi;
@@ -143,6 +154,109 @@ export function clearGearboxState() {
   sessionUpshiftStore.clear();
 }
 
+function normalizePhaseToolName(name) {
+  if (typeof name !== "string") return "";
+  const trimmed = name.trim();
+  return trimmed.startsWith("mcp__") ? (trimmed.split("__").pop() || trimmed) : trimmed;
+}
+
+function collectRecentToolNames(body) {
+  const items = Array.isArray(body?.messages)
+    ? body.messages
+    : (Array.isArray(body?.input) ? body.input : null);
+  if (!items || items.length < 2) return [];
+  const names = [];
+  const start = Math.max(0, items.length - 6);
+  for (let i = start; i < items.length; i++) {
+    const m = items[i];
+    if (!m || typeof m !== "object") continue;
+    if (m.type === "function_call" && typeof m.name === "string") {
+      names.push(normalizePhaseToolName(m.name));
+    }
+    if (Array.isArray(m.tool_calls)) {
+      for (const tc of m.tool_calls) {
+        const tn = tc?.function?.name || tc?.name;
+        if (typeof tn === "string") names.push(normalizePhaseToolName(tn));
+      }
+    }
+    if (Array.isArray(m.content)) {
+      for (const b of m.content) {
+        if (b?.type === "tool_use" && typeof b.name === "string") {
+          names.push(normalizePhaseToolName(b.name));
+        }
+      }
+    }
+  }
+  return names;
+}
+
+export function detectTaskPhase({ body, headers } = {}) {
+  const headerVal = getHeaderValue(headers, "x-9r-phase");
+  if (typeof headerVal === "string" && headerVal.trim()) {
+    const norm = headerVal.trim().toLowerCase();
+    if (ARCHITECT_L4_PHASES.has(norm)) {
+      return {
+        phase: norm,
+        role: GEARBOX_PHASES.ARCHITECT,
+        targetLevel: "L4",
+        reason: `header:x-9r-phase=${norm}`,
+      };
+    }
+    if (ARCHITECT_L3_PHASES.has(norm)) {
+      return {
+        phase: norm,
+        role: GEARBOX_PHASES.ARCHITECT,
+        targetLevel: "L3",
+        reason: `header:x-9r-phase=${norm}`,
+      };
+    }
+    if (MECHANIC_PHASES.has(norm)) {
+      return {
+        phase: norm,
+        role: GEARBOX_PHASES.MECHANIC,
+        targetLevel: "L2",
+        reason: `header:x-9r-phase=${norm}`,
+      };
+    }
+    if (SCOUT_PHASES.has(norm)) {
+      return {
+        phase: norm,
+        role: GEARBOX_PHASES.SCOUT,
+        targetLevel: "L1",
+        reason: `header:x-9r-phase=${norm}`,
+      };
+    }
+  }
+
+  const recentTools = collectRecentToolNames(body);
+  if (recentTools.length > 0) {
+    const promptText = extractPromptState(body, 2000);
+    const hasHeavyPrompt = Boolean(promptText.match(HEAVY_SIGNAL_RE)?.length >= 2);
+    if (!hasHeavyPrompt) {
+      const hasMechanicTool = recentTools.some((t) => MECHANIC_TOOL_RE.test(t));
+      if (hasMechanicTool) {
+        return {
+          phase: "mechanic",
+          role: GEARBOX_PHASES.MECHANIC,
+          targetLevel: "L2",
+          reason: "auto:phase-mechanic",
+        };
+      }
+      const allScoutTools = recentTools.every((t) => SCOUT_TOOL_RE.test(t));
+      if (allScoutTools) {
+        return {
+          phase: "scout",
+          role: GEARBOX_PHASES.SCOUT,
+          targetLevel: "L1",
+          reason: "auto:phase-scout",
+        };
+      }
+    }
+  }
+
+  return { phase: null, role: null, targetLevel: null, reason: null };
+}
+
 export function classifyTaskGravity({ body, headers, modelMarker, sessionId } = {}) {
   const downshift = detectSideChannelDownshift(body, headers);
   if (downshift.downshifted) {
@@ -150,6 +264,8 @@ export function classifyTaskGravity({ body, headers, modelMarker, sessionId } = 
       level: downshift.targetLevel,
       score: downshift.targetLevel === "L0" ? 0 : 1,
       reason: downshift.reason,
+      phase: null,
+      role: null,
       downshifted: true,
       upshifted: false,
     };
@@ -158,14 +274,35 @@ export function classifyTaskGravity({ body, headers, modelMarker, sessionId } = 
   const explicitHeader = normalizeGearLevel(getHeaderValue(headers, "x-9r-gear"));
   const explicitMarker = normalizeGearLevel(modelMarker);
   const explicitLevel = explicitHeader || explicitMarker;
+  const phaseInfo = detectTaskPhase({ body, headers });
   if (explicitLevel) {
     const idx = GEARBOX_LEVELS.indexOf(explicitLevel);
     return {
       level: explicitLevel,
       score: idx,
       reason: explicitHeader ? `header:x-9r-gear=${explicitHeader}` : `marker:${explicitMarker}`,
+      phase: phaseInfo.phase,
+      role: phaseInfo.role,
       downshifted: false,
       upshifted: false,
+    };
+  }
+
+  const upshiftState = getGearboxUpshiftState(sessionId);
+  const upshiftSteps = upshiftState?.upshiftSteps || 0;
+
+  if (phaseInfo.role && phaseInfo.targetLevel) {
+    const baseIdx = GEARBOX_LEVELS.indexOf(phaseInfo.targetLevel);
+    const finalIdx = Math.min(4, Math.max(0, baseIdx + upshiftSteps));
+    const upshifted = finalIdx > baseIdx;
+    return {
+      level: GEARBOX_LEVELS[finalIdx],
+      score: finalIdx,
+      reason: upshifted ? `${phaseInfo.reason}+upshift(+${upshiftSteps})` : phaseInfo.reason,
+      phase: phaseInfo.phase,
+      role: phaseInfo.role,
+      downshifted: phaseInfo.role === GEARBOX_PHASES.SCOUT && !upshifted,
+      upshifted,
     };
   }
 
@@ -214,8 +351,6 @@ export function classifyTaskGravity({ body, headers, modelMarker, sessionId } = 
     baseIdx = 4;
   }
 
-  const upshiftState = getGearboxUpshiftState(sessionId);
-  const upshiftSteps = upshiftState?.upshiftSteps || 0;
   const finalIdx = Math.min(4, baseIdx + upshiftSteps);
   const upshifted = finalIdx > baseIdx;
 
@@ -223,6 +358,8 @@ export function classifyTaskGravity({ body, headers, modelMarker, sessionId } = 
     level: GEARBOX_LEVELS[finalIdx],
     score,
     reason: upshifted ? `heuristic+upshift(+${upshiftSteps})` : "heuristic",
+    phase: null,
+    role: null,
     downshifted: false,
     upshifted,
   };

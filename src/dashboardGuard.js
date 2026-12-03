@@ -56,31 +56,9 @@ const ALWAYS_PROTECTED = [
   "/api/oauth/minimax-code-global/lease",
 ];
 
-// Require auth, but allow through if requireLogin is disabled
-const PROTECTED_API_PATHS = [
-  "/api/settings",
-  "/api/keys",
-  "/api/providers",
-  "/api/provider-nodes",
-  "/api/proxy-pools",
-  "/api/combos",
-  "/api/models",
-  "/api/usage",
-  "/api/oauth",
-  "/api/cloud",
-  "/api/media-providers",
-  "/api/pricing",
-  "/api/tags",
-  "/api/cli-tools",
-  "/api/mcp",
-  "/api/translator",
-  "/api/tunnel",
-];
-
-// Routes that spawn child processes or read host secrets — restrict to localhost.
 const LOCAL_ONLY_PATHS = [
-  "/api/cli-tools/cowork-settings",
-  "/api/cli-tools/antigravity-mitm",
+  "/api/cli-tools/",
+  "/api/pxpipe/",
   "/api/mcp/",
   "/api/tunnel/tailscale-install",
   "/api/tunnel/tailscale-enable",
@@ -97,6 +75,11 @@ const LOCAL_ONLY_PATHS = [
   "/api/headroom/start",
   "/api/headroom/stop",
   "/api/headroom/proxy",
+  "/api/headroom/restart",
+  "/api/headroom/extras",
+  "/api/telegram",
+  "/api/native-agents/auto-bisect",
+  "/api/native-agents/ephemeral-state",
 ];
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
@@ -131,16 +114,28 @@ function isLoopbackPeer(request) {
 }
 
 export function isLocalRequest(request) {
-  // Stamped by custom-server.js when forwarding headers exist: request came through
-  // a reverse proxy, so the loopback socket is the proxy hop, not the end-user.
   if (request.headers.get("x-9r-via-proxy")) return false;
   if (!isLoopbackPeer(request)) return false;
   const host = request.headers.get("host");
   if (host && !isLoopbackHostname(host)) return false;
+  const secFetchSite = request.headers.get("sec-fetch-site");
+  if (secFetchSite) {
+    const normalizedSite = secFetchSite.trim().toLowerCase();
+    if (normalizedSite !== "same-origin" && normalizedSite !== "none") return false;
+  }
   const origin = request.headers.get("origin");
   if (origin) {
     try {
-      if (!isLoopbackHostname(new URL(origin).hostname)) return false;
+      const parsedOrigin = new URL(origin.trim());
+      if (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:") return false;
+      if (parsedOrigin.username || parsedOrigin.password || parsedOrigin.search || parsedOrigin.hash) return false;
+      if (parsedOrigin.pathname !== "/" && parsedOrigin.pathname !== "") return false;
+      if (!isLoopbackHostname(parsedOrigin.hostname)) return false;
+      if (!host) return false;
+      const trimmedHost = host.trim();
+      if (!trimmedHost || /[\s,@/?#\\]/.test(trimmedHost)) return false;
+      const parsedHost = new URL(`${parsedOrigin.protocol}//${trimmedHost}`);
+      if (parsedOrigin.host.toLowerCase() !== parsedHost.host.toLowerCase()) return false;
     } catch { return false; }
   }
   return true;

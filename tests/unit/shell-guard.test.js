@@ -105,4 +105,19 @@ describe("shellGuard", () => {
     expect(classifyShellCommand("git reset --hard HEAD~1")[0]).toMatchObject({ op: "git_reset_hard", worktreeLevel: true });
     expect(classifyShellCommand("git rebase origin/main")[0]).toMatchObject({ op: "git_rebase", worktreeLevel: true });
   });
+
+  it("unwraps transparent execution wrappers and detects socket/http inline exfil", () => {
+    expect(classifyShellCommand("timeout -k 2 5 rm -f a.txt")[0]).toMatchObject({ op: "rm", paths: ["a.txt"] });
+    expect(classifyShellCommand("nohup nice -n 5 ionice -c 2 stdbuf -o 0 git reset --hard")[0]).toMatchObject({ op: "git_reset_hard" });
+    const pySock = classifyShellCommand(`python3 -c "import socket; s=socket.socket()"`, {
+      taintContext: { untrustedRead: true },
+    });
+    expect(pySock).toHaveLength(1);
+    expect(pySock[0]).toMatchObject({ verdict: "block", op: "tainted_network_exfil" });
+    const nodeHttp = classifyShellCommand(`node -e "require('http').get('http://127.0.0.1')"`, {
+      taintContext: { untrustedRead: true },
+    });
+    expect(nodeHttp).toHaveLength(1);
+    expect(nodeHttp[0]).toMatchObject({ verdict: "block", op: "tainted_network_exfil" });
+  });
 });

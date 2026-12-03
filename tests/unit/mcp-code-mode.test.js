@@ -164,8 +164,8 @@ describe("buildMcpFilterResult code-mode", () => {
 
     assert.equal(res.index.some((entry) => entry.qualifiedName === "git:git_commit"), false);
     assert.equal(res.index.some((entry) => entry.qualifiedName === "github:github_create_issue"), false);
-    assert.equal(res.index.some((entry) => entry.qualifiedName === "memory:memory_search"), true);
-    assert.equal(res.index.length, 16);
+    assert.equal(res.index.some((entry) => entry.qualifiedName === "memory:memory_search"), false);
+    assert.equal(res.index.length, 15);
 
     for (const entry of res.index) {
       assert.equal(typeof entry.qualifiedName, "string");

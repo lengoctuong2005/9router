@@ -169,3 +169,6 @@ export function formatRtkLog(stats) {
   const filters = Array.from(new Set(stats.hits.map(h => h.filter))).join(",");
   return `[RTK] saved ${saved}B / ${stats.bytesBefore}B (${pct}%) via [${filters}] hits=${stats.hits.length}`;
 }
+
+export { injectDejaVuHints } from "./dejaVuHint.js";
+export { pruneSupersededFileReads } from "./surgicalPrune.js";

@@ -153,38 +153,56 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
       ? connection.displayName.trim()
       : null;
 
-  // Use useState + useEffect for impure Date.now() to avoid calling during render
-  const [isCooldown, setIsCooldown] = useState(false);
+  const [activeLockUntil, setActiveLockUntil] = useState(null);
 
-  // Get earliest model lock timestamp (useEffect handles the Date.now() comparison)
-  const modelLockUntil = Object.entries(connection)
-    .filter(([k]) => k.startsWith("modelLock_"))
-    .map(([, v]) => v)
-    .filter(v => !!v)
-    .sort()[0] || null;
+  const modelLockSignature = Object.entries(connection)
+    .filter(([k, v]) => k.startsWith("modelLock_") && v)
+    .map(([k, v]) => `${k}:${v}`)
+    .sort()
+    .join("|");
 
   useEffect(() => {
-    const checkCooldown = () => {
-      const until = Object.entries(connection)
-        .filter(([k]) => k.startsWith("modelLock_"))
-        .map(([, v]) => v)
-        .filter(v => v && new Date(v).getTime() > Date.now())
-        .sort()[0] || null;
-      setIsCooldown(!!until);
+    let timer = null;
+
+    const syncLock = () => {
+      if (!modelLockSignature) {
+        setActiveLockUntil(null);
+        return;
+      }
+      const now = Date.now();
+      const futureLocks = modelLockSignature
+        .split("|")
+        .map((entry) => entry.slice(entry.indexOf(":") + 1))
+        .map((value) => ({ value, ms: new Date(value).getTime() }))
+        .filter((item) => Number.isFinite(item.ms) && item.ms > now)
+        .sort((a, b) => a.ms - b.ms);
+
+      if (futureLocks.length === 0) {
+        setActiveLockUntil(null);
+        return;
+      }
+
+      const earliest = futureLocks[0];
+      setActiveLockUntil(earliest.value);
+      timer = setTimeout(syncLock, Math.min(earliest.ms - now + 50, 2147483647));
     };
 
-    checkCooldown();
-    const interval = modelLockUntil ? setInterval(checkCooldown, 1000) : null;
+    syncLock();
     return () => {
-      if (interval) clearInterval(interval);
+      if (timer) clearTimeout(timer);
     };
-  }, [modelLockUntil]);
+  }, [modelLockSignature]);
+
+  const isCooldown = Boolean(activeLockUntil);
 
   const effectiveStatus = (connection.testStatus === "unavailable" && !isCooldown && ![401, 403].includes(Number(connection.errorCode)))
     ? "active"
     : connection.testStatus;
   const readableError = formatReadableLastError(connection.lastError);
   const agCaps = connection.providerSpecificData?.antigravityCapabilities || null;
+  const customNote = typeof connection.providerSpecificData?.note === "string"
+    ? connection.providerSpecificData.note.trim()
+    : "";
 
   const getStatusVariant = () => getConnectionStatusVariant(connection.isActive, effectiveStatus);
 
@@ -233,6 +251,11 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
           {secondaryDisplayName && (
             <p className="text-xs text-text-muted truncate">{secondaryDisplayName}</p>
           )}
+          {customNote && (
+            <p className="text-xs text-text-muted/90 truncate" title={customNote}>
+              {customNote}
+            </p>
+          )}
           <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
             <Badge variant={getStatusVariant()} size="sm" dot>
               {connection.isActive === false ? "disabled" : (effectiveStatus || "Unknown")}
@@ -269,7 +292,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
                 Proxy
               </Badge>
             )}
-            {isCooldown && connection.isActive !== false && <CooldownTimer until={modelLockUntil} />}
+            {isCooldown && connection.isActive !== false && <CooldownTimer until={activeLockUntil} />}
             {readableError && (
               <span className="max-w-full truncate text-xs text-red-500 sm:max-w-[420px]" title={readableError}>
                 {readableError}

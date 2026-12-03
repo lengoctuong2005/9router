@@ -128,9 +128,26 @@ function isCacheEligible({ body, cacheable }) {
   return body?.temperature === 0;
 }
 
-function setLruEntry(key, response, ttlMs) {
-  if (typeof response?.clone !== "function") return;
-  if (isEventStreamResponse(response)) return;
+function materializeResponseFromEntry(entry) {
+  return new Response(entry.bytes.slice(0), {
+    status: entry.status,
+    statusText: entry.statusText,
+    headers: new Headers(entry.headers),
+  });
+}
+
+async function snapshotResponse(response) {
+  const bytes = await response.arrayBuffer();
+  return {
+    status: response.status,
+    statusText: response.statusText,
+    headers: Array.from(response.headers.entries()),
+    bytes,
+  };
+}
+
+function setLruEntry(key, snapshot, ttlMs) {
+  if (!snapshot) return;
   if (cacheStore.has(key)) {
     cacheStore.delete(key);
   } else if (cacheStore.size >= MAX_CACHE_ENTRIES) {
@@ -138,7 +155,7 @@ function setLruEntry(key, response, ttlMs) {
     if (oldestKey !== undefined) cacheStore.delete(oldestKey);
   }
   cacheStore.set(key, {
-    response: response.clone(),
+    snapshot,
     expiresAt: Date.now() + ttlMs,
   });
 }
@@ -166,38 +183,48 @@ export async function getCachedOrExecute({
       cacheStore.delete(effectiveKey);
       cacheStore.set(effectiveKey, cached);
       stats.hits++;
-      return cached.response.clone();
+      return materializeResponseFromEntry(cached.snapshot);
     }
     cacheStore.delete(effectiveKey);
   }
 
   if (inFlightStore.has(effectiveKey)) {
-    const sharedRes = await inFlightStore.get(effectiveKey);
-    if (isEventStreamResponse(sharedRes)) {
+    const shared = await inFlightStore.get(effectiveKey);
+    if (!shared || shared.isStream || !shared.ok) {
       return execute();
     }
     stats.coalesced++;
-    return typeof sharedRes?.clone === "function" ? sharedRes.clone() : sharedRes;
+    if (shared.snapshot) return materializeResponseFromEntry(shared.snapshot);
+    return typeof shared.response?.clone === "function" ? shared.response.clone() : shared.response;
   }
 
   stats.misses++;
   const promise = (async () => {
     const res = await execute();
-    if (res && res.ok) {
-      setLruEntry(effectiveKey, res, effectiveTtl);
+    if (!res) return { isStream: false, ok: false, snapshot: null, response: res };
+    if (isEventStreamResponse(res)) {
+      return { isStream: true, ok: res.ok, snapshot: null, response: res };
     }
-    return res;
+    if (typeof res.arrayBuffer === "function") {
+      const snapshot = await snapshotResponse(res);
+      if (res.ok) setLruEntry(effectiveKey, snapshot, effectiveTtl);
+      return { isStream: false, ok: res.ok, snapshot, response: null };
+    }
+    return { isStream: false, ok: Boolean(res.ok), snapshot: null, response: res };
   })();
 
   inFlightStore.set(effectiveKey, promise);
   try {
-    const res = await promise;
-    if (isEventStreamResponse(res)) {
-      return res;
+    const settled = await promise;
+    if (settled.isStream) {
+      return settled.response;
     }
-    return typeof res?.clone === "function" ? res.clone() : res;
+    if (settled.snapshot) {
+      return materializeResponseFromEntry(settled.snapshot);
+    }
+    return settled.response;
   } finally {
-    inFlightStore.delete(effectiveKey);
+    if (inFlightStore.get(effectiveKey) === promise) inFlightStore.delete(effectiveKey);
   }
 }
 

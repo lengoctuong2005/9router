@@ -5,6 +5,7 @@ import path from "node:path";
 import { Agent, fetch as undiciFetch } from "undici";
 import { isWeakSecretValue } from "@/lib/auth/dashboardSession";
 import { authorizeAdminRequest, jsonResponse } from "@/lib/auth/nativeAdminGuard";
+import { bumpMcpRevision, readMcpRevisionState } from "@/lib/control/controlRegistry";
 import { redactSecrets } from "@/lib/knowledge/knowledgeBroker";
 
 export const runtime = "nodejs";
@@ -54,10 +55,6 @@ function getBaseHome() {
   return process.env.NATIVE_CONTROL_HOME?.trim() || os.homedir();
 }
 
-function getRevFilePath() {
-  return process.env.MCP_TOOLS_REV_FILE?.trim() || path.join(getBaseHome(), ".9router", "mcp-tools.rev");
-}
-
 function getPresetsFilePath() {
   return process.env.MCP_PRESETS_PATH?.trim() || path.join(getBaseHome(), ".9router", "mcp-presets.json");
 }
@@ -77,14 +74,6 @@ function getControlStateFilePath() {
   );
 }
 
-function readCurrentRev() {
-  try {
-    return fs.readFileSync(getRevFilePath(), "utf8").trim();
-  } catch {
-    return "";
-  }
-}
-
 function atomicWriteFile0600(filePath, content) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
@@ -95,31 +84,6 @@ function atomicWriteFile0600(filePath, content) {
   fs.writeFileSync(tmpPath, content, { mode: 0o600 });
   fs.chmodSync(tmpPath, 0o600);
   fs.renameSync(tmpPath, filePath);
-}
-
-function notifyToolsRevision() {
-  try {
-    atomicWriteFile0600(getRevFilePath(), `${Date.now()}\n`);
-  } catch {}
-}
-
-function appendToolsRevisionEvent(server) {
-  try {
-    const revPath = getRevFilePath();
-    let existing = "";
-    try {
-      existing = fs.readFileSync(revPath, "utf8");
-      if (existing && !existing.endsWith("\n")) {
-        existing += "\n";
-      }
-    } catch {}
-    const entry = JSON.stringify({
-      rev: Date.now(),
-      event: "notifications/tools/list_changed",
-      server,
-    });
-    atomicWriteFile0600(revPath, `${existing}${entry}\n`);
-  } catch {}
 }
 
 function readLocalRegistry() {
@@ -310,7 +274,7 @@ function shouldBypassCatalogCache(request) {
 function buildCatalogCacheKey(upstreamToken) {
   const tokenHash = crypto.createHash("sha256").update(upstreamToken).digest("hex");
   const upstreamUrl = `${CONTEXTFORGE_ORIGIN}${TOOLS_PATH_WITH_QUERY}`;
-  const rev = readCurrentRev();
+  const rev = String(readMcpRevisionState().toolsRev);
   return `${tokenHash}|${upstreamUrl}|${rev}`;
 }
 
@@ -697,7 +661,7 @@ export async function POST(request) {
     updateControlStateActiveMcpServers(parsed.serverName, parsed.enabled);
     localRegistryCache.clear();
     toolsCatalogCache.clear();
-    appendToolsRevisionEvent(parsed.serverName);
+    bumpMcpRevision({ kind: "tools", event: "notifications/tools/list_changed", server: parsed.serverName });
 
     return jsonResponse({
       serverName: parsed.serverName,
@@ -711,7 +675,7 @@ export async function POST(request) {
     if (!result.ok) return result.response;
     toolsCatalogCache.clear();
     if (result.tool.enabled === parsed.enabled) {
-      notifyToolsRevision();
+      bumpMcpRevision({ kind: "tools", event: "notifications/tools/list_changed" });
     }
     return jsonResponse({
       id: result.tool.id,
@@ -746,7 +710,7 @@ export async function POST(request) {
 
   if (updated.length > 0) {
     toolsCatalogCache.clear();
-    notifyToolsRevision();
+    bumpMcpRevision({ kind: "tools", event: "notifications/tools/list_changed" });
   }
 
   return jsonResponse({

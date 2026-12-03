@@ -229,13 +229,35 @@ http.createServer = (...args) => {
       return origEmit.call(this, event, ...eventArgs);
     }
 
+    const rawMaxBody = Number(process.env.NINEROUTER_H2C_MAX_BODY_BYTES);
+    const maxBodyBytes = Number.isFinite(rawMaxBody) && rawMaxBody > 0 ? rawMaxBody : 16 * 1024 * 1024;
     const contentLength = Number(req.headers["content-length"] || 0);
     if (!Number.isSafeInteger(contentLength) || contentLength < 0) {
       socket.destroy();
       return true;
     }
+    const reject413 = () => {
+      if (!socket.destroyed && socket.writable) {
+        socket.end("HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", () => {
+          socket.destroy();
+        });
+      } else {
+        socket.destroy();
+      }
+    };
+    if (contentLength > maxBodyBytes) {
+      reject413();
+      return true;
+    }
     const chunks = [head];
     let received = head.length;
+    if (received > maxBodyBytes) {
+      reject413();
+      return true;
+    }
+    delete req.headers.upgrade;
+    delete req.headers["http2-settings"];
+    req.headers.connection = "close";
     const serve = () => {
       // Replay the upgraded request through the existing HTTP/1.1 handler.
       const replay = new http.IncomingMessage(socket);
@@ -253,26 +275,129 @@ http.createServer = (...args) => {
     };
     if (received >= contentLength) serve();
     else {
-      socket.on("data", function readBody(chunk) {
-        chunks.push(chunk);
-        received += chunk.length;
-        if (received < contentLength) return;
+      const cleanup = () => {
         socket.off("data", readBody);
+        socket.off("timeout", onTimeout);
+        socket.off("close", onCloseOrError);
+        socket.off("error", onCloseOrError);
+        socket.setTimeout(0);
+      };
+      const onTimeout = () => {
+        cleanup();
+        socket.destroy();
+      };
+      const onCloseOrError = () => {
+        cleanup();
+        if (!socket.destroyed) socket.destroy();
+      };
+      function readBody(chunk) {
+        received += chunk.length;
+        if (received > maxBodyBytes) {
+          cleanup();
+          reject413();
+          return;
+        }
+        chunks.push(chunk);
+        if (received < contentLength) return;
+        cleanup();
         serve();
-      });
+      }
+      socket.setTimeout(15000);
+      socket.on("timeout", onTimeout);
+      socket.on("close", onCloseOrError);
+      socket.on("error", onCloseOrError);
+      socket.on("data", readBody);
       socket.resume();
     }
-    delete req.headers.upgrade;
-    delete req.headers["http2-settings"];
-    req.headers.connection = "close";
     return true;
   };
   return server;
 };
 
-module.exports = { shouldProxyToControl };
+const LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"]);
+
+function openReadOnlySettingsDb(dbPath) {
+  try {
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    return {
+      getRow: () => db.prepare("SELECT data FROM settings WHERE id = 1").get(),
+      close: () => db.close(),
+    };
+  } catch (err) {
+    if (err && err.code !== "ERR_UNKNOWN_BUILTIN_MODULE" && err.code !== "MODULE_NOT_FOUND") {
+      throw err;
+    }
+  }
+  const [nodeMajor] = String(process.versions?.node || "0").split(".").map(Number);
+  if (nodeMajor >= 24) return null;
+  try {
+    const Database = require("better-sqlite3");
+    const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    return {
+      getRow: () => db.prepare("SELECT data FROM settings WHERE id = 1").get(),
+      close: () => db.close(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readSettingsAuthFlagsSync(dataDir) {
+  const os = require("os");
+  const resolvedDir = dataDir || process.env.DATA_DIR || path.join(os.homedir(), ".9router");
+  const dbPath = path.join(resolvedDir, "db", "data.sqlite");
+  if (!fs.existsSync(dbPath)) return null;
+  let handle = null;
+  try {
+    handle = openReadOnlySettingsDb(dbPath);
+    if (!handle) return { unreadable: true };
+    const row = handle.getRow();
+    if (!row || typeof row.data !== "string") return null;
+    const parsed = JSON.parse(row.data);
+    return {
+      requireLogin: parsed.requireLogin === true,
+      requireApiKey: parsed.requireApiKey === true,
+    };
+  } catch {
+    return { unreadable: true };
+  } finally {
+    try { handle?.close(); } catch {}
+  }
+}
+
+function assertExternalBindAllowed(host, dataDir) {
+  const normalized = String(host || "127.0.0.1").trim().toLowerCase();
+  if (!normalized || LOOPBACK_BIND_HOSTS.has(normalized)) {
+    return { ok: true, reason: "loopback" };
+  }
+  const flags = readSettingsAuthFlagsSync(dataDir);
+  if (!flags) return { ok: true, reason: "defaults" };
+  if (flags.unreadable) {
+    return {
+      ok: false,
+      reason: "UNVERIFIED_AUTH_SETTINGS",
+      message: `Refusing non-loopback bind (${host}): unable to verify requireLogin/requireApiKey in data.sqlite. Use --host 127.0.0.1 instead.`,
+    };
+  }
+  if (!flags.requireLogin || !flags.requireApiKey) {
+    return {
+      ok: false,
+      reason: "EXTERNAL_AUTH_REQUIRED",
+      message: `Refusing non-loopback bind (${host}): requireLogin and requireApiKey must both be true. Use --host 127.0.0.1 or enable authentication first.`,
+    };
+  }
+  return { ok: true, reason: "hardened" };
+}
+
+module.exports = { shouldProxyToControl, assertExternalBindAllowed };
 
 if (require.main === module) {
+  const bindCheck = assertExternalBindAllowed(process.env.HOSTNAME || "0.0.0.0", process.env.DATA_DIR);
+  if (!bindCheck.ok) {
+    console.error(`[SecurityFuse] ${bindCheck.message}`);
+    process.exit(1);
+  }
   const standalone = path.join(__dirname, "server.js");
   if (fs.existsSync(standalone)) {
     require(standalone);

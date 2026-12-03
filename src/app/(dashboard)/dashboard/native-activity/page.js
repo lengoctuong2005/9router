@@ -7,6 +7,7 @@ import { cn } from "@/shared/utils/cn";
 
 const ENDPOINT = "/api/native-activity";
 const MEASUREMENTS_ENDPOINT = "/api/native-activity/measurements";
+const DIFF_RISK_ENDPOINT = "/api/native-activity/diff-risk";
 const POLL_INTERVAL_MS = 5000;
 const KIND_OPTIONS = [
   { id: "all", label: "All" },
@@ -146,6 +147,9 @@ export default function NativeActivityPage() {
   const [clearing, setClearing] = useState(false);
   const [measurementsData, setMeasurementsData] = useState(null);
   const [measurementsError, setMeasurementsError] = useState("");
+  const [diffRisk, setDiffRisk] = useState(null);
+  const [diffRiskLoading, setDiffRiskLoading] = useState(false);
+  const [diffRiskError, setDiffRiskError] = useState("");
 
   const mountedRef = useRef(false);
   const clearingRef = useRef(false);
@@ -288,17 +292,52 @@ export default function NativeActivityPage() {
     }
   }, []);
 
+  const loadDiffRisk = useCallback(async () => {
+    setDiffRiskLoading(true);
+    try {
+      const res = await fetch(DIFF_RISK_ENDPOINT, {
+        method: "GET",
+        cache: "no-store",
+        headers: { Accept: "application/json" },
+      });
+      if (!mountedRef.current) return null;
+      if (!res.ok) {
+        if (res.status !== 401) {
+          setDiffRiskError(`Failed to load diff risk (HTTP ${res.status}).`);
+        }
+        return null;
+      }
+      const payload = await res.json().catch(() => null);
+      if (!mountedRef.current) return null;
+      if (payload && typeof payload === "object") {
+        setDiffRisk(payload);
+        setDiffRiskError("");
+      }
+      return payload;
+    } catch {
+      if (mountedRef.current) {
+        setDiffRiskError("Unable to compute diff risk.");
+      }
+      return null;
+    } finally {
+      if (mountedRef.current) {
+        setDiffRiskLoading(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     Promise.resolve().then(() => {
       if (!active) return;
       loadActivity();
       loadMeasurements();
+      loadDiffRisk();
     });
     return () => {
       active = false;
     };
-  }, [loadActivity, loadMeasurements]);
+  }, [loadActivity, loadMeasurements, loadDiffRisk]);
 
   useEffect(() => {
     if (!liveEnabled || status === "unauthorized" || status === "offline") return undefined;
@@ -824,6 +863,107 @@ export default function NativeActivityPage() {
                 </div>
               </div>
             </div>
+          </Card>
+
+          <Card padding="md">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="material-symbols-outlined text-[18px] text-primary">
+                  fact_check
+                </span>
+                <h3 className="text-sm font-semibold text-text-main">Diff Risk Scorecard</h3>
+                {diffRisk && (
+                  diffRisk.gitAvailable === false ? (
+                    <Badge variant="default" size="sm">
+                      No Git Repo
+                    </Badge>
+                  ) : (
+                    <>
+                      <Badge
+                        variant={
+                          diffRisk.clean
+                            ? "success"
+                            : diffRisk.flags?.some((f) => f.severity === "high")
+                              ? "error"
+                              : "warning"
+                        }
+                        size="sm"
+                      >
+                        {diffRisk.clean ? "Clean" : "Flagged"}
+                      </Badge>
+                      <Badge variant="default" size="sm">
+                        Score: {diffRisk.score ?? 0}
+                      </Badge>
+                      <Badge variant="default" size="sm">
+                        Risks: {diffRisk.riskCount ?? diffRisk.flags?.length ?? 0}
+                      </Badge>
+                      <span className="text-[11px] font-mono text-text-muted">
+                        {diffRisk.durationMs ?? 0}ms
+                      </span>
+                    </>
+                  )
+                )}
+              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                icon="refresh"
+                loading={diffRiskLoading}
+                disabled={diffRiskLoading}
+                onClick={loadDiffRisk}
+              >
+                Rescan Diff
+              </Button>
+            </div>
+
+            {diffRiskLoading && !diffRisk && (
+              <p className="text-xs text-text-muted mt-2">Scanning git diff...</p>
+            )}
+
+            {diffRisk?.gitAvailable === false && !diffRiskError && (
+              <p className="text-xs text-text-muted mt-2">
+                {diffRisk.reason || "Not a git repository."} Diff risk scanning is skipped outside a git repository.
+              </p>
+            )}
+
+            {diffRiskError && (
+              <p className="text-xs text-red-500 mt-2">{diffRiskError}</p>
+            )}
+
+            {Array.isArray(diffRisk?.flags) && diffRisk.flags.length > 0 && (
+              <div className="mt-3 max-h-56 overflow-y-auto divide-y divide-border-subtle rounded-[8px] border border-border-subtle">
+                {diffRisk.flags.map((flag, idx) => (
+                  <div
+                    key={`${flag.type}-${flag.file || ""}-${flag.line ?? idx}-${idx}`}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 px-3 py-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                      <Badge
+                        variant={
+                          flag.severity === "high"
+                            ? "error"
+                            : flag.severity === "medium"
+                              ? "warning"
+                              : "default"
+                        }
+                        size="sm"
+                      >
+                        {flag.severity || "low"}
+                      </Badge>
+                      <Badge variant="default" size="sm">
+                        {flag.type || "flag"}
+                      </Badge>
+                      <span className="font-mono text-text-main truncate">
+                        {flag.file || "(unknown)"}
+                        {typeof flag.line === "number" ? `:${flag.line}` : ""}
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-text-muted">{flag.message || flag.type}</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </Card>
 
           <Card padding="none">

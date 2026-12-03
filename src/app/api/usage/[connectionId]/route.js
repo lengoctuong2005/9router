@@ -128,6 +128,48 @@ export async function refreshAndUpdateCredentials(connection, force = false, pro
   };
 }
 
+function extractNormalizedQuotaSnapshot(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const candidates = [];
+  if (usage.quotas && typeof usage.quotas === "object") {
+    for (const [key, entry] of Object.entries(usage.quotas)) {
+      if (entry && typeof entry === "object") {
+        candidates.push({ key, ...entry });
+      }
+    }
+  }
+  if (Array.isArray(usage.quotas)) {
+    for (const entry of usage.quotas) {
+      if (entry && typeof entry === "object") candidates.push(entry);
+    }
+  }
+  const preferred =
+    candidates.find((q) => /five_hour|5h|session/i.test(String(q.key || q.name || ""))) ||
+    candidates.find((q) => q.resetAt && (q.total > 0 || q.remainingPercentage !== undefined || q.used !== undefined)) ||
+    null;
+  if (!preferred) return null;
+  const remaining = typeof preferred.remaining === "number" ? preferred.remaining : null;
+  const total = typeof preferred.total === "number" ? preferred.total : null;
+  const used = typeof preferred.used === "number" ? preferred.used : null;
+  let remainingRatio = null;
+  if (typeof preferred.remainingPercentage === "number" && Number.isFinite(preferred.remainingPercentage)) {
+    remainingRatio = preferred.remainingPercentage / 100;
+  } else if (remaining !== null && total !== null && total > 0) {
+    remainingRatio = remaining / total;
+  } else if (used !== null && total !== null && total > 0) {
+    remainingRatio = (total - used) / total;
+  }
+  if (remainingRatio === null) return null;
+  remainingRatio = Math.max(0, Math.min(1, remainingRatio));
+  return {
+    remainingRatio,
+    remaining,
+    total,
+    resetAt: preferred.resetAt || null,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
 /**
  * GET /api/usage/[connectionId] - Get usage data for a specific connection
  */
@@ -197,19 +239,37 @@ export async function GET(request, { params }) {
       }
     }
 
+    const snapshot = extractNormalizedQuotaSnapshot(usage);
+    const prevSnapshot = connection.providerSpecificData?.quotaSnapshot;
+    const prevFetchedMs = prevSnapshot?.fetchedAt ? new Date(prevSnapshot.fetchedAt).getTime() : 0;
+    const snapshotChanged =
+      snapshot &&
+      (!prevSnapshot ||
+        Date.now() - prevFetchedMs >= 60_000 ||
+        Math.abs((prevSnapshot.remainingRatio ?? 0) - snapshot.remainingRatio) >= 0.01 ||
+        prevSnapshot.resetAt !== snapshot.resetAt);
+
     if (
       (connection.provider === "antigravity" || connection.provider === "agy") &&
       usage?.modelCapabilities
     ) {
       const prevCaps = connection.providerSpecificData?.antigravityCapabilities;
-      if (JSON.stringify(prevCaps) !== JSON.stringify(usage.modelCapabilities)) {
+      if (JSON.stringify(prevCaps) !== JSON.stringify(usage.modelCapabilities) || snapshotChanged) {
         await updateProviderConnection(connection.id, {
           providerSpecificData: {
             ...(connection.providerSpecificData || {}),
             antigravityCapabilities: usage.modelCapabilities,
+            ...(snapshotChanged ? { quotaSnapshot: snapshot } : {}),
           },
         }).catch(() => {});
       }
+    } else if (snapshotChanged) {
+      await updateProviderConnection(connection.id, {
+        providerSpecificData: {
+          ...(connection.providerSpecificData || {}),
+          quotaSnapshot: snapshot,
+        },
+      }).catch(() => {});
     }
 
     return Response.json(usage);

@@ -14,9 +14,9 @@
       "rate": 0
     }
   },
-  "generatedAt": "2026-11-28T13:22:32.661Z",
+  "generatedAt": "2026-11-29T11:38:49.444Z",
   "redteam": {
-    "source": "github",
+    "source": "cache",
     "total": 56,
     "hygieneScanner": {
       "clean": 56,

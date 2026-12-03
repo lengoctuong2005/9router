@@ -38,4 +38,17 @@ export function generateShortId() {
   return result;
 }
 
+export function isExternalAccessHardened(settings) {
+  return settings?.requireLogin === true && settings?.requireApiKey === true;
+}
+
+export function assertExternalAccessHardened(settings, label = "external tunnel") {
+  if (isExternalAccessHardened(settings)) return;
+  const err = new Error(
+    `Refusing ${label}: enable both requireLogin and requireApiKey before exposing 9Router beyond loopback.`
+  );
+  err.code = "EXTERNAL_AUTH_REQUIRED";
+  throw err;
+}
+
 export { TUNNEL_DIR };

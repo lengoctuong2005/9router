@@ -1,5 +1,6 @@
 import { DefaultExecutor } from "./default.js";
 import { refreshMiniMaxCodeToken } from "../services/tokenRefresh.js";
+import { withCredentialRefreshLock } from "../services/oauthCredentialManager.js";
 import { getLeaseToken, invalidateLeaseToken, isLeaseConnection } from "../services/minimaxCodeLease.js";
 
 // MiniMax Code reports credit/quota exhaustion as 402/403 (and 429) with a
@@ -72,6 +73,8 @@ export class MinimaxCodeExecutor extends DefaultExecutor {
       }
     }
     if (!credentials?.refreshToken) return null;
-    return refreshMiniMaxCodeToken(this.provider, credentials.refreshToken, log);
+    return withCredentialRefreshLock(this.provider, credentials, () =>
+      refreshMiniMaxCodeToken(this.provider, credentials.refreshToken, log)
+    );
   }
 }

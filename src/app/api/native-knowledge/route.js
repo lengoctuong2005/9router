@@ -25,9 +25,11 @@ import {
   upsertFavorite,
 } from "@/lib/knowledge/knowledgeBroker";
 import {
+  approvePendingMemory,
   getBoundedMemorySnapshot,
   listPendingMemory,
   proposeBoundedMemoryWrite,
+  rejectPendingMemory,
   searchCrossHarnessSessions,
 } from "@/lib/knowledge/sessionSearch";
 import { resolveHarnessPaths } from "@/lib/paths/harnessPaths";
@@ -53,6 +55,7 @@ const HARNESS_SLIM_ALLOWED_KEYS = new Set([
 ]);
 const CURATOR_ARCHIVE_ALLOWED_KEYS = new Set(["action", "assetId", "srcPath", "reason", "dryRun"]);
 const MEMORY_PROPOSE_ALLOWED_KEYS = new Set(["action", "target", "operation", "content", "oldSubstring"]);
+const MEMORY_REJECT_ALLOWED_KEYS = new Set(["action", "proposalId", "reason"]);
 
 function hasExactKeys(obj, expectedKeys) {
   const keys = Object.keys(obj);
@@ -549,6 +552,21 @@ function parseKnowledgePayload(body) {
       if (!hasExactKeys(body, ["action"])) return null;
       return { action: body.action };
     }
+    case "memory.approvePending": {
+      if (!hasExactKeys(body, ["action", "proposalId"])) return null;
+      if (typeof body.proposalId !== "string" || !body.proposalId.trim() || body.proposalId.length > 128) return null;
+      return { action: body.action, proposalId: body.proposalId.trim() };
+    }
+    case "memory.rejectPending": {
+      if (!hasOnlyAllowedKeys(body, MEMORY_REJECT_ALLOWED_KEYS)) return null;
+      if (typeof body.proposalId !== "string" || !body.proposalId.trim() || body.proposalId.length > 128) return null;
+      if (body.reason !== undefined && (typeof body.reason !== "string" || body.reason.length > 512)) return null;
+      return {
+        action: body.action,
+        proposalId: body.proposalId.trim(),
+        reason: body.reason ? body.reason.trim() : "",
+      };
+    }
     default:
       return null;
   }
@@ -621,8 +639,11 @@ export async function GET(request) {
     if (tab === "curator") {
       const staleDays = clampInt(searchParams.get("staleDays"), 1, 365, 14);
       const archiveDays = clampInt(searchParams.get("archiveDays"), 1, 730, 30);
-      const skillsResult = listKnowledgeItems({ tab: "skills", limit: 250, offset: 0 });
-      const lifecycle = evaluateCuratorLifecycle(skillsResult.items, { staleDays, archiveDays });
+      const skillsResult = listKnowledgeItems({ tab: "skills", limit: "all", offset: 0 });
+      const rulesResult = listKnowledgeItems({ tab: "rules", limit: "all", offset: 0 });
+      const catalogItems = [...skillsResult.items, ...rulesResult.items];
+      const totalCatalogCount = Number(skillsResult.total || 0) + Number(rulesResult.total || 0);
+      const lifecycle = evaluateCuratorLifecycle(catalogItems, { staleDays, archiveDays });
       const ql = q.trim().toLowerCase();
       const filteredItems = lifecycle.items.filter((item) => {
         if (status && status !== "all" && item.lifecycle !== status) return false;
@@ -632,16 +653,23 @@ export async function GET(request) {
         }
         return true;
       });
+      const curatorLimitParam = searchParams.get("limit");
+      const paginatedItems =
+        curatorLimitParam !== null && curatorLimitParam !== "all"
+          ? filteredItems.slice(offset, offset + limit)
+          : filteredItems;
       const ledgerAll = readCuratorLedger();
       const pendingMemory = listPendingMemory();
       const boundedMemory = getBoundedMemorySnapshot();
       return jsonResponse(
         {
           tab: "curator",
+          totalCatalogCount,
+          filteredCount: filteredItems.length,
           counts: lifecycle.counts,
           thresholds: lifecycle.thresholds,
           evaluatedAt: lifecycle.evaluatedAt,
-          items: filteredItems,
+          items: paginatedItems,
           ledger: ledgerAll.slice(-50),
           ledgerTotal: ledgerAll.length,
           pendingMemory,
@@ -792,6 +820,29 @@ export async function POST(request) {
     if (parsed.action === "memory.listPending") {
       const result = listPendingMemory();
       return jsonResponse({ result, overview: await getKnowledgeOverview() }, 200);
+    }
+
+    if (parsed.action === "memory.approvePending") {
+      const result = approvePendingMemory(parsed.proposalId);
+      emitMeshSignal("vault-mutate", { action: parsed.action, target: result.target });
+      return jsonResponse(
+        {
+          result,
+          pending: listPendingMemory(),
+          boundedMemory: getBoundedMemorySnapshot(),
+          overview: await getKnowledgeOverview(),
+        },
+        200
+      );
+    }
+
+    if (parsed.action === "memory.rejectPending") {
+      const result = rejectPendingMemory(parsed.proposalId, { reason: parsed.reason });
+      emitMeshSignal("vault-mutate", { action: parsed.action, target: result.target });
+      return jsonResponse(
+        { result, pending: listPendingMemory(), overview: await getKnowledgeOverview() },
+        200
+      );
     }
 
     return jsonResponse({ error: "Invalid request payload" }, 400);

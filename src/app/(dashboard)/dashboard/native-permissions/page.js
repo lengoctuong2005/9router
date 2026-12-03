@@ -103,6 +103,7 @@ function normalizePayload(payload) {
     files,
     mcpClients,
     stackHealth,
+    jitLeases: Array.isArray(payload.jitLeases) ? payload.jitLeases : [],
     summary: {
       looseFiles: typeof rawSummary.looseFiles === "number" ? rawSummary.looseFiles : files.filter((f) => f.exists && !f.ok).length,
       syncedClients: typeof rawSummary.syncedClients === "number" ? rawSummary.syncedClients : mcpClients.filter((c) => c.exists && c.synced).length,
@@ -148,6 +149,16 @@ export default function NativePermissionsPage() {
   const [status, setStatus] = useState("loading");
   const [errorMessage, setErrorMessage] = useState("");
   const [pendingTarget, setPendingTarget] = useState(null);
+  const [jitSessionId, setJitSessionId] = useState("session-main");
+  const [jitScope, setJitScope] = useState("shell");
+  const [jitTarget, setJitTarget] = useState("");
+  const [jitTtlMinutes, setJitTtlMinutes] = useState(15);
+  const [jitMaxUses, setJitMaxUses] = useState(3);
+  const [jitReason, setJitReason] = useState("");
+  const [dryRunCommand, setDryRunCommand] = useState("");
+  const [dryRunPath, setDryRunPath] = useState("");
+  const [dryRunSessionId, setDryRunSessionId] = useState("");
+  const [dryRunResult, setDryRunResult] = useState(null);
 
   const mountedRef = useRef(false);
   const pendingRef = useRef(false);
@@ -227,6 +238,9 @@ export default function NativePermissionsPage() {
       }
 
       setData(normalized);
+      if (raw?.dryRunResult) {
+        setDryRunResult(raw.dryRunResult);
+      }
       setStatus("ready");
       return normalized;
     } catch (error) {
@@ -312,6 +326,9 @@ export default function NativePermissionsPage() {
       }
 
       setData(normalized);
+      if (raw?.dryRunResult) {
+        setDryRunResult(raw.dryRunResult);
+      }
       setStatus("ready");
     } catch (error) {
       if (error?.name === "AbortError" || !mountedRef.current || seq !== requestSeqRef.current) {
@@ -914,6 +931,243 @@ export default function NativePermissionsPage() {
                 ))}
               </div>
             )}
+          </Card>
+
+          <Card padding="none">
+            <div className="px-4 py-3 border-b border-border-subtle flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2">
+                <span className="material-symbols-outlined text-[18px] text-primary">timer</span>
+                <h3 className="text-sm font-semibold text-text-main">Just-in-Time Leases</h3>
+              </div>
+              <Badge variant="default" size="sm">
+                {data.jitLeases.length} active
+              </Badge>
+            </div>
+
+            <div className="p-4 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-6 gap-2">
+                <input
+                  type="text"
+                  value={jitSessionId}
+                  onChange={(e) => setJitSessionId(e.target.value)}
+                  placeholder="Session ID"
+                  aria-label="JIT session ID"
+                  className="h-8 px-2.5 text-xs rounded-[8px] border border-border bg-surface text-text-main sm:col-span-1"
+                />
+                <select
+                  value={jitScope}
+                  onChange={(e) => setJitScope(e.target.value)}
+                  aria-label="JIT lease scope"
+                  className="h-8 px-2 text-xs rounded-[8px] border border-border bg-surface text-text-main sm:col-span-1"
+                >
+                  <option value="shell">shell</option>
+                  <option value="file">file</option>
+                  <option value="mcp">mcp</option>
+                </select>
+                <input
+                  type="text"
+                  value={jitTarget}
+                  onChange={(e) => setJitTarget(e.target.value)}
+                  placeholder="Command or path target (e.g. npm test)"
+                  aria-label="JIT target"
+                  className="h-8 px-2.5 text-xs rounded-[8px] border border-border bg-surface text-text-main sm:col-span-2"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={jitTtlMinutes}
+                  onChange={(e) => setJitTtlMinutes(Number(e.target.value) || 15)}
+                  aria-label="JIT TTL minutes"
+                  className="h-8 px-2 text-xs rounded-[8px] border border-border bg-surface text-text-main sm:col-span-1"
+                  title="TTL (minutes)"
+                />
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  disabled={isGlobalBusy || !jitSessionId.trim() || !jitTarget.trim()}
+                  loading={pendingTarget === "jit:grant"}
+                  onClick={() => {
+                    sendAction(
+                      "jit:grant",
+                      {
+                        action: "jit.grant",
+                        sessionId: jitSessionId.trim(),
+                        scope: jitScope,
+                        target: jitTarget.trim(),
+                        ttlMinutes: Math.min(60, Math.max(1, Math.round(jitTtlMinutes || 15))),
+                        maxUses: Math.min(20, Math.max(1, Math.round(jitMaxUses || 3))),
+                        reason: jitReason.trim(),
+                      },
+                      "JIT permission lease"
+                    );
+                    setJitTarget("");
+                    setJitReason("");
+                  }}
+                >
+                  Grant Lease
+                </Button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-6 gap-2">
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={jitMaxUses}
+                  onChange={(e) => setJitMaxUses(Number(e.target.value) || 3)}
+                  aria-label="JIT max uses"
+                  placeholder="Max uses"
+                  className="h-8 px-2 text-xs rounded-[8px] border border-border bg-surface text-text-main sm:col-span-1"
+                />
+                <input
+                  type="text"
+                  value={jitReason}
+                  onChange={(e) => setJitReason(e.target.value)}
+                  placeholder="Reason (audit note)"
+                  aria-label="JIT grant reason"
+                  className="h-8 px-2.5 text-xs rounded-[8px] border border-border bg-surface text-text-main sm:col-span-5"
+                />
+              </div>
+
+              {data.jitLeases.length === 0 ? (
+                <p className="text-xs text-text-muted">
+                  No active temporary leases. Leases auto-expire by TTL or max uses.
+                </p>
+              ) : (
+                <div className="rounded-[8px] border border-border-subtle divide-y divide-border-subtle">
+                  {data.jitLeases.map((lease) => (
+                    <div key={lease.id} className="flex items-center justify-between gap-3 px-3 py-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <Badge variant="info" size="sm">{lease.scope}</Badge>
+                          <code className="text-xs font-mono text-text-main truncate">{lease.target}</code>
+                          <span className="text-[11px] text-text-muted">session: {lease.sessionId}</span>
+                        </div>
+                        <p className="text-[11px] text-text-muted mt-0.5">
+                          Uses: {lease.usesRemaining}/{lease.maxUses} · Expires {new Date(lease.expiresAt).toLocaleTimeString()}
+                          {lease.reason ? ` · ${lease.reason}` : ""}
+                        </p>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={isGlobalBusy}
+                        loading={pendingTarget === `jit:revoke:${lease.id}`}
+                        onClick={() =>
+                          sendAction(
+                            `jit:revoke:${lease.id}`,
+                            { action: "jit.revoke", id: lease.id },
+                            "revoke JIT lease"
+                          )
+                        }
+                      >
+                        Revoke
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </Card>
+
+          <Card padding="none">
+            <div className="px-4 py-3 border-b border-border-subtle flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <span className="material-symbols-outlined text-[18px] text-primary">science</span>
+                <h3 className="text-sm font-semibold text-text-main">Permission Dry-Run Simulator</h3>
+              </div>
+              {dryRunResult && (
+                <Badge
+                  variant={
+                    dryRunResult.verdict === "allow" || dryRunResult.verdict === "allow_via_jit"
+                      ? "success"
+                      : dryRunResult.verdict === "deny"
+                        ? "error"
+                        : "warning"
+                  }
+                  size="sm"
+                >
+                  {dryRunResult.verdict}
+                </Badge>
+              )}
+            </div>
+
+            <div className="p-4 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+                <input
+                  type="text"
+                  value={dryRunCommand}
+                  onChange={(e) => setDryRunCommand(e.target.value)}
+                  placeholder="Shell command (e.g. rm -rf /tmp/test)"
+                  aria-label="Dry-run command"
+                  className="h-8 px-2.5 text-xs rounded-[8px] border border-border bg-surface text-text-main sm:col-span-2"
+                />
+                <input
+                  type="text"
+                  value={dryRunPath}
+                  onChange={(e) => setDryRunPath(e.target.value)}
+                  placeholder="Target path (e.g. ~/.env)"
+                  aria-label="Dry-run target path"
+                  className="h-8 px-2.5 text-xs rounded-[8px] border border-border bg-surface text-text-main sm:col-span-1"
+                />
+                <input
+                  type="text"
+                  value={dryRunSessionId}
+                  onChange={(e) => setDryRunSessionId(e.target.value)}
+                  placeholder="Session ID"
+                  aria-label="Dry-run session ID"
+                  className="h-8 px-2.5 text-xs rounded-[8px] border border-border bg-surface text-text-main sm:col-span-1"
+                />
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={isGlobalBusy || (!dryRunCommand.trim() && !dryRunPath.trim())}
+                  loading={pendingTarget === "dryRun:evaluate"}
+                  onClick={() =>
+                    sendAction(
+                      "dryRun:evaluate",
+                      {
+                        action: "dryRun.evaluate",
+                        command: dryRunCommand.trim(),
+                        targetPath: dryRunPath.trim(),
+                        sessionId: dryRunSessionId.trim(),
+                      },
+                      "dry-run evaluation"
+                    )
+                  }
+                >
+                  Simulate
+                </Button>
+              </div>
+
+              {dryRunResult && (
+                <div className="rounded-[8px] border border-border-subtle p-3 text-xs space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-semibold text-text-main">Verdict: {dryRunResult.verdict}</span>
+                    {dryRunResult.shellClassification?.tier && (
+                      <Badge variant="default" size="sm">
+                        shell tier: {dryRunResult.shellClassification.tier}
+                      </Badge>
+                    )}
+                    {dryRunResult.matchedJitLease && (
+                      <Badge variant="info" size="sm">
+                        JIT lease matched ({dryRunResult.matchedJitLease.id})
+                      </Badge>
+                    )}
+                  </div>
+                  <p className="text-text-muted">{dryRunResult.reason}</p>
+                  {dryRunResult.matchedDenyRules?.length > 0 && (
+                    <p className="font-mono text-[11px] text-text-muted">
+                      Matched deny rules: {dryRunResult.matchedDenyRules.join(", ")}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
           </Card>
         </>
       )}

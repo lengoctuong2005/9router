@@ -1,6 +1,16 @@
 const REFRESH_RESULT_TTL_MS = 10_000;
 const refreshDedupCache = new Map();
 
+function isUsableRefreshResult(result) {
+  if (!result || typeof result !== "object") return false;
+  if (result.error) return false;
+  return Boolean(result.accessToken || result.apiKey || result.token || result.copilotToken);
+}
+
+export function clearRefreshDedupCacheForTests() {
+  refreshDedupCache.clear();
+}
+
 export async function dedupRefresh(provider, oldToken, fn, log) {
   if (!oldToken) return fn();
   const key = `${provider}:${oldToken}`;
@@ -19,7 +29,11 @@ export async function dedupRefresh(provider, oldToken, fn, log) {
   const promise = (async () => {
     try {
       const result = await fn();
-      refreshDedupCache.set(key, { result, expiresAt: Date.now() + REFRESH_RESULT_TTL_MS });
+      if (isUsableRefreshResult(result)) {
+        refreshDedupCache.set(key, { result, expiresAt: Date.now() + REFRESH_RESULT_TTL_MS });
+      } else {
+        refreshDedupCache.delete(key);
+      }
       return result;
     } catch (err) {
       refreshDedupCache.delete(key);

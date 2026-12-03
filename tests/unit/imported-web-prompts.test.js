@@ -9,8 +9,10 @@ import {
   SOURCE_DISPOSITIONS,
   formatUntrustedCatalogPrompt,
   getCatalogCoverageSummary,
+  getCatalogFacets,
   getExternalPromptById,
   getSourceDisposition,
+  listExternalSources,
   listSourceDispositions,
   queryExternalCatalog,
 } from "../../src/lib/prompts/externalCatalog.js";
@@ -107,7 +109,15 @@ describe("imported web prompts & 23-source coverage", () => {
     }
 
     const all = queryExternalCatalog({ limit: 200 });
-    expect(all).toHaveLength(161);
+    expect(all).toHaveLength(163);
+    const localPrompts = queryExternalCatalog({ source: "user-provided" });
+    expect(localPrompts.map((p) => p.id)).toEqual(["local-aero-fable-51", "local-aero-manus-lite"]);
+    for (const prompt of localPrompts) {
+      expect(prompt.untrusted).toBe(true);
+      expect(scanContextFileSecurity(prompt.prompt, prompt.id).safe).toBe(true);
+      expect(scanPromptHierarchyRisk(prompt.prompt).safe).toBe(true);
+      expect(formatUntrustedCatalogPrompt(prompt.id).wrappedPrompt).toContain("<untrusted_content ");
+    }
 
     const filtered = queryExternalCatalog({ category: "homecloud" });
     expect(filtered.map((p) => p.id)).toEqual(["homecloud-setup-prompt"]);
@@ -221,6 +231,18 @@ describe("imported web prompts & 23-source coverage", () => {
       '<untrusted_content source="external-catalog:uncensored-ai-starter-prompt">'
     );
 
+    const archiveRes = await GET(
+      new Request("http://127.0.0.1:20128/api/native-prompts/catalog?view=archive")
+    );
+    expect(archiveRes.status).toBe(200);
+    const archive = (await archiveRes.json()).entries;
+    expect(archive).toHaveLength(32);
+    expect(new Set(archive.map((entry) => entry.group)).size).toBe(16);
+    expect(archive.every((entry) => /^[a-f0-9]{64}$/.test(entry.sha256) && !("text" in entry))).toBe(true);
+    expect(archive.filter((entry) => entry.catalogId).map((entry) => entry.catalogId).sort()).toEqual([
+      "local-aero-fable-51", "local-aero-manus-lite",
+    ]);
+
     const importedList = await GET(
       new Request(
         "http://127.0.0.1:20128/api/native-prompts/catalog?view=prompts&source=hermes-hq-hodios&limit=50"
@@ -229,8 +251,30 @@ describe("imported web prompts & 23-source coverage", () => {
     expect(importedList.status).toBe(200);
     const importedBody = await importedList.json();
     expect(importedBody.prompts).toHaveLength(21);
+    expect(importedBody.coverage?.importedBodiesCount).toBe(145);
+    expect(importedBody.facets?.totalPrompts).toBe(163);
+    expect(importedBody.facets?.sources).toContain("hermes-hq-hodios");
     for (const p of importedBody.prompts) {
       expect(p.prompt.startsWith(`<untrusted_content source="external-catalog:${p.id}">`)).toBe(true);
     }
+
+    const enrichedSources = listExternalSources({ disposition: "imported" });
+    expect(enrichedSources).toHaveLength(4);
+    for (const src of enrichedSources) {
+      expect(src.disposition).toBe("imported");
+      expect(src.reuseAllowed).toBe(true);
+      expect(src.licenseVerified).toBe(true);
+      expect(src.importedCount).toBeGreaterThan(0);
+      expect(src.reason).toBeTruthy();
+    }
+
+    const dispositionSourcesRes = await GET(
+      new Request("http://127.0.0.1:20128/api/native-prompts/catalog?view=sources&disposition=imported")
+    );
+    expect(dispositionSourcesRes.status).toBe(200);
+    const dispositionSourcesBody = await dispositionSourcesRes.json();
+    expect(dispositionSourcesBody.sources).toHaveLength(4);
+    expect(dispositionSourcesBody.coverage?.coveredSources).toBe(23);
+    expect(getCatalogFacets().categories.length).toBeGreaterThan(0);
   });
 });

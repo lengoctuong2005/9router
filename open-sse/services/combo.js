@@ -18,6 +18,7 @@ import {
 import {
   classifyTaskGravity,
   detectSideChannelDownshift,
+  detectTaskPhase,
   getGearboxUpshiftState,
   recordGearboxOutcome,
   selectGearboxModels,
@@ -130,10 +131,13 @@ export function resetComboCircuitsForTests() {
 // Peek a 2xx combo response for real content. Returns null for non-SSE responses (leave
 // them untouched). For SSE, returns { outcome: "content"|"empty", finishReason, response }
 // where `response` is a faithful replay of the original stream (head buffer + live reader).
-async function peekComboResponse(result, log) {
+async function peekComboResponse(result, log, signal = null) {
   const ct = (result.headers.get("content-type") || "").toLowerCase();
   if (!result.body || !ct.includes("text/event-stream")) return null;
-  const peeked = await peekStreamForContent(result.body);
+  const peeked = await peekStreamForContent(result.body, { signal });
+  if (peeked.aborted || !peeked.reader) {
+    return { outcome: "aborted", finishReason: peeked.finishReason, timedOut: false, aborted: true, response: null };
+  }
   const response = new Response(reconstructStream(peeked.head, peeked.reader, peeked.pendingRead), {
     status: result.status,
     statusText: result.statusText,
@@ -466,6 +470,19 @@ export function isZeroContentResponse(data) {
 function detectContinuationFormat(body) {
   if (Array.isArray(body?.input)) return "responses";
   if (Array.isArray(body?.contents) || Array.isArray(body?.request?.contents)) return "gemini";
+  if (
+    Array.isArray(body?.messages) &&
+    body.messages.some(
+      (m) =>
+        Array.isArray(m?.content) &&
+        m.content.some((b) => b?.type === "tool_use" || b?.type === "tool_result")
+    )
+  ) {
+    return FORMATS.CLAUDE;
+  }
+  if (typeof body?.system === "string" || Array.isArray(body?.system)) {
+    return FORMATS.CLAUDE;
+  }
   return FORMATS.OPENAI;
 }
 
@@ -543,6 +560,8 @@ export async function handleComboChat({
   const runCombo = async () => {
   let rotatedModels = models;
   let activeStickyModel = null;
+  const phaseInfo = detectTaskPhase({ body, headers });
+  const stickySessionId = phaseInfo?.role && sessionId ? `${sessionId}:${phaseInfo.role}` : sessionId;
 
   if (comboStrategy === "smart") {
     const policy = (typeof smartPolicy === "string" ? smartPolicy : "smart").toLowerCase();
@@ -560,15 +579,15 @@ export async function handleComboChat({
       if (Number.isFinite(custom) && custom > 0) switchThreshold = custom;
     }
 
-    if (!isPerTurn && sessionId) {
-      activeStickyModel = getStickyComboModel(comboName, sessionId, models);
+    if (!isPerTurn && stickySessionId) {
+      activeStickyModel = getStickyComboModel(comboName, stickySessionId, models);
     }
 
     if (activeStickyModel) {
       if (isStrict) {
         // Strict Lock: re-use sticky model without invoking System One (0ms, 0 extra tokens)
         rotatedModels = [activeStickyModel, ...models.filter((m) => m !== activeStickyModel)];
-        log.info("COMBO", `smart-router [strict] locked session "${sessionId}" → ${activeStickyModel}`);
+        log.info("COMBO", `smart-router [strict] locked session "${stickySessionId}" → ${activeStickyModel}`);
       } else if (typeof resolveSmartChoice === "function") {
         // Smart Switch (Adaptive): check if the user's task drastically shifted
         try {
@@ -580,8 +599,8 @@ export async function handleComboChat({
             // Task changed with high confidence: switch model and update session
             rotatedModels = orderModelsByChoice(models, smartResult);
             log.info("COMBO", `smart-router [smart-switch] task changed → switched from ${activeStickyModel} to ${newChoice} (confidence: ${conf} >= ${switchThreshold})`);
-            if (sessionId && !smartResult?.downshifted) {
-              setStickyComboModel(comboName, sessionId, newChoice);
+            if (stickySessionId && !smartResult?.downshifted) {
+              setStickyComboModel(comboName, stickySessionId, newChoice);
               activeStickyModel = newChoice;
             }
           } else {
@@ -609,8 +628,8 @@ export async function handleComboChat({
           } else {
             rotatedModels = orderModelsByChoice(models, smartResult);
             log.info("COMBO", `smart-router selected ${smartResult.choice} (confidence: ${conf ?? "N/A"})`);
-            if (!isPerTurn && sessionId && !smartResult?.downshifted) {
-              setStickyComboModel(comboName, sessionId, smartResult.choice);
+            if (!isPerTurn && stickySessionId && !smartResult?.downshifted) {
+              setStickyComboModel(comboName, stickySessionId, smartResult.choice);
               activeStickyModel = smartResult.choice;
             }
           }
@@ -640,8 +659,11 @@ export async function handleComboChat({
 
   const upshiftState = sessionId ? getGearboxUpshiftState(sessionId) : null;
   const sideChannel = detectSideChannelDownshift(body, headers);
-  const explicitGear = gearMarker || headers?.get?.("x-9r-gear") || headers?.["x-9r-gear"] || headers?.["X-9R-Gear"] || null;
-  if (gearboxAuto || explicitGear || sideChannel.downshifted || (upshiftState && upshiftState.upshiftSteps > 0)) {
+  const explicitGear = gearMarker || (headers && typeof headers.get === "function"
+    ? headers.get("x-9r-gear")
+    : Object.entries(headers || {}).find(([k]) => k.toLowerCase() === "x-9r-gear")?.[1]) || null;
+  const explicitPhase = Boolean(phaseInfo?.reason?.startsWith("header:x-9r-phase="));
+  if (gearboxAuto || explicitGear || sideChannel.downshifted || explicitPhase || (upshiftState && upshiftState.upshiftSteps > 0)) {
     const gravity = classifyTaskGravity({ body, headers, modelMarker: gearMarker, sessionId });
     rotatedModels = selectGearboxModels({
       models: rotatedModels,
@@ -665,7 +687,7 @@ export async function handleComboChat({
       signal: clientSignal,
       dispatchCandidate: (m, sig) => {
         racedModels.push(m);
-        return handleSingleModel(body, m, { signal: sig });
+        return handleSingleModel(structuredClone(body), m, { signal: sig });
       },
       isSuccessResponse: (res) => Boolean(res?.ok),
     });
@@ -675,10 +697,16 @@ export async function handleComboChat({
       let racePeeked = race.peeked ? { ...race.peeked, response: race.response } : null;
       if (!racePeeked) {
         try {
-          racePeeked = await peekComboResponse(race.response, log);
+          racePeeked = await peekComboResponse(race.response, log, clientSignal);
         } catch {
           racePeeked = null;
         }
+      }
+      if (racePeeked?.aborted) {
+        return new Response(JSON.stringify({ error: { message: "Request aborted" } }), {
+          status: 499,
+          headers: { "Content-Type": "application/json" },
+        });
       }
       if (!racePeeked) {
         const contentType = race.response.headers?.get?.("content-type") || "";
@@ -736,9 +764,10 @@ export async function handleComboChat({
           }
           return failRes;
         }
+        const isLocalConcurrency = failRes.headers?.get?.("x-9r-local-concurrency") === "1";
         const { provider } = parseModel(failModel);
         const { shouldFallback, requestScoped } = checkFallbackError(failRes.status, errText, 0, provider);
-        if (!isBudgetDenied && (failRes.status >= 500 || failRes.status === 429 || failRes.status === 408 || failRes.status === 0 || (shouldFallback && failRes.status !== 400 && failRes.status !== 401 && failRes.status !== 403))) {
+        if (!isBudgetDenied && !isLocalConcurrency && (failRes.status >= 500 || failRes.status === 429 || failRes.status === 408 || failRes.status === 0 || (shouldFallback && failRes.status !== 400 && failRes.status !== 401 && failRes.status !== 403))) {
           recordComboModelFailure(failModel);
         }
         if (!shouldFallback && !requestScoped && !nonFallbackRes) {
@@ -777,8 +806,16 @@ export async function handleComboChat({
   let earliestRetryAfter = null;
   let lastStatus = null;
   let requestScopedResult = null;
+  let lastRetryAfterHeader = null;
+  let sawLocalConcurrency = false;
 
   for (let i = 0; i < candidateModels.length; i++) {
+    if (clientSignal?.aborted) {
+      return new Response(JSON.stringify({ error: { message: "Request aborted" } }), {
+        status: 499,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     const modelStr = candidateModels[i];
     const isLastCandidate = i === candidateModels.length - 1;
     const gate = checkComboModelCircuit(modelStr);
@@ -790,43 +827,48 @@ export async function handleComboChat({
     log.info("COMBO", `Trying model ${i + 1}/${candidateModels.length}: ${modelStr}`);
 
     try {
+      const candidateBody = structuredClone(body);
       const result = clientSignal
-        ? await handleSingleModel(body, modelStr, { signal: clientSignal })
-        : await handleSingleModel(body, modelStr);
+        ? await handleSingleModel(candidateBody, modelStr, { signal: clientSignal })
+        : await handleSingleModel(candidateBody, modelStr);
 
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
       // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
       // otherwise be delivered as a successful empty answer with no failover.
       // Peek the stream for real content before committing to this candidate.
       if (result.ok) {
+        const isLastModel = i === candidateModels.length - 1;
         let peeked = null;
-        try {
-          peeked = await peekComboResponse(result, log);
-        } catch (peekErr) {
-          // peekStreamForContent is written not to throw; if reconstruction/Response
-          // construction ever does, result.body is already locked by getReader() and can no
-          // longer be streamed. Returning `result` would hand the client a locked, unreadable
-          // body. Degrade to a clean, valid (empty) SSE stream instead.
-          log.warn("COMBO", `empty-peek error on ${modelStr}, returning empty SSE: ${peekErr?.message || peekErr}`);
-          return new Response("data: [DONE]\n\n", {
-            status: 200,
-            headers: { "Content-Type": "text/event-stream" },
-          });
+        if (!isLastModel) {
+          try {
+            peeked = await peekComboResponse(result, log, clientSignal);
+          } catch (peekErr) {
+            result.body?.cancel?.().catch(() => {});
+            log.warn("COMBO", `empty-peek error on ${modelStr}, returning empty SSE: ${peekErr?.message || peekErr}`);
+            return new Response("data: [DONE]\n\n", {
+              status: 200,
+              headers: { "Content-Type": "text/event-stream" },
+            });
+          }
+          if (peeked?.aborted) {
+            return new Response(JSON.stringify({ error: { message: "Request aborted" } }), {
+              status: 499,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
         }
 
         if (!peeked) {
-          // Non-streaming (or non-SSE) response — not this peek's job. The zero-content
-          // JSON check still applies on a non-final seat.
-          const isLastModel = i === candidateModels.length - 1;
           if (!isLastModel) {
             const contentType = result.headers?.get?.("content-type") || "";
             if (contentType.includes("application/json")) {
               try {
                 const peekBody = await result.clone().json();
                 if (isZeroContentResponse(peekBody)) {
+                  result.body?.cancel?.().catch(() => {});
                   log.warn("COMBO", `Model ${modelStr} returned HTTP 200 with zero usable content, falling back to next model`);
-                  if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
-                    clearStickyComboSession(comboName, sessionId);
+                  if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
+                    clearStickyComboSession(comboName, stickySessionId);
                   }
                   lastError = "Zero usable content";
                   lastStatus = 200;
@@ -878,8 +920,8 @@ export async function handleComboChat({
         if (sessionId && i === 0) {
           recordGearboxOutcome({ sessionId, success: false, emptyOutput: true, errorType: reasonLabel });
         }
-        if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
-          clearStickyComboSession(comboName, sessionId);
+        if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
+          clearStickyComboSession(comboName, stickySessionId);
         }
         // Drain/close the discarded stream in the background so its usage logging still runs.
         peeked.response.body?.cancel?.().catch(() => {});
@@ -889,8 +931,8 @@ export async function handleComboChat({
       }
 
       // If the model that failed was the session-sticky model, clear it so next turns re-evaluate
-      if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
-        clearStickyComboSession(comboName, sessionId);
+      if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
+        clearStickyComboSession(comboName, stickySessionId);
       }
 
       // Extract error info from response
@@ -915,19 +957,34 @@ export async function handleComboChat({
       }
 
       const isBudgetDenied = result.headers?.get?.("x-9r-budget-denied") === "1";
+      const isLocalConcurrency = result.headers?.get?.("x-9r-local-concurrency") === "1";
       if (isBudgetDenied && result.status === 503) {
         return result;
+      }
+      if (isLocalConcurrency) {
+        const retryAfterHdr = result.headers?.get?.("retry-after");
+        if (retryAfterHdr && !lastRetryAfterHeader) lastRetryAfterHeader = retryAfterHdr;
+        sawLocalConcurrency = true;
+      }
+
+      if (result.status === 499 || clientSignal?.aborted) {
+        return result.status === 499
+          ? result
+          : new Response(JSON.stringify({ error: { message: "Request aborted" } }), {
+              status: 499,
+              headers: { "Content-Type": "application/json" },
+            });
       }
 
       const { provider } = parseModel(modelStr);
       const { shouldFallback, cooldownMs, requestScoped } = checkFallbackError(result.status, errorText, 0, provider);
 
       const isClientAuthOrBadRequest = result.status === 400 || result.status === 401 || result.status === 403;
-      const isUpstreamOutage = !isBudgetDenied && (result.status >= 500 || result.status === 429 || result.status === 408 || result.status === 0 || (!isClientAuthOrBadRequest && shouldFallback));
+      const isUpstreamOutage = !isBudgetDenied && !isLocalConcurrency && (result.status >= 500 || result.status === 429 || result.status === 408 || result.status === 0 || (!isClientAuthOrBadRequest && shouldFallback));
       if (isUpstreamOutage) {
         recordComboModelFailure(modelStr);
         circuitSettled = true;
-      } else if (probeAcquired && result.status > 0 && result.status < 500) {
+      } else if (probeAcquired && result.status > 0 && result.status < 500 && !isLocalConcurrency && !isBudgetDenied && result.status !== 408 && result.status !== 429 && result.status !== 499) {
         recordComboModelSuccess(modelStr);
         circuitSettled = true;
       }
@@ -969,10 +1026,16 @@ export async function handleComboChat({
       }
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
     } catch (error) {
+      if (clientSignal?.aborted || error?.name === "AbortError") {
+        return new Response(JSON.stringify({ error: { message: "Request aborted" } }), {
+          status: 499,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       recordComboModelFailure(modelStr);
       circuitSettled = true;
-      if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
-        clearStickyComboSession(comboName, sessionId);
+      if (comboStrategy === "smart" && stickySessionId && modelStr === activeStickyModel) {
+        clearStickyComboSession(comboName, stickySessionId);
       }
       lastError = error.message || String(error);
       if (!lastStatus) lastStatus = 500;
@@ -1012,9 +1075,12 @@ export async function handleComboChat({
   }
 
   log.warn("COMBO", `All models failed | ${msg}`);
+  const finalHeaders = { "Content-Type": "application/json" };
+  if (lastRetryAfterHeader) finalHeaders["Retry-After"] = lastRetryAfterHeader;
+  if (sawLocalConcurrency && status === 429) finalHeaders["x-9r-local-concurrency"] = "1";
   return new Response(
     JSON.stringify({ error: { message: msg } }),
-    { status, headers: { "Content-Type": "application/json" } }
+    { status, headers: finalHeaders }
   );
   };
 
@@ -1127,23 +1193,16 @@ const FUSION_DEFAULTS = {
   panelHardTimeoutMs: 90000, // absolute cap so one hung model can't stall forever
 };
 
-// Resolve a Response (or {__error}) within ms; the loser keeps running but is ignored.
 function withTimeout(promise, ms) {
   return new Promise((resolve) => {
     const t = setTimeout(() => resolve({ __timeout: true }), ms);
+    t.unref?.();
     Promise.resolve(promise)
       .then((v) => { clearTimeout(t); resolve(v); })
       .catch((e) => { clearTimeout(t); resolve({ __error: e }); });
   });
 }
 
-/**
- * Collect panel responses with quorum-grace: as soon as `minPanel` calls succeed,
- * start a short grace timer for the rest, then proceed with whatever arrived. This
- * caps the straggler penalty (the slowest model otherwise dominates wall time) while
- * still preferring a full panel when everyone is fast. Bounded by a hard timeout.
- * Returns a sparse array aligned to `calls` (undefined = not yet / dropped).
- */
 function collectPanel(calls, { minPanel, stragglerGraceMs, panelHardTimeoutMs }) {
   return new Promise((resolve) => {
     const out = new Array(calls.length);
@@ -1159,15 +1218,20 @@ function collectPanel(calls, { minPanel, stragglerGraceMs, panelHardTimeoutMs })
       resolve(out);
     };
     const hardTimer = setTimeout(finish, panelHardTimeoutMs);
+    hardTimer.unref?.();
     calls.forEach((p, i) => {
       Promise.resolve(p)
         .then((v) => { out[i] = v; })
         .catch((e) => { out[i] = { __error: e }; })
         .finally(() => {
+          if (finished) return;
           settled++;
           if (out[i] && out[i].ok) ok++;
           if (settled === calls.length) return finish();
-          if (ok >= minPanel && !graceTimer) graceTimer = setTimeout(finish, stragglerGraceMs);
+          if (ok >= minPanel && !graceTimer) {
+            graceTimer = setTimeout(finish, stragglerGraceMs);
+            graceTimer.unref?.();
+          }
         });
     });
   });
@@ -1230,21 +1294,33 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
   }
 
   const t0 = Date.now();
-  const calls = panel.map((m) => withTimeout(handleSingleModel(panelBody, m, true), cfg.panelHardTimeoutMs));
-  const settled = await collectPanel(calls, { ...cfg, minPanel });
+  const calls = panel.map((m) => {
+    const rawPromise = Promise.resolve(handleSingleModel(panelBody, m, true));
+    return {
+      rawPromise,
+      timed: withTimeout(rawPromise, cfg.panelHardTimeoutMs),
+    };
+  });
+  const settled = await collectPanel(calls.map((c) => c.timed), { ...cfg, minPanel });
   log.info("FUSION", `fan-out collected in ${Date.now() - t0}ms`);
 
-  // 2. Collect successful answers.
   const answers = [];
   for (let i = 0; i < settled.length; i++) {
     const res = settled[i];
     const model = panel[i];
-    if (!res) { log.warn("FUSION", `Panel ${model} dropped (straggler/timeout)`); continue; }
-    if (res.__timeout) { log.warn("FUSION", `Panel ${model} timed out`); continue; }
+    if (!res || res.__timeout) {
+      calls[i].rawPromise.then((lateRes) => lateRes?.body?.cancel?.().catch(() => {})).catch(() => {});
+      log.warn("FUSION", !res ? `Panel ${model} dropped (straggler/timeout)` : `Panel ${model} timed out`);
+      continue;
+    }
     if (res.__error) { log.warn("FUSION", `Panel ${model} threw`, { error: res.__error?.message || String(res.__error) }); continue; }
-    if (!res.ok) { log.warn("FUSION", `Panel ${model} failed`, { status: res.status }); continue; }
+    if (!res.ok) {
+      res.body?.cancel?.().catch(() => {});
+      log.warn("FUSION", `Panel ${model} failed`, { status: res.status });
+      continue;
+    }
     try {
-      const json = await res.clone().json();
+      const json = await res.json();
       const text = extractPanelText(json);
       if (text) {
         answers.push({ model, text });

@@ -25,15 +25,25 @@ export async function createBunSqliteAdapter(filePath) {
   }, CHECKPOINT_INTERVAL_MS);
   if (typeof checkpointTimer.unref === "function") checkpointTimer.unref();
 
+  let closed = false;
   function gracefulClose() {
+    if (closed) return;
+    closed = true;
+    clearInterval(checkpointTimer);
+    process.off("beforeExit", onBeforeExit);
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
     try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {}
     try { stmtCache.clear(); } catch {}
     try { db.close(); } catch {}
   }
-  const onShutdown = () => gracefulClose();
-  process.once("beforeExit", onShutdown);
-  process.once("SIGINT", () => { onShutdown(); process.exit(0); });
-  process.once("SIGTERM", () => { onShutdown(); process.exit(0); });
+
+  const onBeforeExit = () => gracefulClose();
+  const onSigint = () => gracefulClose();
+  const onSigterm = () => gracefulClose();
+  process.once("beforeExit", onBeforeExit);
+  process.once("SIGINT", onSigint);
+  process.once("SIGTERM", onSigterm);
 
   return {
     driver: "bun:sqlite",
@@ -49,13 +59,11 @@ export async function createBunSqliteAdapter(filePath) {
     },
     exec(sql) { return db.exec(sql); },
     transaction(fn) {
-      // bun:sqlite has db.transaction() API (similar to better-sqlite3)
       const tx = db.transaction(fn);
-      return tx();
+      return tx.immediate();
     },
     checkpoint() { try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch {} },
     close() {
-      clearInterval(checkpointTimer);
       gracefulClose();
     },
     raw: db,

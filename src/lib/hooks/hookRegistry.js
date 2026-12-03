@@ -119,7 +119,7 @@ function classifyCategory(command) {
   return "automation";
 }
 
-function buildHookRecord({ source, profile, event, matcher, entry, enabled }) {
+function buildHookRecord({ source, profile, event, matcher, entry, enabled, dryRun = false }) {
   const command = typeof entry?.command === "string" ? entry.command : "";
   const id = computeHookId(source, profile, event, matcher, command);
   const groupKey = (source === "antigravity" || source === "hermes") && profile
@@ -142,6 +142,7 @@ function buildHookRecord({ source, profile, event, matcher, entry, enabled }) {
     commandPreview: sanitizeCommandPreview(command),
     timeout,
     enabled,
+    dryRun: Boolean(dryRun),
     category: classifyCategory(command),
     scriptExists,
     toggleable: source !== "hermes",
@@ -221,6 +222,14 @@ function readDisabledStore(disabledStorePath) {
   return [];
 }
 
+function readDryRunIds(disabledStorePath) {
+  const res = readJsonFileSafe(disabledStorePath);
+  if (!res.exists || !res.data || typeof res.data !== "object" || Array.isArray(res.data)) return [];
+  return Array.isArray(res.data.dryRunIds)
+    ? res.data.dryRunIds.filter((id) => typeof id === "string" && id.trim().length > 0)
+    : [];
+}
+
 function sortHooks(hooks) {
   return hooks.sort((a, b) => {
     if (a.groupKey !== b.groupKey) return a.groupKey < b.groupKey ? -1 : 1;
@@ -237,6 +246,7 @@ function computeSummary(hooks) {
   let securityEnabled = 0;
   let missingTimeout = 0;
   let missingScript = 0;
+  let dryRun = 0;
 
   for (const h of hooks) {
     if (h.enabled) {
@@ -245,6 +255,7 @@ function computeSummary(hooks) {
     } else {
       disabled += 1;
     }
+    if (h.dryRun) dryRun += 1;
     if (h.timeout === null) missingTimeout += 1;
     if (h.scriptExists === false) missingScript += 1;
   }
@@ -256,6 +267,7 @@ function computeSummary(hooks) {
     securityEnabled,
     missingTimeout,
     missingScript,
+    dryRun,
   };
 }
 
@@ -396,7 +408,10 @@ export function listAllHooks() {
     }
   }
 
-  const hooks = sortHooks(Array.from(byId.values()));
+  const dryRunSet = new Set(readDryRunIds(paths.disabledStore));
+  const hooks = sortHooks(
+    Array.from(byId.values()).map((h) => ({ ...h, dryRun: h.toggleable !== false && dryRunSet.has(h.id) }))
+  );
   const result = { hooks, summary: computeSummary(hooks) };
   hooksCache.set(cacheKey, { ts: now, value: result });
   return result;
@@ -653,10 +668,61 @@ export function setHooksEnabled(ids, enabled) {
       writeJsonAtomic(paths[source], targetStates[source].data, targetStates[source].mode);
     }
     if (disabledDirty) {
-      writeJsonAtomic(paths.disabledStore, { version: 1, hooks: disabledList }, 0o600);
+      const existingDryRunIds = readDryRunIds(paths.disabledStore);
+      writeJsonAtomic(paths.disabledStore, { version: 1, hooks: disabledList, dryRunIds: existingDryRunIds }, 0o600);
     }
     hooksCache.delete(getHooksCacheKey(paths));
 
     return { updated, notFound };
   });
+}
+
+export function setHooksDryRun(ids, dryRun) {
+  return enqueueWrite(() => {
+    const paths = getTargetPaths();
+    const disabledList = readDisabledStore(paths.disabledStore).filter(
+      (item) => item && typeof item === "object" && typeof item.id === "string"
+    );
+    const dryRunSet = new Set(readDryRunIds(paths.disabledStore));
+    const currentHooks = listAllHooks().hooks;
+    const hookMap = new Map(currentHooks.map((h) => [h.id, h]));
+
+    const updated = [];
+    const notFound = [];
+    for (const id of ids) {
+      const hook = hookMap.get(id);
+      if (!hook || hook.toggleable === false) {
+        notFound.push(id);
+        continue;
+      }
+      if (dryRun) {
+        dryRunSet.add(id);
+      } else {
+        dryRunSet.delete(id);
+      }
+      updated.push({ ...hook, dryRun: Boolean(dryRun) });
+    }
+
+    if (updated.length > 0) {
+      writeJsonAtomic(
+        paths.disabledStore,
+        { version: 1, hooks: disabledList, dryRunIds: [...dryRunSet].sort() },
+        0o600
+      );
+      hooksCache.delete(getHooksCacheKey(paths));
+    }
+
+    return { updated, notFound };
+  });
+}
+
+export async function getRecentHookAuditEvents(limit = 20) {
+  try {
+    const { listAudit } = await import("@/lib/agents/agentBoard.js");
+    const safeLimit = Math.min(50, Math.max(1, Number(limit) || 20));
+    const rows = await listAudit({ limit: safeLimit });
+    return Array.isArray(rows) ? rows : [];
+  } catch {
+    return [];
+  }
 }

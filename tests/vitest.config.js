@@ -1,21 +1,22 @@
+import os from "node:os";
 import { defineConfig } from "vitest/config";
 import { resolve } from "path";
 import { fileURLToPath } from "url";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
+const envWorkers = Number.parseInt(process.env.VITEST_MAX_WORKERS || "", 10);
+const maxWorkers = Number.isFinite(envWorkers) && envWorkers > 0
+  ? envWorkers
+  : Math.max(1, Math.min(4, Math.floor((os.cpus().length || 2) / 2)));
 
 export default defineConfig({
   test: {
     environment: "node",
     globals: true,
     include: ["**/*.test.js"],
-    // Don't scan into git worktrees nested under .claude/ — they carry their
-    // own copies of the test files but lack an installed node_modules (open-sse,
-    // etc.), which makes provider imports fail during collection.
     exclude: ["**/node_modules/**", "**/.claude/**", "**/dist/**"],
-    // Allow many it.concurrent cases (real provider smoke runs ~50 providers in parallel)
     maxConcurrency: 60,
-    // Suppress noisy console output from handlers under test
+    maxWorkers,
     silent: false,
   },
   resolve: {

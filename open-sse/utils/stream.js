@@ -4,7 +4,15 @@ import { PROVIDERS } from "../config/providers.js";
 import { liftReasoningAliases } from "../translator/concerns/reasoning.js";
 import { trackPendingRequest, appendRequestLog } from "@/lib/usageDb.js";
 import { extractUsage, mergeUsage, hasValidUsage, estimateUsage, logUsage, addBufferToUsage, filterUsageForFormat, COLORS } from "./usageTracking.js";
-import { parseSSELine, hasValuableContent, fixInvalidId, formatSSE, ensureStreamToolCallIds } from "./streamHelpers.js";
+import {
+  parseSSELine,
+  hasValuableContent,
+  fixInvalidId,
+  formatSSE,
+  ensureStreamToolCallIds,
+  findTruncatedToolNames,
+  buildToolTruncationErrorBytes,
+} from "./streamHelpers.js";
 import { restoreToolNames } from "./opencodeFingerprint.js";
 import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatIncompleteOpenAIResponsesStreamFailure } from "./responsesStreamHelpers.js";
 import { dbg, isDebugEnabled } from "./debugLog.js";
@@ -69,6 +77,7 @@ export function createSSEStream(options = {}) {
   // client as-is: strict OpenAI-compatible SDKs abort the turn on a
   // tool_call without a string id (#4992).
   const seenToolCallIds = new Map();
+  const passthroughToolCalls = new Map();
 
   // Per-stream decoder with stream:true to correctly handle multi-byte chars split across chunks
   const decoder = new TextDecoder("utf-8", { fatal: false });
@@ -271,6 +280,18 @@ export function createSSEStream(options = {}) {
                 accumulatedThinking += reasoning;
               }
 
+              if (Array.isArray(delta?.tool_calls)) {
+                for (const tc of delta.tool_calls) {
+                  const tcIdx = tc.index ?? 0;
+                  const existing = passthroughToolCalls.get(tcIdx) || { name: "", arguments: "" };
+                  if (tc.function?.name) existing.name = tc.function.name;
+                  if (typeof tc.function?.arguments === "string") {
+                    existing.arguments += tc.function.arguments;
+                  }
+                  passthroughToolCalls.set(tcIdx, existing);
+                }
+              }
+
               const extracted = extractUsage(parsed);
               if (extracted) {
                 usage = mergeUsage(usage, extracted);
@@ -279,6 +300,21 @@ export function createSSEStream(options = {}) {
               responsesTerminal = isOpenAIResponsesTerminalEvent(currentOpenAIResponsesEvent, parsed);
 
               const isFinishChunk = parsed.choices?.[0]?.finish_reason;
+              if (isFinishChunk) {
+                if (isFinishChunk === "length" || isFinishChunk === "max_tokens") {
+                  const truncatedTools = findTruncatedToolNames([...passthroughToolCalls.values()]);
+                  if (truncatedTools.length > 0) {
+                    const errBytes = buildToolTruncationErrorBytes(truncatedTools, FORMATS.OPENAI);
+                    reqLogger?.appendConvertedChunk?.(new TextDecoder().decode(errBytes));
+                    controller.enqueue(errBytes);
+                    passthroughToolCalls.clear();
+                    streamDoneSent = true;
+                    finalizeStream();
+                    continue;
+                  }
+                }
+                passthroughToolCalls.clear();
+              }
               if (isFinishChunk && !hasValidUsage(parsed.usage)) {
                 const estimated = estimateUsage(body, totalContentLength, FORMATS.OPENAI);
                 parsed.usage = filterUsageForFormat(estimated, FORMATS.OPENAI);
@@ -437,6 +473,15 @@ export function createSSEStream(options = {}) {
             if (!hasValuableContent(item, sourceFormat)) {
               continue; // Skip this empty chunk
             }
+            if (item?.error?.code === "tool_call_truncated") {
+              const errBytes = buildToolTruncationErrorBytes(item.error.tools || [], sourceFormat);
+              reqLogger?.appendConvertedChunk?.(new TextDecoder().decode(errBytes));
+              controller.enqueue(errBytes);
+              sseEmittedCount++;
+              streamDoneSent = true;
+              openAIResponsesTerminalSeen = true;
+              continue;
+            }
 
             // Inject estimated usage if finish chunk has no valid usage
             const isFinishChunk = item.type === "message_delta" || item.choices?.[0]?.finish_reason;
@@ -486,12 +531,34 @@ export function createSSEStream(options = {}) {
           const tail = buffer.trim();
           const tailIsDone = tail.startsWith("data:") && tail.slice(5).trim() === "[DONE]";
           if (!tailIsDone && buffer) {
+            const tailParsed = parseSSELine(tail, FORMATS.OPENAI);
+            if (Array.isArray(tailParsed?.choices?.[0]?.delta?.tool_calls)) {
+              for (const tc of tailParsed.choices[0].delta.tool_calls) {
+                const tcIdx = tc.index ?? 0;
+                const existing = passthroughToolCalls.get(tcIdx) || { name: "", arguments: "" };
+                if (tc.function?.name) existing.name = tc.function.name;
+                if (typeof tc.function?.arguments === "string") {
+                  existing.arguments += tc.function.arguments;
+                }
+                passthroughToolCalls.set(tcIdx, existing);
+              }
+            }
             let output = buffer;
             if (buffer.startsWith("data:") && !buffer.startsWith("data: ")) {
               output = "data: " + buffer.slice(5);
             }
             reqLogger?.appendConvertedChunk?.(output);
             controller.enqueue(sharedEncoder.encode(output));
+          }
+
+          if (!streamDoneSent && passthroughToolCalls.size > 0) {
+            const truncatedTools = findTruncatedToolNames([...passthroughToolCalls.values()]);
+            if (truncatedTools.length > 0) {
+              const errBytes = buildToolTruncationErrorBytes(truncatedTools, FORMATS.OPENAI);
+              reqLogger?.appendConvertedChunk?.(new TextDecoder().decode(errBytes));
+              controller.enqueue(errBytes);
+              streamDoneSent = true;
+            }
           }
 
           // IMPORTANT: In passthrough mode we still must terminate the SSE stream.
@@ -538,6 +605,14 @@ export function createSSEStream(options = {}) {
             if (translated?.length > 0) {
               for (const item of translated) {
                 if (item === null || item === undefined) continue;
+                if (item?.error?.code === "tool_call_truncated") {
+                  const errBytes = buildToolTruncationErrorBytes(item.error.tools || [], sourceFormat);
+                  reqLogger?.appendConvertedChunk?.(new TextDecoder().decode(errBytes));
+                  controller.enqueue(errBytes);
+                  streamDoneSent = true;
+                  openAIResponsesTerminalSeen = true;
+                  continue;
+                }
                 const output = formatSSE(item, sourceFormat);
                 reqLogger?.appendConvertedChunk?.(output);
                 controller.enqueue(sharedEncoder.encode(output));
@@ -558,9 +633,51 @@ export function createSSEStream(options = {}) {
         if (flushed?.length > 0) {
           for (const item of flushed) {
             if (item === null || item === undefined) continue;
+            if (item?.error?.code === "tool_call_truncated") {
+              const errBytes = buildToolTruncationErrorBytes(item.error.tools || [], sourceFormat);
+              reqLogger?.appendConvertedChunk?.(new TextDecoder().decode(errBytes));
+              controller.enqueue(errBytes);
+              streamDoneSent = true;
+              openAIResponsesTerminalSeen = true;
+              continue;
+            }
             const output = formatSSE(item, sourceFormat);
             reqLogger?.appendConvertedChunk?.(output);
             controller.enqueue(sharedEncoder.encode(output));
+          }
+        }
+
+        if (!state?.finishReason && !streamDoneSent) {
+          const pendingEntries = [];
+          if (state?.toolCalls instanceof Map) {
+            for (const [idx, info] of state.toolCalls.entries()) {
+              const rawArgs = state.toolArgBuffers?.get(idx) ?? info?.function?.arguments ?? "";
+              pendingEntries.push({ name: info?.function?.name || info?.name || "tool", arguments: rawArgs });
+            }
+          }
+          if (state?.funcArgsBuf && typeof state.funcArgsBuf === "object") {
+            for (const [idx, rawArgs] of Object.entries(state.funcArgsBuf)) {
+              pendingEntries.push({ name: state.funcNames?.[idx] || "tool", arguments: rawArgs });
+            }
+          }
+          if (state?.respToolArgsBuf instanceof Map) {
+            for (const [idx, rawArgs] of state.respToolArgsBuf.entries()) {
+              pendingEntries.push({ name: state.respToolNames?.get(idx) || "tool", arguments: rawArgs });
+            }
+          }
+          if (state?._toolCallAccum && typeof state._toolCallAccum === "object") {
+            for (const accum of Object.values(state._toolCallAccum)) {
+              if (!accum) continue;
+              pendingEntries.push({ name: accum.name || "tool", arguments: accum.arguments || "" });
+            }
+          }
+          const truncatedTools = findTruncatedToolNames(pendingEntries);
+          if (truncatedTools.length > 0) {
+            const errBytes = buildToolTruncationErrorBytes(truncatedTools, sourceFormat);
+            reqLogger?.appendConvertedChunk?.(new TextDecoder().decode(errBytes));
+            controller.enqueue(errBytes);
+            streamDoneSent = true;
+            openAIResponsesTerminalSeen = true;
           }
         }
 

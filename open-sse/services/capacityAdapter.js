@@ -284,19 +284,25 @@ function fitBridgeToBudget(summary, maxChars) {
 }
 
 function hasAssistantToolCalls(msg) {
-  if (!msg || (msg.role !== "assistant" && msg.role !== "model")) return false;
+  if (!msg) return false;
+  if (msg.type === "function_call") return true;
+  if (msg.role !== "assistant" && msg.role !== "model") return false;
   if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) return true;
-  if (Array.isArray(msg.content) && msg.content.some((b) => b?.type === "tool_use")) return true;
+  if (Array.isArray(msg.content) && msg.content.some((b) => b?.type === "tool_use" || b?.type === "function_call")) return true;
   if (Array.isArray(msg.parts) && msg.parts.some((p) => p?.functionCall)) return true;
   return false;
 }
 
 function isToolResponseTurn(msg) {
   if (!msg) return false;
-  if (msg.role === "tool") return true;
-  if (msg.role === "user" && Array.isArray(msg.content) && msg.content.some((b) => b?.type === "tool_result")) return true;
+  if (msg.role === "tool" || msg.type === "function_call_output") return true;
+  if (msg.role === "user" && Array.isArray(msg.content) && msg.content.some((b) => b?.type === "tool_result" || b?.type === "function_call_output")) return true;
   if (Array.isArray(msg.parts) && msg.parts.some((p) => p?.functionResponse)) return true;
   return false;
+}
+
+function isAssistantTurn(msg) {
+  return msg?.role === "assistant" || msg?.role === "model" || msg?.type === "function_call";
 }
 
 function popAtomicHeadTurn(head, contentOf) {
@@ -333,9 +339,8 @@ export function stripHistoryForContext(body, contextWindow, opts = {}) {
   const rest = arr.filter((m) => !isSystem(m?.role));
   if (rest.length === 0) return body;
 
-  const isAssistant = (r) => r === "assistant" || r === "model";
   let i = rest.length - 1;
-  while (i >= 0 && !isAssistant(rest[i]?.role)) i--;
+  while (i >= 0 && !isAssistantTurn(rest[i])) i--;
   let tail = rest.slice(i + 1);
   let older = rest.slice(0, i + 1);
   if (i >= 0 && tail.length > 0 && isToolResponseTurn(tail[0]) && hasAssistantToolCalls(rest[i])) {
@@ -344,7 +349,7 @@ export function stripHistoryForContext(body, contextWindow, opts = {}) {
   }
   if (older.length === 0) return body;
 
-  const contentOf = (m) => m.content ?? m.parts;
+  const contentOf = (m) => m.content ?? m.parts ?? m.output ?? m.arguments;
   const budgetChars = (contextWindow || 200000) * 0.8 * CHARS_PER_TOKEN;
 
   let headEnd = Math.min(HEAD_KEEP, older.length);

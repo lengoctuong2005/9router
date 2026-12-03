@@ -175,7 +175,12 @@ function getOrSpawn(name) {
   if (!plugin) throw new Error(`Unknown local plugin: ${name}`);
 
   const env = buildSafeMcpEnv(process.env, plugin.allowedEnv, plugin.env);
-  const proc = spawn(plugin.command, plugin.args, { stdio: ["pipe", "pipe", "pipe"], env });
+  const proc = spawn(plugin.command, plugin.args, {
+    stdio: ["pipe", "pipe", "pipe"],
+    env,
+    detached: process.platform !== "win32",
+    windowsHide: true,
+  });
   entry = { proc, sessions: new Map(), buffer: "" };
   store.set(name, entry);
 
@@ -210,13 +215,25 @@ function registerSession(name, sendFn) {
   return sid;
 }
 
+function killBridgeProc(proc, signal = "SIGTERM") {
+  if (!proc) return;
+  if (process.platform !== "win32" && Number.isInteger(proc.pid) && proc.pid > 1) {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch {}
+  }
+  try {
+    proc.kill(signal);
+  } catch {}
+}
+
 function unregisterSession(name, sid) {
   const entry = getStore().get(name);
   if (!entry) return;
   entry.sessions.delete(sid);
-  // No sessions left → kill child to avoid idle orphan process leak.
   if (entry.sessions.size === 0) {
-    try { entry.proc.kill(); } catch { /* ignore */ }
+    killBridgeProc(entry.proc);
     getStore().delete(name);
   }
 }
@@ -259,14 +276,14 @@ function killAllBridges(reason) {
         if (process.env.NINEROUTER_REQUIRE_WORKERS === "1") throw err;
         const store = getStore();
         for (const [name, entry] of store) {
-          try { entry.proc.kill(); } catch { /* ignore */ }
+          killBridgeProc(entry.proc);
           store.delete(name);
         }
       });
   }
   const store = getStore();
   for (const [name, entry] of store) {
-    try { entry.proc.kill(); } catch { /* ignore */ }
+    killBridgeProc(entry.proc);
     store.delete(name);
   }
   return Promise.resolve();

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   getRefreshLeadMs,
   isUnrecoverableRefreshError,
@@ -9,6 +10,7 @@ import { PROVIDER_OAUTH } from "../providers/index.js";
 export const CODEX_MAX_REFRESH_AGE_MS = PROVIDER_OAUTH["codex"]?.maxRefreshAgeMs;
 
 const refreshLocks = new Map();
+const activeRefreshLockKeys = new AsyncLocalStorage();
 
 function parseTimeMs(value) {
   if (value === undefined || value === null || value === "") return null;
@@ -133,14 +135,21 @@ function getRefreshLockKey(provider, credentials) {
 
 export async function withCredentialRefreshLock(provider, credentials, refreshFn) {
   const key = getRefreshLockKey(provider, credentials);
+  const heldKeys = activeRefreshLockKeys.getStore();
+  if (heldKeys?.has(key)) {
+    return refreshFn();
+  }
   const existing = refreshLocks.get(key);
   if (existing) return existing;
 
-  const pending = Promise.resolve()
-    .then(refreshFn)
-    .finally(() => {
+  const nextHeld = new Set(heldKeys || []);
+  nextHeld.add(key);
+
+  const pending = activeRefreshLockKeys.run(nextHeld, () => Promise.resolve().then(refreshFn)).finally(() => {
+    if (refreshLocks.get(key) === pending) {
       refreshLocks.delete(key);
-    });
+    }
+  });
 
   refreshLocks.set(key, pending);
   return pending;

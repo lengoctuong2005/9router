@@ -41,14 +41,9 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
       if (disconnected) return;
       disconnected = true;
 
-      // Debug-only: Responses API has no [DONE] sentinel, so codex/droid close the
-      // socket on every completed request. "📊 done" is the authoritative outcome line.
       dbg("CTRL", `${provider}/${model} | disconnect=${reason} | dur=${Date.now() - startTime}ms`);
 
-      // Delay abort to allow cleanup
-      abortTimeout = setTimeout(() => {
-        abortController.abort();
-      }, 500);
+      abortController.abort();
 
       onDisconnect?.({ reason, duration: Date.now() - startTime });
     },
@@ -76,6 +71,7 @@ export function createStreamController({ onDisconnect, onError, log, provider, m
 
       if (error.name === "AbortError") {
         logStream("⚡", "ABORTED");
+        onError?.(error);
         return;
       }
 
@@ -116,15 +112,46 @@ export function createDisconnectAwareStream(transformStream, streamController, o
 
   return new ReadableStream({
     async pull(controller) {
-      if (!streamController.isConnected()) {
+      if (!streamController.isConnected() || streamController.signal?.aborted) {
+        reader.cancel().catch(() => {});
+        writer.abort().catch(() => {});
         emitTerminal(controller);
         controller.close();
         return;
       }
 
       try {
-        const { done, value } = await reader.read();
+        const sig = streamController.signal;
+        let readRes;
+        if (sig) {
+          let onAbort = null;
+          const abortPromise = new Promise((resolve) => {
+            if (sig.aborted) {
+              resolve("__aborted__");
+              return;
+            }
+            onAbort = () => resolve("__aborted__");
+            sig.addEventListener("abort", onAbort, { once: true });
+          });
+          const pendingRead = reader.read();
+          try {
+            readRes = await Promise.race([pendingRead, abortPromise]);
+          } finally {
+            if (onAbort) sig.removeEventListener("abort", onAbort);
+          }
+          if (readRes === "__aborted__") {
+            pendingRead.catch(() => {});
+            reader.cancel().catch(() => {});
+            writer.abort().catch(() => {});
+            emitTerminal(controller);
+            try { controller.close(); } catch {}
+            return;
+          }
+        } else {
+          readRes = await reader.read();
+        }
 
+        const { done, value } = readRes;
         if (done) {
           streamController.handleComplete();
           controller.close();
@@ -170,8 +197,8 @@ export function createDisconnectAwareStream(transformStream, streamController, o
 
     cancel(reason) {
       streamController.handleDisconnect(reason || "cancelled");
-      reader.cancel();
-      writer.abort();
+      reader.cancel().catch(() => {});
+      writer.abort().catch(() => {});
     }
   });
 }
@@ -203,6 +230,17 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
   const clearStall = () => {
     if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
   };
+  const onSignalAbort = () => {
+    clearStall();
+    try { providerResponse.body?.cancel?.().catch(() => {}); } catch {}
+  };
+  const detachSignalAbort = () => {
+    streamController.signal?.removeEventListener?.("abort", onSignalAbort);
+  };
+  if (streamController.signal) {
+    if (streamController.signal.aborted) onSignalAbort();
+    else streamController.signal.addEventListener("abort", onSignalAbort, { once: true });
+  }
   const armStall = () => {
     clearStall();
     stallTimer = setTimeout(() => {
@@ -212,6 +250,7 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
       streamController.handleError?.(new Error("stream stall timeout"));
       streamController.abort?.();
     }, stallTimeoutMs);
+    stallTimer.unref?.();
   };
 
   // Wrap controller so every termination path clears the stall timer.
@@ -221,10 +260,10 @@ export function pipeWithDisconnect(providerResponse, transformStream, streamCont
     signal: streamController.signal,
     startTime: streamController.startTime,
     isConnected: () => streamController.isConnected(),
-    handleComplete: () => { dbg(tag, `complete | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); streamController.handleComplete(); },
-    handleError: (e) => { dbg(tag, `error: ${e?.message} | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); streamController.handleError(e); },
-    handleDisconnect: (r) => { dbg(tag, `disconnect: ${r} | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); streamController.handleDisconnect(r); },
-    abort: () => { clearStall(); streamController.abort(); }
+    handleComplete: () => { dbg(tag, `complete | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); detachSignalAbort(); streamController.handleComplete(); },
+    handleError: (e) => { dbg(tag, `error: ${e?.message} | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); detachSignalAbort(); streamController.handleError(e); },
+    handleDisconnect: (r) => { dbg(tag, `disconnect: ${r} | chunks=${chunkCount} | bytes=${totalBytes} | dur=${Date.now() - t0}ms`); clearStall(); detachSignalAbort(); streamController.handleDisconnect(r); },
+    abort: () => { clearStall(); detachSignalAbort(); streamController.abort(); }
   };
 
   armStall();

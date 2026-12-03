@@ -1,12 +1,16 @@
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, IsTerminal, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use agent_board_hook::file_ops::verify_syntax_fast;
+use agent_board_hook::http::request_api;
 use agent_board_hook::json::{self, JsonValue};
 
 const VERSION: &str = "9router-post-verifier 0.1.0";
@@ -63,6 +67,33 @@ fn extract_file_path(payload: &JsonValue, cli_arg: Option<&str>) -> Option<Strin
         return Some(p);
     }
     cli_arg.filter(|s| !s.is_empty()).map(|s| s.to_string())
+}
+
+fn extract_file_paths(payload: &JsonValue, cli_arg: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let ops = payload
+        .get("toolCall")
+        .and_then(|tc| tc.get("args"))
+        .and_then(|a| a.get("operations"))
+        .or_else(|| payload.get("tool_input").and_then(|ti| ti.get("operations")))
+        .or_else(|| payload.get("operations"))
+        .and_then(|v| v.as_array());
+    if let Some(arr) = ops {
+        for item in arr {
+            if let Some(p) = item.get("path").and_then(|v| v.as_str()) {
+                if !p.is_empty() && !out.iter().any(|x| x == p) {
+                    out.push(p.to_string());
+                }
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    if let Some(single) = extract_file_path(payload, cli_arg) {
+        out.push(single);
+    }
+    out
 }
 
 fn has_lone_utf16_surrogate(bytes: &[u8]) -> bool {
@@ -186,7 +217,11 @@ fn scan_secret_label(text: &str) -> Option<&'static str> {
 }
 
 fn read_first_bytes(path: &Path, limit: usize) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    opts.custom_flags(0o400000);
+    let mut file = opts.open(path).ok()?;
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     while out.len() < limit {
@@ -201,21 +236,51 @@ fn read_first_bytes(path: &Path, limit: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn is_safe_verify_target(path: &Path, cwd: Option<&str>) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(canon_target) = fs::canonicalize(path) else {
+        return false;
+    };
+    if canon_target.to_string_lossy().to_ascii_lowercase().contains(".vault-key") {
+        return false;
+    }
+    if let Some(cwd_raw) = cwd {
+        let trimmed = cwd_raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(canon_cwd) = fs::canonicalize(trimmed) {
+                let tmp_canon = fs::canonicalize(env::temp_dir()).unwrap_or_else(|_| env::temp_dir());
+                if !canon_target.starts_with(&canon_cwd) && !canon_target.starts_with(&tmp_canon) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn verify_fast_path(path: &Path) -> (Option<String>, Option<String>, Option<String>) {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase());
 
-    let mut json_err = None;
-    if ext.as_deref() == Some("json") {
-        if let Ok(raw) = fs::read_to_string(path) {
-            if json::parse(&raw).is_err() {
-                json_err = Some(
-                    "\n[JSON FORMAT ERROR]:\nInvalid JSON syntax\nFix malformed JSON syntax immediately before proceeding.\n\n"
-                        .to_string(),
-                );
-            }
+    let mut syntax_err = None;
+    if let Err(err) = verify_syntax_fast(path, None) {
+        if ext.as_deref() == Some("json") {
+            syntax_err = Some(
+                "\n[JSON FORMAT ERROR]:\nInvalid JSON syntax\nFix malformed JSON syntax immediately before proceeding.\n\n"
+                    .to_string(),
+            );
+        } else {
+            syntax_err = Some(format!(
+                "\n[SYNTAX CHECK ERROR]:\n{}\nFix syntax error before proceeding.\n\n",
+                err
+            ));
         }
     }
 
@@ -236,7 +301,7 @@ fn verify_fast_path(path: &Path) -> (Option<String>, Option<String>, Option<Stri
         }
     }
 
-    (json_err, enc_err, sec_err)
+    (syntax_err, enc_err, sec_err)
 }
 
 fn delegate_python(raw_stdin: &[u8], cli_arg: Option<&str>) -> bool {
@@ -272,6 +337,76 @@ fn delegate_python(raw_stdin: &[u8], cli_arg: Option<&str>) -> bool {
     true
 }
 
+fn is_contract_source_ext(ext: Option<&str>) -> bool {
+    matches!(
+        ext,
+        Some("js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "py" | "rs")
+    )
+}
+
+fn contract_drift_port() -> Option<String> {
+    if env::var("NINEROUTER_CONTRACT_DRIFT_HOOK").as_deref() == Ok("0") {
+        return None;
+    }
+    let raw = env::var("NINEROUTER_PORT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("PORT").ok().filter(|s| !s.trim().is_empty()))?;
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn emit_contract_drift(payload: &JsonValue, path: &Path, file_path: &str, ext: Option<&str>) {
+    if !is_contract_source_ext(ext) {
+        return;
+    }
+    let Some(port) = contract_drift_port() else {
+        return;
+    };
+    let Some(bytes) = read_first_bytes(path, 256 * 1024) else {
+        return;
+    };
+    let content = String::from_utf8_lossy(&bytes).into_owned();
+    let repo_root = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".to_string())
+        });
+    let session_id = payload
+        .get("session_id")
+        .or_else(|| payload.get("conversation_id"))
+        .or_else(|| payload.get("conversationId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            env::var("NINEROUTER_SESSION_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+
+    let body = JsonValue::obj(vec![
+        ("repoRoot", JsonValue::str_val(repo_root)),
+        ("filePath", JsonValue::str_val(file_path)),
+        ("content", JsonValue::str_val(content)),
+        ("sessionId", JsonValue::str_val(session_id)),
+    ]);
+    let _ = request_api("POST", "/api/native-agents/contract-drift", Some(&body), &port, 150);
+}
+
 fn run() {
     let args: Vec<String> = env::args().collect();
     if args.iter().skip(1).any(|a| a == "--version" || a == "-V") {
@@ -295,35 +430,46 @@ fn run() {
     };
 
     let cli_arg = args.get(1).map(|s| s.as_str());
-    let Some(file_path) = extract_file_path(&payload, cli_arg) else {
-        return;
-    };
-    let path = Path::new(&file_path);
-    if !path.exists() || !path.is_file() {
+    let file_paths = extract_file_paths(&payload, cli_arg);
+    if file_paths.is_empty() {
         return;
     }
-
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-    if ext.as_deref() == Some("py") || filename == "SKILL.md" || filename == "FAVORITES.md" {
-        if delegate_python(&raw_stdin, cli_arg) {
-            return;
+    let cwd_opt = payload.get("cwd").and_then(|v| v.as_str());
+    for file_path in &file_paths {
+        let path = Path::new(file_path);
+        if !is_safe_verify_target(path, cwd_opt) {
+            continue;
         }
-    }
 
-    let (json_err, enc_err, sec_err) = verify_fast_path(path);
-    if let Some(msg) = json_err {
-        eprint!("{}", msg);
-    }
-    if let Some(msg) = enc_err {
-        eprint!("{}", msg);
-    }
-    if let Some(msg) = sec_err {
-        eprint!("{}", msg);
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+        if ext.as_deref() == Some("py") || filename == "SKILL.md" || filename == "FAVORITES.md" {
+            if delegate_python(&raw_stdin, Some(file_path)) {
+                if ext.as_deref() == Some("py") {
+                    emit_contract_drift(&payload, path, file_path, ext.as_deref());
+                }
+                continue;
+            }
+        }
+
+        let (json_err, enc_err, sec_err) = verify_fast_path(path);
+        let has_err = json_err.is_some() || enc_err.is_some() || sec_err.is_some();
+        if let Some(msg) = json_err {
+            eprint!("{}", msg);
+        }
+        if let Some(msg) = enc_err {
+            eprint!("{}", msg);
+        }
+        if let Some(msg) = sec_err {
+            eprint!("{}", msg);
+        }
+        if !has_err {
+            emit_contract_drift(&payload, path, file_path, ext.as_deref());
+        }
     }
 }
 
@@ -334,6 +480,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn test_extract_file_path_variants() {
@@ -377,6 +524,16 @@ mod tests {
         let (_, e_ok, _) = verify_fast_path(&paired);
         assert!(e_ok.is_none());
 
+        let bad_yaml = tmp.join("bad.yaml");
+        fs::write(&bad_yaml, "a:\n\t- 1\n").unwrap();
+        let (y_err, _, _) = verify_fast_path(&bad_yaml);
+        assert!(y_err.unwrap().contains("[SYNTAX CHECK ERROR]"));
+
+        let bad_js = tmp.join("bad.mjs");
+        fs::write(&bad_js, "export function broken( {").unwrap();
+        let (js_err, _, _) = verify_fast_path(&bad_js);
+        assert!(js_err.unwrap().contains("[SYNTAX CHECK ERROR]"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -401,5 +558,26 @@ mod tests {
         );
 
         assert_eq!(scan_secret_label("normal code without secrets"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_post_verifier_rejects_symlinks_and_outside_cwd() {
+        let tmp = env::temp_dir().join(format!("9router_pv_safe_{}", std::process::id()));
+        let ws = tmp.join("ws");
+        let outside = tmp.join("outside.txt");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(&outside, "secret").unwrap();
+        let link = ws.join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let inside = ws.join("ok.txt");
+        fs::write(&inside, "ok").unwrap();
+
+        assert!(!is_safe_verify_target(&link, ws.to_str()));
+        assert!(is_safe_verify_target(&inside, ws.to_str()));
+        assert!(!is_safe_verify_target(Path::new("/etc/hosts"), ws.to_str()));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

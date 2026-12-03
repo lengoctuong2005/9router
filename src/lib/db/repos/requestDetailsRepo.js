@@ -146,6 +146,7 @@ function writeBatchSync(db, config, items) {
         providerResponse: truncateField(item.providerResponse, config.maxJsonSize),
         response: truncateField(item.response, config.maxJsonSize),
         pxpipe: item.pxpipe ? redactSecretsInValue(item.pxpipe) : undefined,
+        autopsy: item.autopsy ? redactSecretsInValue(item.autopsy) : undefined,
         ...(Number.isFinite(Number(item.cost)) ? { cost: Number(item.cost) } : {}),
         chronos: sanitizeChronosMeta(item),
       };
@@ -309,6 +310,187 @@ export async function getRequestDetailsByCausalKeys({ sessionId, traceId, causal
       causal_parent_id: r.causal_parent_id ?? parsed.chronos?.causalParentId ?? null,
     };
   });
+}
+
+export async function getTokenAutopsyReport({ sessionId, limit = 100 } = {}) {
+  const db = await getAdapter();
+  const safeLimit = Math.min(500, Math.max(1, Number(limit) || 100));
+  const normalizedSession = typeof sessionId === "string" && sessionId.trim() ? sessionId.trim() : null;
+
+  const sessionRows = db.all(
+    `SELECT session_id, MAX(timestamp) as lastTimestamp, COUNT(*) as requests FROM requestDetails WHERE session_id IS NOT NULL AND session_id != '' GROUP BY session_id ORDER BY lastTimestamp DESC LIMIT 25`
+  );
+
+  const rows = normalizedSession
+    ? db.all(
+        `SELECT timestamp, provider, model, data, session_id FROM requestDetails WHERE session_id = ? ORDER BY timestamp DESC LIMIT ?`,
+        [normalizedSession, safeLimit]
+      )
+    : db.all(
+        `SELECT timestamp, provider, model, data, session_id FROM requestDetails ORDER BY timestamp DESC LIMIT ?`,
+        [safeLimit]
+      );
+
+  const totals = {
+    requests: 0,
+    autopsySamples: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    cachedTokens: 0,
+    totalEstTokens: 0,
+    systemTokens: 0,
+    mcpSchemaTokens: 0,
+    fileReadTokens: 0,
+    repeatedReadTokens: 0,
+    commandOutputTokens: 0,
+    otherTokens: 0,
+  };
+
+  const toolCallsMap = new Map();
+  const schemaMaxMap = new Map();
+  const repeatedFilesMap = new Map();
+  const serverLatestMap = new Map();
+
+  for (const row of rows) {
+    const parsed = parseJson(row.data, {}) || {};
+    const t = parsed.tokens || {};
+    totals.requests += 1;
+    totals.promptTokens += Number(t.prompt_tokens || t.input_tokens || 0) || 0;
+    totals.completionTokens += Number(t.completion_tokens || t.output_tokens || 0) || 0;
+    totals.cachedTokens += Number(t.cached_tokens || t.cache_read_input_tokens || 0) || 0;
+
+    const a = parsed.autopsy;
+    if (!a || typeof a !== "object") continue;
+    totals.autopsySamples += 1;
+    totals.totalEstTokens += Number(a.totalEstTokens || 0) || 0;
+    totals.systemTokens += Number(a.systemTokens || 0) || 0;
+    totals.mcpSchemaTokens += Number(a.mcpSchemaTokens || 0) || 0;
+    totals.fileReadTokens += Number(a.fileReadTokens || 0) || 0;
+    totals.repeatedReadTokens += Number(a.repeatedReadTokens || 0) || 0;
+    totals.commandOutputTokens += Number(a.commandOutputTokens || 0) || 0;
+    totals.otherTokens += Number(a.otherTokens || 0) || 0;
+
+    if (a.toolCalls && typeof a.toolCalls === "object") {
+      for (const [name, count] of Object.entries(a.toolCalls)) {
+        toolCallsMap.set(name, (toolCallsMap.get(name) || 0) + (Number(count) || 0));
+      }
+    }
+
+    if (Array.isArray(a.schemas)) {
+      const perReqServer = new Map();
+      for (const item of a.schemas) {
+        if (!item?.name) continue;
+        const prev = schemaMaxMap.get(item.name) || { name: item.name, server: item.server || "builtin", maxSchemaTokens: 0, totalSchemaTokens: 0 };
+        const tok = Number(item.tokens || 0) || 0;
+        prev.maxSchemaTokens = Math.max(prev.maxSchemaTokens, tok);
+        prev.totalSchemaTokens += tok;
+        schemaMaxMap.set(item.name, prev);
+        if (item.server && item.server !== "builtin") {
+          perReqServer.set(item.server, (perReqServer.get(item.server) || 0) + tok);
+        }
+      }
+      for (const [srv, tok] of perReqServer.entries()) {
+        const prev = serverLatestMap.get(srv) || { server: srv, maxSchemaTokens: 0, totalSchemaTokens: 0 };
+        prev.maxSchemaTokens = Math.max(prev.maxSchemaTokens, tok);
+        prev.totalSchemaTokens += tok;
+        serverLatestMap.set(srv, prev);
+      }
+    }
+
+    if (Array.isArray(a.repeatedFiles)) {
+      for (const rf of a.repeatedFiles) {
+        if (!rf?.path) continue;
+        const prev = repeatedFilesMap.get(rf.path) || { path: rf.path, maxReadsInTurn: 0, occurrences: 0, wastedTokens: 0 };
+        prev.maxReadsInTurn = Math.max(prev.maxReadsInTurn, Number(rf.count || 0) || 0);
+        prev.occurrences += 1;
+        prev.wastedTokens += Number(rf.wastedTokens || 0) || 0;
+        repeatedFilesMap.set(rf.path, prev);
+      }
+    }
+  }
+
+  const toolCalls = {};
+  for (const [name, count] of [...toolCallsMap.entries()].sort((a, b) => b[1] - a[1]).slice(0, 50)) {
+    toolCalls[name] = count;
+  }
+
+  const topSchemas = [...schemaMaxMap.values()]
+    .map((entry) => ({
+      ...entry,
+      calls: toolCallsMap.get(entry.name) || 0,
+      unusedHeavy: entry.maxSchemaTokens >= 2000 && (toolCallsMap.get(entry.name) || 0) === 0,
+    }))
+    .sort((a, b) => b.totalSchemaTokens - a.totalSchemaTokens)
+    .slice(0, 15);
+
+  const serverCalls = new Map();
+  for (const [name, count] of toolCallsMap.entries()) {
+    const doubleMatch = name.match(/^mcp__([A-Za-z0-9._-]+)__/);
+    const singleMatch = name.match(/^mcp_([A-Za-z0-9._-]+)_/);
+    const srv = doubleMatch ? doubleMatch[1] : singleMatch ? singleMatch[1] : null;
+    if (srv) serverCalls.set(srv, (serverCalls.get(srv) || 0) + count);
+  }
+
+  const mcpServers = [...serverLatestMap.values()]
+    .map((entry) => ({
+      ...entry,
+      calls: serverCalls.get(entry.server) || 0,
+      unusedHeavy: entry.maxSchemaTokens >= 2000 && (serverCalls.get(entry.server) || 0) === 0,
+    }))
+    .sort((a, b) => b.maxSchemaTokens - a.maxSchemaTokens);
+
+  const repeatedFiles = [...repeatedFilesMap.values()]
+    .sort((a, b) => b.wastedTokens - a.wastedTokens || b.maxReadsInTurn - a.maxReadsInTurn)
+    .slice(0, 12);
+
+  const alerts = [];
+  for (const rf of repeatedFiles) {
+    if (rf.maxReadsInTurn > 2) {
+      alerts.push({
+        type: "repeated_file_read",
+        severity: "warn",
+        label: `${rf.path} read ${rf.maxReadsInTurn}x in context`,
+        tokens: rf.wastedTokens,
+        actionLabel: "Enable Headroom / RTK",
+      });
+    }
+  }
+  for (const srv of mcpServers) {
+    if (srv.unusedHeavy) {
+      alerts.push({
+        type: "unused_mcp_schema",
+        severity: "warn",
+        label: `MCP ${srv.server} (${srv.maxSchemaTokens.toLocaleString()} tok/req, 0 calls)`,
+        tokens: srv.totalSchemaTokens,
+        server: srv.server,
+        actionLabel: "Disable in Native MCP",
+      });
+    }
+  }
+  if (totals.autopsySamples > 0 && totals.systemTokens / totals.autopsySamples >= 4000) {
+    alerts.push({
+      type: "heavy_system_rules",
+      severity: "info",
+      label: `System/Rules averaging ${Math.round(totals.systemTokens / totals.autopsySamples).toLocaleString()} tok/req`,
+      tokens: totals.systemTokens,
+      actionLabel: "Trim or lazy-load rules",
+    });
+  }
+
+  return {
+    sessionId: normalizedSession,
+    totals,
+    toolCalls,
+    topSchemas,
+    mcpServers,
+    repeatedFiles,
+    alerts,
+    sessions: sessionRows.map((s) => ({
+      sessionId: s.session_id,
+      lastTimestamp: s.lastTimestamp,
+      requests: Number(s.requests || 0),
+    })),
+  };
 }
 
 export async function flushRequestDetails() {

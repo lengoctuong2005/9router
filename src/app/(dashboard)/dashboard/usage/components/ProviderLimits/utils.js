@@ -943,3 +943,120 @@ export function parseQuotaData(provider, data) {
 
   return normalizedQuotas;
 }
+
+export function formatEtaMinutes(minutes) {
+  if (!Number.isFinite(minutes) || minutes < 0) return null;
+  if (minutes < 60) return `${Math.max(1, Math.round(minutes))}m`;
+  const hours = Math.floor(minutes / 60);
+  const mins = Math.round(minutes % 60);
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+}
+
+export function buildBurnRateForecast({
+  connections = [],
+  quotaData = {},
+  burnRate15m = null,
+  concurrency = null,
+}) {
+  const tokensPerMin = Number(burnRate15m?.tokensPerMin || 0);
+  const requestsPerMin = Number(burnRate15m?.requestsPerMin || 0);
+  const byProvider = burnRate15m?.byProvider || {};
+  const byConnectionId = burnRate15m?.byConnectionId || {};
+  const perConnectionConcurrency = {};
+  if (Array.isArray(concurrency?.accounts)) {
+    for (const acc of concurrency.accounts) {
+      if (acc?.connectionId) perConnectionConcurrency[acc.connectionId] = acc;
+    }
+  } else if (concurrency?.connections && typeof concurrency.connections === "object") {
+    Object.assign(perConnectionConcurrency, concurrency.connections);
+  }
+  const defaultLimit = Number(concurrency?.defaultLimit || 6);
+
+  const etaByConnection = {};
+  let totalAvailableSlots = 0;
+  let activeConnections = 0;
+  let throttledConnections = 0;
+  let earliestDepletionMinutes = null;
+
+  for (const conn of connections) {
+    if (!conn || conn.isActive === false) continue;
+    activeConnections += 1;
+
+    const conc = perConnectionConcurrency[conn.id];
+    const effectiveLimit = Number(conc?.effectiveLimit ?? defaultLimit);
+    const availableSlots = Number(conc?.availableSlots ?? effectiveLimit);
+    totalAvailableSlots += Math.max(0, availableSlots);
+    if (availableSlots <= 0) throttledConnections += 1;
+
+    const quotas = quotaData?.[conn.id]?.quotas || [];
+    const fiveHourRow = quotas.find((q) => {
+      const name = String(q?.name || "").toLowerCase();
+      return name.includes("5h") || name.includes("session");
+    }) || quotas[0];
+
+    const remainingPct = fiveHourRow ? getRemainingPercentage(fiveHourRow) : null;
+    const connBurn = byConnectionId[conn.id];
+    const provBurn = byProvider[conn.provider];
+    const connReqPerMin = Number(connBurn?.requestsPerMin ?? provBurn?.requestsPerMin ?? 0);
+
+    let etaMinutes = null;
+    if (
+      remainingPct !== null &&
+      remainingPct > 0 &&
+      fiveHourRow &&
+      fiveHourRow.unlimited !== true &&
+      fiveHourRow.total > 0 &&
+      connReqPerMin > 0
+    ) {
+      const remainingUnits = Math.max(0, Number(fiveHourRow.total) - Number(fiveHourRow.used || 0));
+      if (remainingUnits > 0) {
+        etaMinutes = Math.round(remainingUnits / connReqPerMin);
+      }
+    } else if (remainingPct !== null && remainingPct > 0 && connBurn?.tokensPerMin > 0) {
+      const windowLeftMinutes = fiveHourRow?.resetAt
+        ? Math.max(1, (new Date(fiveHourRow.resetAt).getTime() - Date.now()) / 60000)
+        : 300;
+      const estimatedBudgetMinutes = windowLeftMinutes * (remainingPct / 100);
+      if (estimatedBudgetMinutes > 0 && estimatedBudgetMinutes < windowLeftMinutes) {
+        etaMinutes = Math.round(estimatedBudgetMinutes);
+      }
+    }
+
+    if (etaMinutes !== null && Number.isFinite(etaMinutes)) {
+      etaByConnection[conn.id] = {
+        etaMinutes,
+        etaLabel: formatEtaMinutes(etaMinutes),
+        remainingPct,
+        requestsPerMin: connReqPerMin,
+        availableSlots,
+      };
+      if (earliestDepletionMinutes === null || etaMinutes < earliestDepletionMinutes) {
+        earliestDepletionMinutes = etaMinutes;
+      }
+    }
+  }
+
+  const perAgentRequestsPerMin = Math.max(requestsPerMin, 1);
+  const burnCap = requestsPerMin > 0
+    ? Math.max(1, Math.floor((totalAvailableSlots || activeConnections * defaultLimit) / Math.min(4, Math.max(1, perAgentRequestsPerMin / 2))))
+    : totalAvailableSlots;
+  const recommendedMaxParallel = Math.max(
+    1,
+    Math.min(
+      Math.max(1, totalAvailableSlots || activeConnections * defaultLimit),
+      burnCap || totalAvailableSlots || 1,
+    ),
+  );
+
+  return {
+    tokensPerMin,
+    requestsPerMin,
+    activeConnections,
+    throttledConnections,
+    totalAvailableSlots,
+    recommendedMaxParallel: activeConnections > 0 ? recommendedMaxParallel : 0,
+    earliestDepletionMinutes,
+    earliestDepletionLabel: formatEtaMinutes(earliestDepletionMinutes),
+    etaByConnection,
+  };
+}

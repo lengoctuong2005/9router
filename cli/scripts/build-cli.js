@@ -372,6 +372,7 @@ function buildCliPackage() {
     ["src/lib/headroom", "src/lib/headroom"],
     ["src/lib/mcp", "src/lib/mcp"],
     ["open-sse/config", "open-sse/config"],
+    ["open-sse/rtk", "open-sse/rtk"],
     ["open-sse/translator", "open-sse/translator"],
     ["open-sse/utils", "open-sse/utils"],
   ];
@@ -385,7 +386,10 @@ function buildCliPackage() {
   const runtimeFiles = [
     ["src/lib/dataDir.js", "src/lib/dataDir.js"],
     ["src/shared/constants/coworkPlugins.js", "src/shared/constants/coworkPlugins.js"],
+    ["src/shared/utils/ssrfGuard.js", "src/shared/utils/ssrfGuard.js"],
     ["open-sse/executors/browserExecutableCheck.js", "open-sse/executors/browserExecutableCheck.js"],
+    ["scripts/release-snapshot.mjs", "scripts/release-snapshot.mjs"],
+    ["scripts/canary-health-guard.mjs", "scripts/canary-health-guard.mjs"],
   ];
   for (const [srcRel, destRel] of runtimeFiles) {
     const src = path.join(appDir, srcRel);
@@ -402,6 +406,8 @@ function buildCliPackage() {
     "virtualDisplay.js",
     "emptyFailover.js",
     "antigravity429Guard.js",
+    "capacityAdapter.js",
+    "cleanBoundaryCompact.js",
   ];
   for (const svc of openSseServices) {
     const src = path.join(appDir, "open-sse", "services", svc);
@@ -410,6 +416,12 @@ function buildCliPackage() {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.copyFileSync(src, dest);
     }
+  }
+  syncTransitiveRelativeImports(appDir, cliAppDir);
+  assertRelativeImportsResolve(cliAppDir, { appDir });
+  const bundledRustTarget = path.join(cliAppDir, "rust", "agent-board-hook", "target");
+  if (fs.existsSync(bundledRustTarget)) {
+    fs.rmSync(bundledRustTarget, { recursive: true, force: true });
   }
   console.log("✅ Copied IPC & worker runtime files\n");
 
@@ -435,13 +447,119 @@ function buildCliPackage() {
   }
 }
 
+function extractRelativeImports(filePath) {
+  const content = fs.readFileSync(filePath, "utf8");
+  const specs = new Set();
+  const patterns = [
+    /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]/g,
+    /\b(?:import|require)\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g,
+  ];
+  for (const re of patterns) {
+    let match;
+    while ((match = re.exec(content)) !== null) {
+      specs.add(match[1]);
+    }
+  }
+  return Array.from(specs);
+}
+
+function resolveImportOnDisk(fromFile, spec) {
+  const base = path.resolve(path.dirname(fromFile), spec);
+  const candidates = [
+    base,
+    `${base}.js`,
+    `${base}.mjs`,
+    `${base}.cjs`,
+    `${base}.json`,
+    path.join(base, "index.js"),
+    path.join(base, "index.mjs"),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function collectJsFiles(rootDir, seedDirs) {
+  const files = [];
+  const stack = seedDirs.map((rel) => path.join(rootDir, rel));
+  const customServer = path.join(rootDir, "custom-server.js");
+  if (fs.existsSync(customServer)) files.push(customServer);
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!fs.existsSync(cur)) continue;
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+      if (shouldExclude(entry.name)) continue;
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile() && /\.(js|mjs|cjs)$/.test(entry.name)) {
+        files.push(full);
+      }
+    }
+  }
+  return files;
+}
+
+function syncTransitiveRelativeImports(appDir, cliAppDir, seedDirs = ["open-sse", "src/lib", "src/shared", "src/mitm"]) {
+  const queue = collectJsFiles(cliAppDir, seedDirs);
+  const visited = new Set(queue);
+  const resolvedAppDir = path.resolve(appDir);
+
+  while (queue.length > 0) {
+    const destFile = queue.pop();
+    const relFromBundle = path.relative(cliAppDir, destFile);
+    const srcFile = path.join(resolvedAppDir, relFromBundle);
+    if (!fs.existsSync(srcFile)) continue;
+
+    for (const spec of extractRelativeImports(srcFile)) {
+      const resolvedSrc = resolveImportOnDisk(srcFile, spec);
+      if (!resolvedSrc) continue;
+      const relTarget = path.relative(resolvedAppDir, resolvedSrc);
+      if (relTarget.startsWith("..") || path.isAbsolute(relTarget)) continue;
+      const targetDest = path.join(cliAppDir, relTarget);
+      if (!fs.existsSync(targetDest)) {
+        fs.mkdirSync(path.dirname(targetDest), { recursive: true });
+        fs.copyFileSync(resolvedSrc, targetDest);
+      }
+      if (!visited.has(targetDest) && /\.(js|mjs|cjs)$/.test(targetDest)) {
+        visited.add(targetDest);
+        queue.push(targetDest);
+      }
+    }
+  }
+}
+
+function assertRelativeImportsResolve(cliAppDir, { appDir = null, seedDirs = ["open-sse", "src/lib", "src/shared", "src/mitm"] } = {}) {
+  const files = collectJsFiles(cliAppDir, seedDirs);
+  const missing = [];
+  for (const destFile of files) {
+    const relFromBundle = path.relative(cliAppDir, destFile);
+    const srcFile = appDir ? path.join(appDir, relFromBundle) : null;
+    for (const spec of extractRelativeImports(destFile)) {
+      if (resolveImportOnDisk(destFile, spec)) continue;
+      if (srcFile && fs.existsSync(srcFile) && !resolveImportOnDisk(srcFile, spec)) continue;
+      missing.push(`${relFromBundle} -> ${spec}`);
+    }
+  }
+  if (missing.length > 0) {
+    throw new Error(`Unresolved relative imports in CLI bundle:\n${missing.join("\n")}`);
+  }
+}
+
 module.exports = {
   assertDeepSeekPowFiles,
+  assertRelativeImportsResolve,
   assertRequiredApiArtifacts,
   copyDeepSeekPowFiles,
   copyStandaloneBuild,
   ensureModuleInBundle,
   mergeServerArtifacts,
+  syncTransitiveRelativeImports,
 };
 
 if (require.main === module) {

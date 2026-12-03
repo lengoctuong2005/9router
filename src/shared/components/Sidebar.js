@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import PropTypes from "prop-types";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -37,6 +37,7 @@ const navItems = [
   { href: "/dashboard/native-hooks", label: "Hooks", icon: "webhook" },
   { href: "/dashboard/native-permissions", label: "Permissions", icon: "shield_lock" },
   { href: "/dashboard/native-activity", label: "Activity", icon: "history" },
+  { href: "/dashboard/telegram", label: "Telegram Bot", icon: "send" },
 ];
 
 const debugItems = [
@@ -58,6 +59,18 @@ export default function Sidebar({ onClose }) {
   const [shutdownCountdown, setShutdownCountdown] = useState(0);
   const [enableTranslator, setEnableTranslator] = useState(false);
   const { copied, copy } = useCopyToClipboard(2000);
+  const shutdownTimerRef = useRef(null);
+  const cancelledRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      cancelledRef.current = true;
+      if (shutdownTimerRef.current) {
+        clearInterval(shutdownTimerRef.current);
+        shutdownTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const INSTALL_CMD = UPDATER_CONFIG.installCmdLatest;
 
@@ -90,21 +103,34 @@ export default function Sidebar({ onClose }) {
 
   // Open manual update panel (no countdown yet — user must click Copy to trigger shutdown)
   const handleUpdate = () => {
+    cancelledRef.current = false;
     setShowUpdateModal(false);
     setIsUpdating(true);
   };
 
   // Triggered by Copy button inside ManualUpdatePanel: copy + countdown + shutdown
   const handleCopyAndShutdown = async () => {
+    cancelledRef.current = false;
     try { await navigator.clipboard.writeText(INSTALL_CMD); } catch { /* clipboard blocked */ }
+    if (cancelledRef.current) return;
     copy(INSTALL_CMD);
+    if (shutdownTimerRef.current) {
+      clearInterval(shutdownTimerRef.current);
+      shutdownTimerRef.current = null;
+    }
     let remaining = UPDATER_CONFIG.shutdownCountdownSec;
     setShutdownCountdown(remaining);
-    const timer = setInterval(() => {
+    shutdownTimerRef.current = setInterval(() => {
+      if (cancelledRef.current) {
+        clearInterval(shutdownTimerRef.current);
+        shutdownTimerRef.current = null;
+        return;
+      }
       remaining -= 1;
       setShutdownCountdown(remaining);
       if (remaining <= 0) {
-        clearInterval(timer);
+        clearInterval(shutdownTimerRef.current);
+        shutdownTimerRef.current = null;
         fetch("/api/version/shutdown", { method: "POST" }).catch(() => {});
         setIsDisconnected(true);
       }
@@ -112,6 +138,11 @@ export default function Sidebar({ onClose }) {
   };
 
   const handleCancelUpdate = () => {
+    cancelledRef.current = true;
+    if (shutdownTimerRef.current) {
+      clearInterval(shutdownTimerRef.current);
+      shutdownTimerRef.current = null;
+    }
     setIsUpdating(false);
     setShutdownCountdown(0);
   };
@@ -452,7 +483,7 @@ function ManualUpdatePanel({ latestVersion, installCmd, copied, onCopyAndShutdow
         </Button>
       ) : (
         <div className="flex gap-2">
-          <Button variant="secondary" onClick={onCancel} disabled={isCountingDown}>
+          <Button variant="secondary" onClick={onCancel} disabled={isDisconnected}>
             Cancel
           </Button>
           <Button variant="primary" fullWidth onClick={onCopyAndShutdown} disabled={isCountingDown}>

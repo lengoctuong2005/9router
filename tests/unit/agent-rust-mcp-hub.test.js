@@ -454,4 +454,116 @@ describe("rust 9router-mcp-hub", () => {
     child.stdin.end();
     await new Promise((r) => child.on("close", r));
   });
+
+  it("strips injected reason in call_mcp only when target tool omits reason in inputSchema", async () => {
+    const tmpHome = makeTempHome();
+    const controlStatePath = path.join(tmpHome, ".9router", "control-state.json");
+    const revPath = path.join(tmpHome, ".9router", "mcp-tools.rev");
+    fs.writeFileSync(revPath, "1");
+    fs.writeFileSync(controlStatePath, JSON.stringify({ ultraLeanMcp: true }));
+
+    const capturedCalls = [];
+    cfServer = await startMockServer((req, res, body) => {
+      if (body?.method === "initialize") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { protocolVersion: "2024-11-05", capabilities: {} },
+          })
+        );
+        return;
+      }
+      if (body?.method === "tools/list") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "chrome-devtools-list-pages",
+                  description: "List pages",
+                  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+                },
+                {
+                  name: "github-close-issue",
+                  description: "Close issue",
+                  inputSchema: {
+                    type: "object",
+                    properties: { reason: { type: "string" } },
+                    additionalProperties: false,
+                  },
+                },
+              ],
+            },
+          })
+        );
+        return;
+      }
+      if (body?.method === "tools/call") {
+        capturedCalls.push(body.params);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: "ok" }] },
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const input = [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "claude" } } },
+      { jsonrpc: "2.0", id: 2, method: "tools/list" },
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "9router_guide",
+          arguments: {
+            action: "call_mcp",
+            toolName: "chrome-devtools-list-pages",
+            arguments: { reason: "list open tabs" },
+          },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "9router_guide",
+          arguments: {
+            action: "call_mcp",
+            toolName: "github-close-issue",
+            arguments: { reason: "duplicate" },
+          },
+        },
+      },
+    ]
+      .map((m) => JSON.stringify(m))
+      .join("\n") + "\n";
+
+    const res = await runBin(HUB_BIN, [], input, {
+      HOME: tmpHome,
+      MCP_HUB_ENV_FILE: "/nonexistent.env",
+      CONTEXTFORGE_MCP_URL: `http://127.0.0.1:${cfServer.port}/mcp`,
+      MCP_TOOLS_REV_FILE: revPath,
+      NATIVE_CONTROL_STATE_PATH: controlStatePath,
+    });
+    expect(res.code).toBe(0);
+    const byName = [...capturedCalls].sort((a, b) => a.name.localeCompare(b.name));
+    expect(byName).toEqual([
+      { name: "chrome-devtools-list-pages", arguments: {} },
+      { name: "github-close-issue", arguments: { reason: "duplicate" } },
+    ]);
+  });
 });

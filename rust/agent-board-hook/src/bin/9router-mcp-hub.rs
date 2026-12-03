@@ -34,6 +34,8 @@ struct CachedTool {
     desc_lower: String,
     raw_json: String,
     input_schema_json: Option<String>,
+    accepts_reason: bool,
+    read_only_hint: bool,
 }
 
 impl CachedTool {
@@ -52,7 +54,17 @@ impl CachedTool {
             .unwrap_or("")
             .to_string();
         let desc_lower = description.to_ascii_lowercase();
-        let input_schema_json = val.get("inputSchema").map(|s| s.serialize());
+        let input_schema = val.get("inputSchema");
+        let accepts_reason = input_schema
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.get("reason"))
+            .is_some();
+        let read_only_hint = val
+            .get("annotations")
+            .and_then(|a| a.get("readOnlyHint"))
+            .and_then(|v| v.as_bool())
+            == Some(true);
+        let input_schema_json = input_schema.map(|s| s.serialize());
         let raw_json = val.serialize();
         Self {
             name,
@@ -63,6 +75,8 @@ impl CachedTool {
             desc_lower,
             raw_json,
             input_schema_json,
+            accepts_reason,
+            read_only_hint,
         }
     }
 }
@@ -532,6 +546,66 @@ fn infer_server(state: &HubState, tool_name: &str) -> String {
     }
 }
 
+fn mcp_discover_meta_tool() -> JsonValue {
+    JsonValue::obj(vec![
+        ("name", JsonValue::str_val("mcp_discover")),
+        (
+            "description",
+            JsonValue::str_val("Search or list active filtered MCP tools with compact summaries"),
+        ),
+        (
+            "inputSchema",
+            JsonValue::obj(vec![
+                ("type", JsonValue::str_val("object")),
+                (
+                    "properties",
+                    JsonValue::obj(vec![
+                        ("query", JsonValue::obj(vec![("type", JsonValue::str_val("string"))])),
+                        ("limit", JsonValue::obj(vec![("type", JsonValue::str_val("integer"))])),
+                    ]),
+                ),
+                (
+                    "required",
+                    JsonValue::Array(vec![JsonValue::str_val("query")]),
+                ),
+                ("additionalProperties", JsonValue::Bool(false)),
+            ]),
+        ),
+    ])
+}
+
+fn mcp_execute_meta_tool() -> JsonValue {
+    JsonValue::obj(vec![
+        ("name", JsonValue::str_val("mcp_execute")),
+        (
+            "description",
+            JsonValue::str_val("Execute a tool from the active filtered MCP catalog"),
+        ),
+        (
+            "inputSchema",
+            JsonValue::obj(vec![
+                ("type", JsonValue::str_val("object")),
+                (
+                    "properties",
+                    JsonValue::obj(vec![
+                        ("server", JsonValue::obj(vec![("type", JsonValue::str_val("string"))])),
+                        ("tool", JsonValue::obj(vec![("type", JsonValue::str_val("string"))])),
+                        ("arguments", JsonValue::obj(vec![("type", JsonValue::str_val("object"))])),
+                    ]),
+                ),
+                (
+                    "required",
+                    JsonValue::Array(vec![
+                        JsonValue::str_val("server"),
+                        JsonValue::str_val("tool"),
+                    ]),
+                ),
+                ("additionalProperties", JsonValue::Bool(false)),
+            ]),
+        ),
+    ])
+}
+
 fn guide_meta_tool() -> JsonValue {
     JsonValue::obj(vec![
         ("name", JsonValue::str_val("9router_guide")),
@@ -603,36 +677,108 @@ fn read_active_mcp_servers(parsed: Option<&JsonValue>) -> Option<HashSet<String>
     Some(set)
 }
 
-fn compute_mode_key(state: &HubState) -> String {
-    let parsed = read_control_state_safe(&state.config.control_state_file);
-    let is_ultra_lean = parsed
-        .as_ref()
+fn is_ultra_lean_from_state(state: &HubState, parsed: Option<&JsonValue>) -> bool {
+    parsed
         .and_then(|p| p.get("ultraLeanMcp"))
         .and_then(|v| v.as_bool())
         == Some(true)
-        || state.config.ultra_lean_env;
-    if is_ultra_lean {
-        return "ultra-lean".to_string();
+        || state.config.ultra_lean_env
+}
+
+fn is_code_mode_active(state: &HubState) -> bool {
+    if env::var("MCP_HUB_CODE_MODE")
+        .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return true;
     }
-    if let Some(allowed) = read_active_mcp_servers(parsed.as_ref()) {
-        let mut slugs: Vec<String> = allowed.into_iter().collect();
-        slugs.sort();
-        return format!("active:{}", slugs.join(","));
+    let parsed = read_control_state_safe(&state.config.control_state_file);
+    if !is_ultra_lean_from_state(state, parsed.as_ref()) {
+        return false;
     }
-    "all".to_string()
+    if parsed
+        .as_ref()
+        .and_then(|p| p.get("strategy"))
+        .and_then(|v| v.as_str())
+        == Some("code-mode")
+    {
+        return true;
+    }
+    let harness = env::var("MCP_HUB_HARNESS")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let (Some(h), Some(arr)) = (
+        harness,
+        parsed
+            .as_ref()
+            .and_then(|p| p.get("codeModeHarnesses"))
+            .and_then(|v| v.as_array()),
+    ) {
+        return arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|item| item.trim().to_ascii_lowercase() == h);
+    }
+    false
+}
+
+fn compute_mode_key(state: &HubState) -> String {
+    let parsed = read_control_state_safe(&state.config.control_state_file);
+    let ro = is_read_only_mode(parsed.as_ref());
+    let mode_tag = parsed
+        .as_ref()
+        .and_then(|p| p.get("activeMode").or_else(|| p.get("mode")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let servers_part = match read_active_mcp_servers(parsed.as_ref()) {
+        Some(allowed) => {
+            let mut slugs: Vec<String> = allowed.into_iter().collect();
+            slugs.sort();
+            format!("active:{}", slugs.join(","))
+        }
+        None => "all".to_string(),
+    };
+    let lean_part = if is_ultra_lean_from_state(state, parsed.as_ref()) {
+        "ultra-lean"
+    } else {
+        "full"
+    };
+    format!("{}|ro={}|mode={}|{}", lean_part, ro, mode_tag, servers_part)
+}
+
+fn is_read_only_mode(parsed: Option<&JsonValue>) -> bool {
+    let Some(mode) = parsed
+        .and_then(|p| p.get("activeMode").or_else(|| p.get("mode")))
+        .and_then(|v| v.as_str())
+    else {
+        return false;
+    };
+    matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "eco" | "research" | "ask" | "plan"
+    )
 }
 
 fn filter_tools_by_active_mode<'a>(state: &HubState, tools: &'a [CachedTool]) -> Vec<&'a CachedTool> {
     let parsed = read_control_state_safe(&state.config.control_state_file);
-    let is_ultra_lean = parsed
-        .as_ref()
-        .and_then(|p| p.get("ultraLeanMcp"))
-        .and_then(|v| v.as_bool())
-        == Some(true)
-        || state.config.ultra_lean_env;
+    let is_ultra_lean = is_ultra_lean_from_state(state, parsed.as_ref());
+    let read_only_filtered = is_read_only_mode(parsed.as_ref());
 
     let boost = workspace_preset_boost_servers(&state.config.workspace_preset);
-    let mut filtered: Vec<&'a CachedTool> = if is_ultra_lean {
+    let mut filtered: Vec<&'a CachedTool> = if let Some(mut allowed) = read_active_mcp_servers(parsed.as_ref()) {
+        if !is_ultra_lean {
+            for srv in boost {
+                allowed.insert((*srv).to_string());
+            }
+        }
+        tools
+            .iter()
+            .filter(|t| allowed.contains(&t.server_slug))
+            .collect()
+    } else if is_ultra_lean {
         tools
             .iter()
             .filter(|t| {
@@ -642,14 +788,6 @@ fn filter_tools_by_active_mode<'a>(state: &HubState, tools: &'a [CachedTool]) ->
                 )
             })
             .take(24)
-            .collect()
-    } else if let Some(mut allowed) = read_active_mcp_servers(parsed.as_ref()) {
-        for srv in boost {
-            allowed.insert((*srv).to_string());
-        }
-        tools
-            .iter()
-            .filter(|t| allowed.contains(&t.server_slug))
             .collect()
     } else if !boost.is_empty() {
         let mut boosted = Vec::new();
@@ -667,7 +805,12 @@ fn filter_tools_by_active_mode<'a>(state: &HubState, tools: &'a [CachedTool]) ->
         tools.iter().collect()
     };
 
-    filtered.retain(|t| t.name != "9router_guide");
+    filtered.retain(|t| {
+        t.name != "9router_guide"
+            && t.name != "mcp_discover"
+            && t.name != "mcp_execute"
+            && (!read_only_filtered || t.read_only_hint)
+    });
     filtered
 }
 
@@ -840,13 +983,60 @@ fn post_mcp(state: &HubState, payload: &JsonValue, timeout_ms: u64) -> Result<Js
     post_mcp_raw(state, payload, timeout_ms)
 }
 
+enum GuideAuthToken {
+    Cli(String),
+    Bearer(String),
+}
+
+fn read_guide_auth_token() -> Option<GuideAuthToken> {
+    if let Ok(tok) = env::var("NINEROUTER_CLI_TOKEN") {
+        let t = tok.trim();
+        if !t.is_empty() {
+            return Some(GuideAuthToken::Cli(t.to_string()));
+        }
+    }
+    if let Ok(data_dir) = env::var("DATA_DIR") {
+        let d = data_dir.trim();
+        if !d.is_empty() {
+            let path = PathBuf::from(d).join(".cli-token");
+            if let Ok(raw) = fs::read_to_string(path) {
+                let t = raw.trim();
+                if !t.is_empty() {
+                    return Some(GuideAuthToken::Cli(t.to_string()));
+                }
+            }
+        }
+    }
+    let home_token = home_dir().join(".9router").join(".cli-token");
+    if let Ok(raw) = fs::read_to_string(home_token) {
+        let t = raw.trim();
+        if !t.is_empty() {
+            return Some(GuideAuthToken::Cli(t.to_string()));
+        }
+    }
+    if let Ok(key) = env::var("NINEROUTER_API_KEY") {
+        let k = key.trim();
+        if !k.is_empty() {
+            return Some(GuideAuthToken::Bearer(k.to_string()));
+        }
+    }
+    None
+}
+
 fn post_native_guide(state: &HubState, payload: &JsonValue) -> Result<JsonValue, String> {
     let body = payload.serialize();
     let origin = format!("http://127.0.0.1:{}", state.config.guide_port);
-    let headers = [
+    let mut headers: Vec<(&str, &str)> = vec![
         ("Content-Type", "application/json"),
         ("Origin", origin.as_str()),
     ];
+    let auth_header = read_guide_auth_token().map(|tok| match tok {
+        GuideAuthToken::Cli(t) => ("x-9r-cli-token", t),
+        GuideAuthToken::Bearer(k) => ("Authorization", format!("Bearer {}", k)),
+    });
+    if let Some((ref name, ref val)) = auth_header {
+        headers.push((*name, val.as_str()));
+    }
     let resp = request_loopback_pooled(
         "POST",
         "127.0.0.1",
@@ -870,26 +1060,92 @@ fn post_native_guide(state: &HubState, payload: &JsonValue) -> Result<JsonValue,
     }
 }
 
-fn read_rev_safe(path: &Path) -> Option<String> {
-    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+#[derive(Clone, PartialEq, Eq)]
+struct RevState {
+    tools_rev: Option<String>,
+    mode_rev: Option<String>,
+    raw: String,
+    mode_only: bool,
 }
 
-fn is_mode_only_rev(rev: Option<&str>) -> bool {
-    let Some(r) = rev else {
-        return false;
-    };
-    let mut has_line = false;
-    for line in r.lines() {
+fn rev_field_str(obj: &JsonValue, keys: &[&str]) -> Option<String> {
+    for &k in keys {
+        if let Some(v) = obj.get(k) {
+            if matches!(v, JsonValue::Null) {
+                continue;
+            }
+            let s = v.to_string_value();
+            let t = s.trim();
+            if !t.is_empty() && t != "0" {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_rev_text(raw: &str) -> RevState {
+    let trimmed = raw.trim();
+    if let Ok(obj @ JsonValue::Object(_)) = json::parse(trimmed) {
+        let mode_rev = rev_field_str(&obj, &["modeRev"]);
+        let is_mode_event = obj.get("event").and_then(|v| v.as_str()) == Some("mode/changed");
+        let tools_rev = rev_field_str(&obj, &["toolsRev"]).or_else(|| {
+            if mode_rev.is_none() && !is_mode_event {
+                rev_field_str(&obj, &["rev"])
+            } else {
+                None
+            }
+        });
+        let mode_only = tools_rev.is_none() && mode_rev.is_some();
+        return RevState {
+            tools_rev,
+            mode_rev,
+            raw: trimmed.to_string(),
+            mode_only,
+        };
+    }
+
+    let mut tools_parts = Vec::new();
+    let mut mode_rev = None;
+    for line in trimmed.lines() {
         let t = line.trim();
         if t.is_empty() {
             continue;
         }
-        has_line = true;
-        if !t.starts_with("mode:") {
-            return false;
+        if t.starts_with("mode:") {
+            mode_rev = Some(t.to_string());
+        } else {
+            tools_parts.push(t.to_string());
         }
     }
-    has_line
+    let tools_rev = if tools_parts.is_empty() {
+        None
+    } else {
+        Some(tools_parts.join("\n"))
+    };
+    let mode_only = tools_rev.is_none() && mode_rev.is_some();
+    RevState {
+        tools_rev,
+        mode_rev,
+        raw: trimmed.to_string(),
+        mode_only,
+    }
+}
+
+fn read_rev_state(path: &Path) -> Option<RevState> {
+    fs::read_to_string(path).ok().map(|s| parse_rev_text(&s))
+}
+
+fn read_rev_safe(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+#[cfg(test)]
+fn is_mode_only_rev(rev: Option<&str>) -> bool {
+    let Some(r) = rev else {
+        return false;
+    };
+    parse_rev_text(r).mode_only
 }
 
 fn atomic_write_private(path: &Path, bytes: &[u8]) {
@@ -1037,8 +1293,9 @@ fn fetch_all_tools(
     state: &HubState,
     list_params: Option<&JsonValue>,
 ) -> Result<Arc<Vec<CachedTool>>, JsonValue> {
-    let rev = read_rev_safe(&state.config.rev_file);
-    let mode_only_rev = is_mode_only_rev(rev.as_deref());
+    let rev_state = read_rev_state(&state.config.rev_file);
+    let rev = rev_state.as_ref().and_then(|r| r.tools_rev.clone());
+    let mode_only_rev = rev_state.as_ref().is_some_and(|r| r.mode_only);
     {
         let guard = state.tools_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref cache) = *guard {
@@ -1311,16 +1568,43 @@ fn handle_initialize(state: &HubState, msg: &JsonValue, msg_id: &JsonValue) -> J
     jsonrpc_result(msg_id, result)
 }
 
-fn format_tools_list_response(msg_id: &JsonValue, raw_tools: &[&str]) -> String {
+fn format_tools_list_response(
+    msg_id: &JsonValue,
+    raw_tools: &[&str],
+    include_code_mode: bool,
+) -> String {
     let guide_json = guide_meta_tool().serialize();
+    let discover_json = if include_code_mode {
+        Some(mcp_discover_meta_tool().serialize())
+    } else {
+        None
+    };
+    let execute_json = if include_code_mode {
+        Some(mcp_execute_meta_tool().serialize())
+    } else {
+        None
+    };
     let id_json = msg_id.serialize();
-    let total_bytes: usize =
-        64 + id_json.len() + guide_json.len() + raw_tools.iter().map(|t| t.len() + 1).sum::<usize>();
+    let extra_bytes = discover_json.as_ref().map_or(0, |s| s.len() + 1)
+        + execute_json.as_ref().map_or(0, |s| s.len() + 1);
+    let total_bytes: usize = 64
+        + id_json.len()
+        + guide_json.len()
+        + extra_bytes
+        + raw_tools.iter().map(|t| t.len() + 1).sum::<usize>();
     let mut out = String::with_capacity(total_bytes);
     out.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
     out.push_str(&id_json);
     out.push_str(",\"result\":{\"tools\":[");
     out.push_str(&guide_json);
+    if let Some(ref dj) = discover_json {
+        out.push(',');
+        out.push_str(dj);
+    }
+    if let Some(ref ej) = execute_json {
+        out.push(',');
+        out.push_str(ej);
+    }
     for tool_json in raw_tools {
         out.push(',');
         out.push_str(tool_json);
@@ -1349,11 +1633,14 @@ fn handle_tools_list(state: &HubState, msg: &JsonValue, msg_id: &JsonValue) -> S
         };
     }
 
+    let mode_key = compute_mode_key(state);
+    let include_code_mode = is_code_mode_active(state);
     let is_plain_list =
         params.is_none_or(|p| matches!(p, JsonValue::Object(entries) if entries.is_empty()));
     if is_plain_list {
-        let rev = read_rev_safe(&state.config.rev_file);
-        let mode_only_rev = is_mode_only_rev(rev.as_deref());
+        let rev_state = read_rev_state(&state.config.rev_file);
+        let rev = rev_state.as_ref().and_then(|r| r.tools_rev.clone());
+        let mode_only_rev = rev_state.as_ref().is_some_and(|r| r.mode_only);
         let mem_hit = {
             let guard = state.tools_cache.lock().unwrap_or_else(|e| e.into_inner());
             guard.as_ref().and_then(|cache| {
@@ -1369,15 +1656,14 @@ fn handle_tools_list(state: &HubState, msg: &JsonValue, msg_id: &JsonValue) -> S
         if let Some(tools) = mem_hit {
             let filtered = filter_tools_by_active_mode(state, &tools);
             let refs: Vec<&str> = filtered.iter().map(|t| t.raw_json.as_str()).collect();
-            return format_tools_list_response(msg_id, &refs);
+            return format_tools_list_response(msg_id, &refs, include_code_mode);
         }
 
-        let mode_key = compute_mode_key(state);
         if let Some(filtered_json) =
             read_filtered_disk_cache(state, rev.as_deref(), mode_only_rev, &mode_key)
         {
             let refs: Vec<&str> = filtered_json.iter().map(|s| s.as_str()).collect();
-            return format_tools_list_response(msg_id, &refs);
+            return format_tools_list_response(msg_id, &refs, include_code_mode);
         }
     }
 
@@ -1385,7 +1671,7 @@ fn handle_tools_list(state: &HubState, msg: &JsonValue, msg_id: &JsonValue) -> S
         Ok(tools) => {
             let filtered = filter_tools_by_active_mode(state, &tools);
             let refs: Vec<&str> = filtered.iter().map(|t| t.raw_json.as_str()).collect();
-            format_tools_list_response(msg_id, &refs)
+            format_tools_list_response(msg_id, &refs, include_code_mode)
         }
         Err(err) => JsonValue::obj(vec![
             ("jsonrpc", JsonValue::str_val("2.0")),
@@ -1402,6 +1688,23 @@ fn current_client_name(state: &HubState) -> String {
         "hub".to_string()
     } else {
         guard.clone()
+    }
+}
+
+fn sanitize_call_mcp_args(state: &HubState, target_name: &str, call_args: &mut JsonValue) {
+    if call_args.get("reason").is_none() {
+        return;
+    }
+    let Ok(tools) = fetch_all_tools(state, None) else {
+        return;
+    };
+    let Some(tool) = tools.iter().find(|t| t.name == target_name) else {
+        return;
+    };
+    if !tool.accepts_reason {
+        if let JsonValue::Object(entries) = call_args {
+            entries.retain(|(k, _)| k != "reason");
+        }
     }
 }
 
@@ -1491,11 +1794,12 @@ fn handle_guide_tool_call(
                 ),
             );
         }
-        let call_args = args
+        let mut call_args = args
             .and_then(|a| a.get("arguments"))
             .filter(|v| matches!(v, JsonValue::Object(_)))
             .cloned()
             .unwrap_or_else(|| JsonValue::Object(Vec::new()));
+        sanitize_call_mcp_args(state, target_name, &mut call_args);
         let req = JsonValue::obj(vec![
             ("jsonrpc", JsonValue::str_val("2.0")),
             ("id", next_seq(state)),
@@ -1669,6 +1973,250 @@ fn wait_for_init(state: &HubState) {
     }
 }
 
+fn handle_code_mode_tool_call(
+    state: &HubState,
+    msg: &JsonValue,
+    msg_id: &JsonValue,
+    meta_name: &str,
+    start: Instant,
+) -> JsonValue {
+    let args = msg
+        .get("params")
+        .and_then(|p| p.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| JsonValue::Object(Vec::new()));
+
+    if meta_name == "mcp_discover" {
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(12)
+            .clamp(1, 50) as usize;
+        let all_tools = match fetch_all_tools(state, None) {
+            Ok(t) => t,
+            Err(err) => {
+                return JsonValue::obj(vec![
+                    ("jsonrpc", JsonValue::str_val("2.0")),
+                    ("id", msg_id.clone()),
+                    ("error", err),
+                ]);
+            }
+        };
+        let filtered = filter_tools_by_active_mode(state, &all_tools);
+        let tokens: Vec<String> = query.split_whitespace().map(|s| s.to_string()).collect();
+        let mut ranked: Vec<(i32, &CachedTool)> = filtered
+            .into_iter()
+            .filter_map(|t| {
+                let s = score_tool_match(t, &tokens);
+                if tokens.is_empty() || s > 0 {
+                    Some((s, t))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !tokens.is_empty() {
+            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        }
+        let items: Vec<JsonValue> = ranked
+            .into_iter()
+            .take(limit)
+            .map(|(_, t)| {
+                let single_line = t.description.replace(['\r', '\n'], " ");
+                let summary = truncate_chars(single_line.trim(), 120);
+                let qualified_name = if t.name.contains(':')
+                    || t.name.contains('/')
+                    || t.server_slug.is_empty()
+                {
+                    t.name.clone()
+                } else {
+                    format!("{}:{}", t.server_slug, t.name)
+                };
+                let schema = t
+                    .input_schema_json
+                    .as_deref()
+                    .and_then(|s| json::parse(s).ok())
+                    .unwrap_or_else(|| JsonValue::Object(Vec::new()));
+                JsonValue::obj(vec![
+                    ("qualifiedName", JsonValue::str_val(&qualified_name)),
+                    ("name", JsonValue::str_val(&t.name)),
+                    ("server", JsonValue::str_val(&t.server_raw)),
+                    ("summary", JsonValue::str_val(&summary)),
+                    ("inputSchema", schema),
+                ])
+            })
+            .collect();
+        log_mcp_activity(
+            &current_client_name(state),
+            "mcp_discover",
+            "9router-mcp",
+            "ok",
+            start.elapsed().as_millis(),
+            &format!("query={} count={}", redact_text(&query, 64), items.len()),
+        );
+        return jsonrpc_result(
+            msg_id,
+            json_text_result(
+                &JsonValue::obj(vec![
+                    ("count", JsonValue::int(items.len() as i64)),
+                    ("tools", JsonValue::Array(items)),
+                ]),
+                false,
+            ),
+        );
+    }
+
+    let raw_tool = args
+        .get("tool")
+        .or_else(|| args.get("toolName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let raw_server = args
+        .get("server")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let (req_server, target_name) = if raw_server.is_empty() {
+        if let Some((srv_part, tool_part)) = raw_tool.split_once(':') {
+            (srv_part.trim(), tool_part.trim())
+        } else {
+            ("", raw_tool)
+        }
+    } else {
+        (raw_server, raw_tool)
+    };
+    if target_name.is_empty()
+        || target_name == "9router_guide"
+        || target_name == "mcp_discover"
+        || target_name == "mcp_execute"
+    {
+        return jsonrpc_result(
+            msg_id,
+            json_text_result(
+                &JsonValue::obj(vec![(
+                    "error",
+                    JsonValue::str_val("Valid target tool name is required"),
+                )]),
+                true,
+            ),
+        );
+    }
+
+    let all_tools = match fetch_all_tools(state, None) {
+        Ok(t) => t,
+        Err(err) => {
+            return JsonValue::obj(vec![
+                ("jsonrpc", JsonValue::str_val("2.0")),
+                ("id", msg_id.clone()),
+                ("error", err),
+            ]);
+        }
+    };
+    let filtered = filter_tools_by_active_mode(state, &all_tools);
+    let req_srv_slug = normalize_server_slug(req_server);
+    let Some(matched) = filtered.into_iter().find(|t| {
+        t.name == target_name
+            && (req_server.is_empty() || t.server_slug == req_srv_slug || t.server_raw == req_server)
+    }) else {
+        return jsonrpc_result(
+            msg_id,
+            json_text_result(
+                &JsonValue::obj(vec![(
+                    "error",
+                    JsonValue::str_val(format!(
+                        "Tool not permitted in active catalog: {}",
+                        target_name
+                    )),
+                )]),
+                true,
+            ),
+        );
+    };
+
+    let srv_slug = matched.server_slug.clone();
+    if state.circuit_breaker.is_open(&srv_slug, Instant::now()) {
+        return jsonrpc_result(
+            msg_id,
+            json_text_result(
+                &JsonValue::obj(vec![(
+                    "error",
+                    JsonValue::str_val(format!(
+                        "MCP server circuit open: {} (cooldown 30s)",
+                        srv_slug
+                    )),
+                )]),
+                true,
+            ),
+        );
+    }
+
+    let mut call_args = args
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| JsonValue::Object(Vec::new()));
+    sanitize_call_mcp_args(state, target_name, &mut call_args);
+    let req = JsonValue::obj(vec![
+        ("jsonrpc", JsonValue::str_val("2.0")),
+        ("id", next_seq(state)),
+        ("method", JsonValue::str_val("tools/call")),
+        (
+            "params",
+            JsonValue::obj(vec![
+                ("name", JsonValue::str_val(target_name)),
+                ("arguments", call_args.clone()),
+            ]),
+        ),
+    ]);
+    match post_mcp(state, &req, 180_000) {
+        Ok(mut resp) => {
+            let err_code = resp
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(|c| c.as_i64());
+            if err_code.is_some_and(|c| (-32099..=-32000).contains(&c) || c == -32603) {
+                state.circuit_breaker.record_failure(&srv_slug, Instant::now());
+            } else {
+                state.circuit_breaker.record_success(&srv_slug);
+            }
+            let is_err = resp.get("error").is_some()
+                || resp
+                    .get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
+            log_mcp_activity(
+                &current_client_name(state),
+                target_name,
+                &matched.server_raw,
+                if is_err { "error" } else { "ok" },
+                start.elapsed().as_millis(),
+                &format_args_detail(Some(&call_args)),
+            );
+            resp.set("id", msg_id.clone());
+            resp
+        }
+        Err(e) => {
+            state.circuit_breaker.record_failure(&srv_slug, Instant::now());
+            log_mcp_activity(
+                &current_client_name(state),
+                target_name,
+                &matched.server_raw,
+                "error",
+                start.elapsed().as_millis(),
+                &redact_text(&e, DETAIL_LIMIT),
+            );
+            jsonrpc_error(msg_id, -32000, &e)
+        }
+    }
+}
+
 fn handle_message(state: &HubState, msg: JsonValue) {
     if !matches!(msg, JsonValue::Object(_)) {
         send_frame(
@@ -1715,15 +2263,26 @@ fn handle_message(state: &HubState, msg: JsonValue) {
 
     let is_tool_call = method == "tools/call";
     let start = Instant::now();
-    if is_tool_call
-        && msg
+
+    if is_tool_call {
+        let called_name = msg
             .get("params")
             .and_then(|p| p.get("name"))
             .and_then(|v| v.as_str())
-            == Some("9router_guide")
-    {
-        send_frame(state, &handle_guide_tool_call(state, &msg, &id_val, start));
-        return;
+            .unwrap_or("");
+        if called_name == "9router_guide" {
+            send_frame(state, &handle_guide_tool_call(state, &msg, &id_val, start));
+            return;
+        }
+        if (called_name == "mcp_discover" || called_name == "mcp_execute")
+            && is_code_mode_active(state)
+        {
+            send_frame(
+                state,
+                &handle_code_mode_tool_call(state, &msg, &id_val, called_name, start),
+            );
+            return;
+        }
     }
 
     let tool_name = if is_tool_call {
@@ -1938,24 +2497,26 @@ impl FrameParser {
 
 fn spawn_rev_watcher(state: Arc<HubState>) {
     thread::spawn(move || {
-        let mut last_rev = read_rev_safe(&state.config.rev_file);
+        let mut last_rev = read_rev_state(&state.config.rev_file);
+        let mut last_tools_rev = last_rev.as_ref().and_then(|r| r.tools_rev.clone());
         while !state.shutdown.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(500));
             if state.shutdown.load(Ordering::Acquire) {
                 break;
             }
-            let next_rev = read_rev_safe(&state.config.rev_file);
+            let next_rev = read_rev_state(&state.config.rev_file);
             if let Some(ref next) = next_rev {
                 if last_rev.as_ref() != Some(next) {
-                    last_rev = Some(next.clone());
                     {
                         let mut ks = state.known_servers.lock().unwrap_or_else(|e| e.into_inner());
                         *ks = None;
                     }
-                    if !is_mode_only_rev(Some(next.as_str())) {
+                    if !next.mode_only && next.tools_rev != last_tools_rev {
                         let mut cache = state.tools_cache.lock().unwrap_or_else(|e| e.into_inner());
                         *cache = None;
+                        last_tools_rev = next.tools_rev.clone();
                     }
+                    last_rev = Some(next.clone());
                     if state.client_initialized.load(Ordering::Acquire) {
                         send_frame(
                             &state,
@@ -2344,7 +2905,18 @@ mod tests {
             ]),
         );
         let mode_key = compute_mode_key(&state);
-        assert_eq!(mode_key, "active:github");
+        assert_eq!(mode_key, "full|ro=false|mode=default|active:github");
+        fs::write(
+            &state.config.control_state_file,
+            r#"{"ultraLeanMcp":true,"activeMode":"eco","activeMcpServers":["github"]}"#,
+        )
+        .unwrap();
+        assert_eq!(compute_mode_key(&state), "ultra-lean|ro=true|mode=eco|active:github");
+        fs::write(
+            &state.config.control_state_file,
+            r#"{"ultraLeanMcp":false,"activeMcpServers":["github"]}"#,
+        )
+        .unwrap();
         let filtered_file =
             compact_filtered_cache_path(&state, &mode_key, &state.config.workspace_preset)
                 .unwrap();
@@ -2474,5 +3046,198 @@ mod tests {
             Some("2025-03-26")
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_sanitize_call_mcp_args_strips_unaccepted_reason() {
+        let tmp = env::temp_dir().join(format!("9router_hub_reason_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let state = test_state(&tmp);
+
+        let t_strict = CachedTool::from_value(
+            &state,
+            &JsonValue::obj(vec![
+                ("name", JsonValue::str_val("chrome-devtools-list-pages")),
+                (
+                    "inputSchema",
+                    JsonValue::obj(vec![
+                        ("type", JsonValue::str_val("object")),
+                        ("properties", JsonValue::Object(Vec::new())),
+                        ("additionalProperties", JsonValue::Bool(false)),
+                    ]),
+                ),
+            ]),
+        );
+        let t_reason = CachedTool::from_value(
+            &state,
+            &JsonValue::obj(vec![
+                ("name", JsonValue::str_val("custom-reason-tool")),
+                (
+                    "inputSchema",
+                    JsonValue::obj(vec![
+                        ("type", JsonValue::str_val("object")),
+                        (
+                            "properties",
+                            JsonValue::obj(vec![(
+                                "reason",
+                                JsonValue::obj(vec![("type", JsonValue::str_val("string"))]),
+                            )]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+        {
+            let mut guard = state.tools_cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(ToolsCache {
+                rev: None,
+                fetched_at: Instant::now(),
+                tools: Arc::new(vec![t_strict, t_reason]),
+            });
+        }
+
+        let mut strict_args = JsonValue::obj(vec![
+            ("reason", JsonValue::str_val("check tabs")),
+            ("pageId", JsonValue::int(1)),
+        ]);
+        sanitize_call_mcp_args(&state, "chrome-devtools-list-pages", &mut strict_args);
+        assert!(strict_args.get("reason").is_none());
+        assert_eq!(strict_args.get("pageId").and_then(|v| v.as_i64()), Some(1));
+
+        let mut reason_args = JsonValue::obj(vec![("reason", JsonValue::str_val("explicit"))]);
+        sanitize_call_mcp_args(&state, "custom-reason-tool", &mut reason_args);
+        assert_eq!(
+            reason_args.get("reason").and_then(|v| v.as_str()),
+            Some("explicit")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_mcp_rev01_json_and_independent_tools_mode_rev() {
+        let r1 = parse_rev_text(r#"{"toolsRev":"t-10","modeRev":"m-1","rev":"t-10"}"#);
+        assert_eq!(r1.tools_rev.as_deref(), Some("t-10"));
+        assert_eq!(r1.mode_rev.as_deref(), Some("m-1"));
+        assert!(!r1.mode_only);
+
+        let r2 = parse_rev_text(r#"{"toolsRev":"t-10","modeRev":"m-2"}"#);
+        assert_eq!(r2.tools_rev, r1.tools_rev);
+        assert_ne!(r2.mode_rev, r1.mode_rev);
+        assert!(!r2.mode_only);
+
+        let r3 = parse_rev_text(r#"{"toolsRev":"t-11","modeRev":"m-2"}"#);
+        assert_ne!(r3.tools_rev, r2.tools_rev);
+
+        let r_mode_only = parse_rev_text(r#"{"modeRev":"m-3"}"#);
+        assert!(r_mode_only.mode_only);
+        assert!(r_mode_only.tools_rev.is_none());
+
+        let r_mode_null_tools = parse_rev_text(r#"{"toolsRev":null,"modeRev":1700,"rev":1700,"event":"mode/changed"}"#);
+        assert!(r_mode_null_tools.mode_only);
+        assert!(r_mode_null_tools.tools_rev.is_none());
+
+        let r_mode_zero_tools = parse_rev_text(r#"{"toolsRev":0,"modeRev":1700,"rev":1700,"event":"mode/changed"}"#);
+        assert!(r_mode_zero_tools.mode_only);
+        assert!(r_mode_zero_tools.tools_rev.is_none());
+
+        let r_plain = parse_rev_text("rev-legacy-42");
+        assert_eq!(r_plain.tools_rev.as_deref(), Some("rev-legacy-42"));
+        assert!(!r_plain.mode_only);
+    }
+
+    #[test]
+    fn test_hub01_code_mode_discover_and_execute_validation() {
+        let tmp_dir =
+            env::temp_dir().join(format!("9router_hub_codemode_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let state = test_state(&tmp_dir);
+        fs::write(
+            &state.config.control_state_file,
+            r#"{"ultraLeanMcp":true,"mode":"eco"}"#,
+        )
+        .unwrap();
+        let t1 = CachedTool::from_value(
+            &state,
+            &json::parse(
+                r#"{"name":"memory-search_nodes","description":"search memory","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}"#,
+            )
+            .unwrap(),
+        );
+        let t_unannotated = CachedTool::from_value(
+            &state,
+            &json::parse(
+                r#"{"name":"memory-create_entities","description":"unannotated memory write","inputSchema":{"type":"object"}}"#,
+            )
+            .unwrap(),
+        );
+        let t2 = CachedTool::from_value(
+            &state,
+            &json::parse(
+                r#"{"name":"git_commit","description":"commit changes","inputSchema":{"type":"object"}}"#,
+            )
+            .unwrap(),
+        );
+        let tools = Arc::new(vec![t1, t_unannotated, t2]);
+        {
+            let mut guard = state.tools_cache.lock().unwrap();
+            *guard = Some(ToolsCache {
+                rev: None,
+                fetched_at: Instant::now(),
+                tools,
+            });
+        }
+
+        let discover_msg = json::parse(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mcp_discover","arguments":{"query":"memory","limit":5}}}"#,
+        )
+        .unwrap();
+        let discover_resp = handle_code_mode_tool_call(
+            &state,
+            &discover_msg,
+            &JsonValue::int(1),
+            "mcp_discover",
+            Instant::now(),
+        );
+        let discover_text = discover_resp
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|i| i.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap();
+        let discover_json = json::parse(discover_text).unwrap();
+        assert_eq!(discover_json.get("count").and_then(|v| v.as_i64()), Some(1));
+        let first_qname = discover_json
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .and_then(|a| a.first())
+            .and_then(|i| i.get("qualifiedName"))
+            .and_then(|v| v.as_str());
+        assert_eq!(first_qname, Some("memory:memory-search_nodes"));
+
+        let blocked_exec = json::parse(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mcp_execute","arguments":{"tool":"git_commit","arguments":{}}}}"#,
+        )
+        .unwrap();
+        let blocked_resp = handle_code_mode_tool_call(
+            &state,
+            &blocked_exec,
+            &JsonValue::int(2),
+            "mcp_execute",
+            Instant::now(),
+        );
+        assert_eq!(
+            blocked_resp
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

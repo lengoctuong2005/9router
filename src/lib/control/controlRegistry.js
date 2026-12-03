@@ -703,11 +703,88 @@ function normalizeToolsList(payload) {
   return tools;
 }
 
-function readCurrentRev() {
+function parseMcpRevisionFile(raw) {
+  const empty = { toolsRev: 0, modeRev: 0, rev: 0, event: null, server: null, updatedAt: null };
+  if (typeof raw !== "string") return empty;
+  const trimmed = raw.trim();
+  if (!trimmed) return empty;
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return { ...empty, toolsRev: n, rev: n };
+  }
+  if (/^mode:\d+$/.test(trimmed)) {
+    const n = Number(trimmed.slice(5));
+    return { ...empty, modeRev: n, rev: n };
+  }
+  const lines = trimmed.split("\n").map((l) => l.trim()).filter(Boolean);
+  let last = empty;
+  for (const line of lines) {
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rev =
+          typeof parsed.rev === "number" && Number.isFinite(parsed.rev) && parsed.rev > 0
+            ? parsed.rev
+            : last.rev;
+        const toolsRev =
+          typeof parsed.toolsRev === "number" &&
+          Number.isFinite(parsed.toolsRev) &&
+          parsed.toolsRev > 0
+            ? parsed.toolsRev
+            : parsed.event === "notifications/tools/list_changed"
+              ? rev
+              : last.toolsRev;
+        const modeRev =
+          typeof parsed.modeRev === "number" &&
+          Number.isFinite(parsed.modeRev) &&
+          parsed.modeRev > 0
+            ? parsed.modeRev
+            : parsed.event === "mode/changed"
+              ? rev
+              : last.modeRev;
+        last = {
+          toolsRev,
+          modeRev,
+          rev,
+          event: typeof parsed.event === "string" ? parsed.event : null,
+          server: typeof parsed.server === "string" ? parsed.server : null,
+          updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+        };
+      }
+    } catch {}
+  }
+  return last;
+}
+
+export function readMcpRevisionState() {
   try {
-    return fs.readFileSync(getRevPath(), "utf8").trim();
+    return parseMcpRevisionFile(fs.readFileSync(getRevPath(), "utf8"));
   } catch {
-    return "";
+    return { toolsRev: 0, modeRev: 0, rev: 0, event: null, server: null, updatedAt: null };
+  }
+}
+
+export function bumpMcpRevision({ kind = "tools", event = null, server = null } = {}) {
+  try {
+    const revPath = getRevPath();
+    const prev = readMcpRevisionState();
+    const now = Date.now();
+    const isMode = kind === "mode";
+    const toolsRev = isMode ? prev.toolsRev : Math.max(now, prev.toolsRev + 1);
+    const modeRev = isMode ? Math.max(now, prev.modeRev + 1) : prev.modeRev;
+    const rev = Math.max(now, prev.rev + 1, toolsRev, modeRev);
+    const next = {
+      ...(toolsRev > 0 ? { toolsRev } : {}),
+      modeRev,
+      rev,
+      event: event || (isMode ? "mode/changed" : "notifications/tools/list_changed"),
+      server: isMode ? null : server ?? null,
+      updatedAt: new Date(now).toISOString(),
+    };
+    atomicWriteFile0600(revPath, `${JSON.stringify(next)}\n`);
+    return next;
+  } catch {
+    return null;
   }
 }
 
@@ -766,7 +843,7 @@ export function summarizeMcpCatalog(tools, state = {}) {
         );
         if (!hasAnnotations) {
           unannotatedTools += 1;
-          return true;
+          return false;
         }
         return annotations.readOnlyHint === true;
       })
@@ -836,8 +913,7 @@ async function getMcpSummary(state) {
   }
 
   const useCache = !process.env.VITEST && process.env.NODE_ENV !== "test";
-  const rev = readCurrentRev();
-  const cacheRev = rev.startsWith("mode:") ? "mode" : rev;
+  const cacheRev = String(readMcpRevisionState().toolsRev);
   const tokenHash = crypto.createHash("sha256").update(upstreamToken).digest("hex");
   const cacheKey = useCache ? `${tokenHash}|${cacheRev}` : null;
   if (cacheKey) {
@@ -963,7 +1039,7 @@ function filterToolsForCodeMode(tools, activeMcpServers, readOnlyFiltered) {
             !Array.isArray(annotations) &&
             Object.keys(annotations).length > 0
         );
-        if (!hasAnnotations) return true;
+        if (!hasAnnotations) return false;
         return annotations.readOnlyHint === true;
       })
     : enabledItems;
@@ -1028,9 +1104,7 @@ export function buildMcpFilterResult(mode, options = {}) {
 }
 
 function notifyModeRevision() {
-  try {
-    atomicWriteFile0600(getRevPath(), `mode:${Date.now()}\n`);
-  } catch {}
+  bumpMcpRevision({ kind: "mode", event: "mode/changed" });
 }
 
 function computeEffectiveRuleMap(mode) {
@@ -1090,7 +1164,10 @@ function applyModeRules(mode) {
   return { changed };
 }
 
-export async function applySmartMode(modeId, { reapIdle = false, preservePrefixCache = true } = {}) {
+export async function applySmartMode(
+  modeId,
+  { reapIdle = false, preservePrefixCache = true, harness = "", tools = null } = {}
+) {
   const mode = SMART_MODES.find((m) => m.id === modeId);
   if (!mode) {
     const err = new Error(`Unknown smart mode: ${modeId}`);
@@ -1099,7 +1176,38 @@ export async function applySmartMode(modeId, { reapIdle = false, preservePrefixC
   }
 
   return enqueueWrite(async () => {
-    const mcpResult = buildMcpFilterResult(mode);
+    const prevState = readControlStateFile();
+    const effectiveHarness =
+      typeof harness === "string" && harness.trim()
+        ? harness.trim().toLowerCase()
+        : prevState.ultraLeanMcp && Array.isArray(prevState.codeModeHarnesses) && prevState.codeModeHarnesses.length > 0
+          ? prevState.codeModeHarnesses[0]
+          : "";
+    let resolvedTools = Array.isArray(tools) ? tools : [];
+    if (
+      !Array.isArray(tools) &&
+      prevState.ultraLeanMcp &&
+      effectiveHarness &&
+      Array.isArray(prevState.codeModeHarnesses) &&
+      prevState.codeModeHarnesses.includes(effectiveHarness) &&
+      !shouldSkipProbes()
+    ) {
+      const upstreamToken = readServerContextForgeToken();
+      if (upstreamToken) {
+        try {
+          const payload = await callContextForge(TOOLS_PATH_WITH_QUERY, {
+            method: "GET",
+            upstreamToken,
+          });
+          resolvedTools = normalizeToolsList(payload);
+        } catch {}
+      }
+    }
+    const mcpResult = buildMcpFilterResult(mode, {
+      state: prevState,
+      harness: effectiveHarness,
+      tools: resolvedTools,
+    });
     const rulesResult = preservePrefixCache
       ? { ...computeEffectiveRuleMap(mode), preservedPrefixCache: true }
       : { ...applyModeRules(mode), preservedPrefixCache: false };
@@ -1116,7 +1224,6 @@ export async function applySmartMode(modeId, { reapIdle = false, preservePrefixC
     await setHermesPolicy("tool_loop_guardrails.hard_stop_enabled", mode.permissions.hermesHardStop);
     await setHermesPolicy("security.redact_secrets", mode.permissions.hermesRedactSecrets);
 
-    const prevState = readControlStateFile();
     const nextState = {
       ...prevState,
       activeMode: mode.id,
@@ -1328,10 +1435,19 @@ export function detectSmartMode({ cwd = "", prompt = "", trigger = "prompt", cur
   };
 }
 
+const MAX_FALLBACK_PROFILES = 500;
 const sessionProfilesKv = makeKv("sessionProfiles");
 const keyProfilesKv = makeKv("keyProfiles");
 const sessionProfilesFallback = new Map();
 const keyProfilesFallback = new Map();
+
+function setBoundedFallback(map, key, value) {
+  if (!map.has(key) && map.size >= MAX_FALLBACK_PROFILES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
 
 function extractFrontmatterBytes(filePath) {
   try {
@@ -1474,7 +1590,7 @@ export async function setSessionMode(sessionKey, modeId, meta = {}) {
   try {
     await sessionProfilesKv.set(key, record);
   } catch {
-    sessionProfilesFallback.set(key, record);
+    setBoundedFallback(sessionProfilesFallback, key, record);
   }
   return { sessionKey: key, ...record };
 }
@@ -1564,7 +1680,7 @@ export async function setKeyProfile(keyId, profile) {
   try {
     await keyProfilesKv.set(id, record);
   } catch {
-    keyProfilesFallback.set(id, record);
+    setBoundedFallback(keyProfilesFallback, id, record);
   }
   return { keyId: id, ...record };
 }

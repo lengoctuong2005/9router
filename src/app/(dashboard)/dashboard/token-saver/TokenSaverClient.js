@@ -49,6 +49,9 @@ export default function TokenSaverClient() {
   const [customPrompt, setCustomPrompt] = useState("");
   const [reaAllowEnabled, setReaAllowEnabled] = useState(false);
   const [antigravityFilterBypassEnabled, setAntigravityFilterBypassEnabled] = useState(true);
+  const [cleanBoundaryCompaction, setCleanBoundaryCompaction] = useState(false);
+  const [visionTileOptimizerEnabled, setVisionTileOptimizerEnabled] = useState(true);
+  const [dejaVuHintsEnabled, setDejaVuHintsEnabled] = useState(true);
   const [pxpipeEnabled, setPxpipeEnabled] = useState(false);
   const [pxpipeMinChars, setPxpipeMinChars] = useState(25000);
   const [pxpipeStatus, setPxpipeStatus] = useState({
@@ -62,12 +65,15 @@ export default function TokenSaverClient() {
   const [showPxpipeModal, setShowPxpipeModal] = useState(false);
   const [pxpipeActionLoading, setPxpipeActionLoading] = useState(false);
   const [pxpipeActionError, setPxpipeActionError] = useState("");
-  const [locale, setLocale] = useState("en");
+  const [locale, setLocale] = useState(() => getCurrentLocale());
+  const [autopsyReport, setAutopsyReport] = useState(null);
+  const [autopsySession, setAutopsySession] = useState("");
+  const [autopsyLoading, setAutopsyLoading] = useState(false);
+  const [settingError, setSettingError] = useState("");
 
   const { copied, copy } = useCopyToClipboard();
 
   useEffect(() => {
-    setLocale(getCurrentLocale());
     return onLocaleChange(() => setLocale(getCurrentLocale()));
   }, []);
 
@@ -76,49 +82,60 @@ export default function TokenSaverClient() {
     ? CAVEMAN_LEVELS
     : CAVEMAN_LEVELS.filter((lvl) => !lvl.wenyan);
 
-  useEffect(() => {
-    const current = CAVEMAN_LEVELS.find((lvl) => lvl.id === cavemanLevel);
-    if (current?.wenyan && !isWenyanLocale) {
-      setCavemanLevel("ultra");
-      patchSetting({ cavemanLevel: "ultra" });
-    }
-  }, [isWenyanLocale, cavemanLevel]);
-
-  const patchSetting = async (patch) => {
-    try {
-      await fetch("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
-      });
-    } catch (error) {
-      console.log("Error updating setting:", error);
-    }
-  };
-
-  const handleRtkEnabled = async (value) => {
+  const patchSetting = useCallback(async (patch) => {
+    setSettingError("");
     try {
       const res = await fetch("/api/settings", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rtkEnabled: value }),
+        body: JSON.stringify(patch),
       });
-      if (res.ok) setRtkEnabledState(value);
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const error = data?.error || `Failed to update setting (${res.status})`;
+        setSettingError(error);
+        return { ok: false, error };
+      }
+      return { ok: true };
     } catch (error) {
-      console.log("Error updating rtkEnabled:", error);
+      const msg = error?.message || "Failed to update setting";
+      setSettingError(msg);
+      return { ok: false, error: msg };
     }
+  }, []);
+
+  useEffect(() => {
+    const current = CAVEMAN_LEVELS.find((lvl) => lvl.id === cavemanLevel);
+    if (current?.wenyan && !isWenyanLocale) {
+      const id = setTimeout(() => {
+        setCavemanLevel("ultra");
+        patchSetting({ cavemanLevel: "ultra" });
+      }, 0);
+      return () => clearTimeout(id);
+    }
+  }, [isWenyanLocale, cavemanLevel, patchSetting]);
+
+  const handleRtkEnabled = async (value) => {
+    const prev = rtkEnabled;
+    setRtkEnabledState(value);
+    const result = await patchSetting({ rtkEnabled: value });
+    if (!result.ok) setRtkEnabledState(prev);
   };
 
-  const handleCavemanEnabled = (value) => {
+  const handleCavemanEnabled = async (value) => {
+    const prev = cavemanEnabled;
     setCavemanEnabled(value);
-    patchSetting({ cavemanEnabled: value });
+    const result = await patchSetting({ cavemanEnabled: value });
+    if (!result.ok) setCavemanEnabled(prev);
   };
 
-  const handleHeadroomEnabled = (value) => {
+  const handleHeadroomEnabled = async (value) => {
+    const prev = headroomEnabled;
     const nextUrl = headroomUrl.trim() || "http://localhost:8787";
     setHeadroomUrl(nextUrl);
     setHeadroomEnabled(value);
-    patchSetting({ headroomEnabled: value, headroomUrl: nextUrl });
+    const result = await patchSetting({ headroomEnabled: value, headroomUrl: nextUrl });
+    if (!result.ok) setHeadroomEnabled(prev);
   };
 
   const handleHeadroomUrlBlur = async () => {
@@ -325,10 +342,16 @@ export default function TokenSaverClient() {
   // the new --code-aware / --disable-kompress flags take effect.
   const toggleExtraActive = useCallback(async (extra, value) => {
     setExtrasActionError("");
+    const prev = extra === "code" ? codeAware : kompress;
     if (extra === "code") setCodeAware(value);
     if (extra === "ml") setKompress(value);
     const key = extra === "code" ? "headroomCodeAware" : "headroomKompress";
-    await patchSetting({ [key]: value });
+    const patchResult = await patchSetting({ [key]: value });
+    if (!patchResult.ok) {
+      if (extra === "code") setCodeAware(prev);
+      if (extra === "ml") setKompress(prev);
+      return;
+    }
     if (!headroomStatus.running) return;
     setRestartingProxy(true);
     try {
@@ -341,40 +364,73 @@ export default function TokenSaverClient() {
     } finally {
       setRestartingProxy(false);
     }
-  }, [headroomStatus.running, refreshHeadroomStatus]);
+  }, [codeAware, kompress, headroomStatus.running, patchSetting, refreshHeadroomStatus]);
 
-  const handleCavemanLevel = (level) => {
+  const handleCavemanLevel = async (level) => {
+    const prev = cavemanLevel;
     setCavemanLevel(level);
-    patchSetting({ cavemanLevel: level });
+    const result = await patchSetting({ cavemanLevel: level });
+    if (!result.ok) setCavemanLevel(prev);
   };
 
-  const handlePonytailEnabled = (value) => {
+  const handlePonytailEnabled = async (value) => {
+    const prev = ponytailEnabled;
     setPonytailEnabled(value);
-    patchSetting({ ponytailEnabled: value });
+    const result = await patchSetting({ ponytailEnabled: value });
+    if (!result.ok) setPonytailEnabled(prev);
   };
 
-  const handlePonytailLevel = (level) => {
+  const handlePonytailLevel = async (level) => {
+    const prev = ponytailLevel;
     setPonytailLevel(level);
-    patchSetting({ ponytailLevel: level });
+    const result = await patchSetting({ ponytailLevel: level });
+    if (!result.ok) setPonytailLevel(prev);
   };
 
-  const handleCustomPromptEnabled = (value) => {
+  const handleCustomPromptEnabled = async (value) => {
+    const prev = customPromptEnabled;
     setCustomPromptEnabled(value);
-    patchSetting({ customPromptEnabled: value });
+    const result = await patchSetting({ customPromptEnabled: value });
+    if (!result.ok) setCustomPromptEnabled(prev);
   };
 
   const handleCustomPromptBlur = () => {
     patchSetting({ customPrompt });
   };
 
-  const handleReaAllowEnabled = (value) => {
+  const handleReaAllowEnabled = async (value) => {
+    const prev = reaAllowEnabled;
     setReaAllowEnabled(value);
-    patchSetting({ reaAllowEnabled: value });
+    const result = await patchSetting({ reaAllowEnabled: value });
+    if (!result.ok) setReaAllowEnabled(prev);
   };
 
-  const handleAntigravityFilterBypassEnabled = (value) => {
+  const handleAntigravityFilterBypassEnabled = async (value) => {
+    const prev = antigravityFilterBypassEnabled;
     setAntigravityFilterBypassEnabled(value);
-    patchSetting({ antigravityFilterBypassEnabled: value });
+    const result = await patchSetting({ antigravityFilterBypassEnabled: value });
+    if (!result.ok) setAntigravityFilterBypassEnabled(prev);
+  };
+
+  const handleCleanBoundaryCompaction = async (value) => {
+    const prev = cleanBoundaryCompaction;
+    setCleanBoundaryCompaction(value);
+    const result = await patchSetting({ cleanBoundaryCompaction: value });
+    if (!result.ok) setCleanBoundaryCompaction(prev);
+  };
+
+  const handleVisionTileOptimizerEnabled = async (value) => {
+    const prev = visionTileOptimizerEnabled;
+    setVisionTileOptimizerEnabled(value);
+    const result = await patchSetting({ visionTileOptimizerEnabled: value });
+    if (!result.ok) setVisionTileOptimizerEnabled(prev);
+  };
+
+  const handleDejaVuHintsEnabled = async (value) => {
+    const prev = dejaVuHintsEnabled;
+    setDejaVuHintsEnabled(value);
+    const result = await patchSetting({ dejaVuHintEnabled: value });
+    if (!result.ok) setDejaVuHintsEnabled(prev);
   };
 
   const refreshPxpipeStatus = useCallback(async () => {
@@ -419,9 +475,11 @@ export default function TokenSaverClient() {
     [refreshPxpipeStatus, runPxpipeHealth]
   );
 
-  const handlePxpipeEnabled = (value) => {
+  const handlePxpipeEnabled = async (value) => {
+    const prev = pxpipeEnabled;
     setPxpipeEnabled(value);
-    patchSetting({ pxpipeEnabled: value });
+    const result = await patchSetting({ pxpipeEnabled: value });
+    if (!result.ok) setPxpipeEnabled(prev);
   };
 
   const handlePxpipeMinCharsBlur = () => {
@@ -429,6 +487,32 @@ export default function TokenSaverClient() {
     setPxpipeMinChars(next);
     patchSetting({ pxpipeMinChars: next });
   };
+
+  const loadAutopsyReport = useCallback(async (sessionFilter = "") => {
+    try {
+      const qs = new URLSearchParams({ limit: "120" });
+      if (sessionFilter) qs.set("sessionId", sessionFilter);
+      const res = await fetch(`/api/usage/token-autopsy?${qs.toString()}`, { cache: "no-store" });
+      if (!res.ok) return;
+      const payload = await res.json().catch(() => null);
+      if (payload && typeof payload === "object") {
+        setAutopsyReport(payload);
+      }
+    } catch {}
+    finally {
+      setAutopsyLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) loadAutopsyReport(autopsySession);
+    });
+    return () => {
+      active = false;
+    };
+  }, [loadAutopsyReport, autopsySession]);
 
   const handleHeadroomTimeoutBlur = () => {
     const raw = Math.round(Number(headroomTimeoutMs));
@@ -457,6 +541,9 @@ export default function TokenSaverClient() {
           setCustomPrompt(data.customPrompt || "");
           setReaAllowEnabled(!!data.reaAllowEnabled);
           setAntigravityFilterBypassEnabled(data.antigravityFilterBypassEnabled !== false);
+          setCleanBoundaryCompaction(data.cleanBoundaryCompaction === true);
+          setVisionTileOptimizerEnabled(data.visionTileOptimizerEnabled !== false);
+          setDejaVuHintsEnabled(data.dejaVuHintEnabled !== false && data.dejaVuHintsEnabled !== false);
           setPxpipeEnabled(!!data.pxpipeEnabled);
           if (typeof data.pxpipeMinChars === "number") setPxpipeMinChars(data.pxpipeMinChars);
           refreshHeadroomStatus();
@@ -502,6 +589,21 @@ export default function TokenSaverClient() {
 
   return (
     <div className="space-y-6 p-6">
+      {settingError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-sm text-red-500"
+        >
+          <span>{settingError}</span>
+          <button
+            type="button"
+            onClick={() => setSettingError("")}
+            className="text-xs underline hover:opacity-80"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       <Card id="rtk">
         <div className="flex items-center justify-between mb-2">
           <h2 className="text-lg font-semibold flex items-center gap-2">
@@ -892,6 +994,161 @@ export default function TokenSaverClient() {
             onChange={() => handlePxpipeEnabled(!pxpipeEnabled)}
           />
         </div>
+        )}
+        <div className="flex items-center justify-between pt-4 mt-4 border-t border-border gap-4 flex-wrap">
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">Clean-Boundary Compaction</p>
+            <p className="text-sm text-text-muted">
+              Preserves clean tool-call and turn boundaries when compacting long conversation histories
+            </p>
+          </div>
+          <Toggle
+            checked={cleanBoundaryCompaction}
+            onChange={() => handleCleanBoundaryCompaction(!cleanBoundaryCompaction)}
+          />
+        </div>
+        <div className="flex items-center justify-between pt-4 mt-4 border-t border-border gap-4 flex-wrap">
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">Vision Tile &amp; Hash Cache Optimizer</p>
+            <p className="text-sm text-text-muted">
+              Normalizes image tiles and deduplicates repeated visual payloads across turns
+            </p>
+          </div>
+          <Toggle
+            checked={visionTileOptimizerEnabled}
+            onChange={() => handleVisionTileOptimizerEnabled(!visionTileOptimizerEnabled)}
+          />
+        </div>
+        <div className="flex items-center justify-between pt-4 mt-4 border-t border-border gap-4 flex-wrap">
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">DejaVu Error Fix Hint Injection</p>
+            <p className="text-sm text-text-muted">
+              Injects previously verified resolution hints when recurring tool or build errors appear
+            </p>
+          </div>
+          <Toggle
+            checked={dejaVuHintsEnabled}
+            onChange={() => handleDejaVuHintsEnabled(!dejaVuHintsEnabled)}
+          />
+        </div>
+      </Card>
+
+      <Card padding="lg" className="mt-4">
+        <div className="flex items-center justify-between gap-3 flex-wrap mb-3">
+          <div>
+            <p className="font-medium">Token Autopsy</p>
+            <p className="text-xs text-text-muted">
+              Prompt token breakdown across recent requests: system rules, MCP schemas, file reads, and shell outputs.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {autopsyReport?.sessions?.length > 0 && (
+              <select
+                value={autopsySession}
+                onChange={(e) => setAutopsySession(e.target.value)}
+                aria-label="Filter token autopsy by session"
+                className="h-8 rounded border border-border bg-transparent px-2 text-xs"
+              >
+                <option value="">All sessions</option>
+                {autopsyReport.sessions.map((s) => (
+                  <option key={s.sessionId} value={s.sessionId}>
+                    {s.sessionId} ({s.requests})
+                  </option>
+                ))}
+              </select>
+            )}
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={autopsyLoading}
+              onClick={() => {
+                setAutopsyLoading(true);
+                loadAutopsyReport(autopsySession);
+              }}
+            >
+              {autopsyLoading ? "Scanning…" : "Refresh"}
+            </Button>
+          </div>
+        </div>
+
+        {!autopsyReport || !(autopsyReport.totals?.autopsySamples > 0) ? (
+          <p className="text-xs text-text-muted">
+            No autopsy telemetry recorded yet. New proxied requests populate this breakdown automatically.
+          </p>
+        ) : (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              {[
+                { label: "System & Rules", val: autopsyReport.totals?.systemTokens || 0 },
+                { label: "MCP Schemas", val: autopsyReport.totals?.mcpSchemaTokens || 0 },
+                { label: "File Reads", val: autopsyReport.totals?.fileReadTokens || 0 },
+                { label: "Shell Outputs", val: autopsyReport.totals?.commandOutputTokens || 0 },
+              ].map((bucket) => {
+                const total = Math.max(1, autopsyReport.totals?.totalEstTokens || 1);
+                const pct = Math.round((bucket.val / total) * 100);
+                return (
+                  <div key={bucket.label} className="rounded border border-border p-2.5">
+                    <div className="text-text-muted">{bucket.label}</div>
+                    <div className="mt-1 text-sm font-semibold">
+                      {bucket.val.toLocaleString()} tok <span className="text-xs font-normal text-text-muted">({pct}%)</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {autopsyReport.alerts?.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {autopsyReport.alerts.map((alert, idx) => (
+                  <span
+                    key={`${alert.type}-${idx}`}
+                    className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] text-amber-600 dark:text-amber-400"
+                  >
+                    {alert.label}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <div className="rounded border border-border p-2.5">
+                <p className="font-medium mb-1.5">Top Repeated File Reads</p>
+                {autopsyReport.repeatedFiles?.length > 0 ? (
+                  <ul className="space-y-1">
+                    {autopsyReport.repeatedFiles.slice(0, 5).map((item) => (
+                      <li key={item.path} className="flex items-center justify-between gap-2 font-mono">
+                        <span className="truncate">{item.path}</span>
+                        <span className="shrink-0 text-amber-600 dark:text-amber-400">
+                          {item.maxReadsInTurn}x · {item.wastedTokens.toLocaleString()} tok
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-text-muted">No repeated file reads detected.</p>
+                )}
+              </div>
+
+              <div className="rounded border border-border p-2.5">
+                <p className="font-medium mb-1.5">Heaviest MCP Tool Schemas</p>
+                {autopsyReport.topSchemas?.length > 0 ? (
+                  <ul className="space-y-1">
+                    {autopsyReport.topSchemas.slice(0, 5).map((item) => (
+                      <li key={item.name} className="flex items-center justify-between gap-2 font-mono">
+                        <span className="truncate">{item.name}</span>
+                        <span className="shrink-0 text-text-muted">
+                          {item.maxSchemaTokens.toLocaleString()} tok/req · {item.calls} calls
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-text-muted">No tool schemas detected.</p>
+                )}
+              </div>
+            </div>
+          </div>
         )}
       </Card>
 

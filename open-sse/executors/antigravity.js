@@ -11,6 +11,7 @@ import { isGemini4Model } from "../providers/capabilities.js";
 import { DEFAULT_THINKING_AG_SIGNATURE } from "../config/defaultThinkingSignature.js";
 import { getGeminiThoughtSignatureSync } from "../services/thoughtSignatureStore.js";
 import { GEMINI_LONG_DECODE_MAX_OUTPUT, supportsGeminiLongDecode, wantsGeminiLongDecode, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
+import { withCredentialRefreshLock } from "../services/oauthCredentialManager.js";
 
 // Sanitize function name: Gemini requires [a-zA-Z_][a-zA-Z0-9_.:\-]{0,63}
 function sanitizeFunctionName(name) {
@@ -610,39 +611,41 @@ export class AntigravityExecutor extends BaseExecutor {
   }
 
   async refreshCredentials(credentials, log, proxyOptions = null) {
-    if (!credentials.refreshToken) return null;
+    if (!credentials?.refreshToken) return null;
 
-    try {
-      const response = await proxyAwareFetch(OAUTH_ENDPOINTS.google.token, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          "Accept": "application/json",
-          "User-Agent": this.config.headers?.["User-Agent"] || ANTIGRAVITY_HEADERS["User-Agent"],
-        },
-        body: new URLSearchParams({
-          grant_type: "refresh_token",
-          refresh_token: credentials.refreshToken,
-          client_id: this.config.clientId,
-          client_secret: this.config.clientSecret
-        })
-      }, proxyOptions);
+    return withCredentialRefreshLock(this.provider, credentials, async () => {
+      try {
+        const response = await proxyAwareFetch(OAUTH_ENDPOINTS.google.token, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "User-Agent": this.config.headers?.["User-Agent"] || ANTIGRAVITY_HEADERS["User-Agent"],
+          },
+          body: new URLSearchParams({
+            grant_type: "refresh_token",
+            refresh_token: credentials.refreshToken,
+            client_id: this.config.clientId,
+            client_secret: this.config.clientSecret
+          })
+        }, proxyOptions);
 
-      if (!response.ok) return null;
+        if (!response.ok) return null;
 
-      const tokens = await response.json();
-      log?.info?.("TOKEN", "Antigravity refreshed");
+        const tokens = await response.json();
+        log?.info?.("TOKEN", "Antigravity refreshed");
 
-      return {
-        accessToken: tokens.access_token,
-        refreshToken: tokens.refresh_token || credentials.refreshToken,
-        expiresIn: tokens.expires_in,
-        projectId: credentials.projectId
-      };
-    } catch (error) {
-      log?.error?.("TOKEN", `Antigravity refresh error: ${error.message}`);
-      return null;
-    }
+        return {
+          accessToken: tokens.access_token,
+          refreshToken: tokens.refresh_token || credentials.refreshToken,
+          expiresIn: tokens.expires_in,
+          projectId: credentials.projectId
+        };
+      } catch (error) {
+        log?.error?.("TOKEN", `Antigravity refresh error: ${error.message}`);
+        return null;
+      }
+    });
   }
 
   generateProjectId() {

@@ -240,6 +240,11 @@ export function normalizeBoardPayload(raw) {
     leases: Array.isArray(rawLeases.leases) ? rawLeases.leases : [],
   };
 
+  const buildLocks = Array.isArray(data.buildLocks) ? data.buildLocks : [];
+  const portLeases = Array.isArray(data.portLeases) ? data.portLeases : [];
+  const mergeQueue = Array.isArray(data.mergeQueue) ? data.mergeQueue : [];
+  const remoteAlerts = Array.isArray(data.remoteAlerts) ? data.remoteAlerts : [];
+
   return {
     agents,
     claims,
@@ -251,5 +256,9 @@ export function normalizeBoardPayload(raw) {
     shadowBackups,
     auditEvents,
     antigravityLeases,
+    buildLocks,
+    portLeases,
+    mergeQueue,
+    remoteAlerts,
   };
 }

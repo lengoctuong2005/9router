@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef, useCallback } from "react";
 import PropTypes from "prop-types";
-import { Card, Button, Input, Modal, CardSkeleton, Toggle, ConfirmModal } from "@/shared/components";
+import { Badge, Card, Button, Input, Modal, CardSkeleton, Toggle, ConfirmModal } from "@/shared/components";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import {
   TUNNEL_BENEFITS,
@@ -78,12 +78,35 @@ export default function APIPageClient({ machineId }) {
 
   // API key visibility toggle state
   const [visibleKeys, setVisibleKeys] = useState(new Set());
+  const mountedRef = useRef(false);
+  const [preConnectStats, setPreConnectStats] = useState(null);
+  const [preConnectLoading, setPreConnectLoading] = useState(false);
+  const [preConnectError, setPreConnectError] = useState("");
+  const [preConnectWarming, setPreConnectWarming] = useState(false);
+  const [preConnectWarmResult, setPreConnectWarmResult] = useState(null);
+  const [tapEntries, setTapEntries] = useState([]);
+  const [tapLoading, setTapLoading] = useState(false);
+  const [tapError, setTapError] = useState("");
+  const [tapBusy, setTapBusy] = useState("");
+  const [tapTargetUrl, setTapTargetUrl] = useState("");
+  const [tapReplayStatus, setTapReplayStatus] = useState(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Client-side local/remote detection (UI hint only, not a security gate)
   const [isRemoteHost, setIsRemoteHost] = useState(false);
   useEffect(() => {
-    if (typeof window !== "undefined")
-      setIsRemoteHost(!["localhost", "127.0.0.1", "::1"].includes(window.location.hostname));
+    if (typeof window !== "undefined") {
+      const remote = !["localhost", "127.0.0.1", "::1"].includes(window.location.hostname);
+      const id = setTimeout(() => setIsRemoteHost(remote), 0);
+      return () => clearTimeout(id);
+    }
+    return undefined;
   }, []);
 
   const { copied, copy } = useCopyToClipboard();
@@ -99,10 +122,213 @@ export default function APIPageClient({ machineId }) {
     if (tsLogRef.current) tsLogRef.current.scrollTop = tsLogRef.current.scrollHeight;
   }, [tsInstallLog]);
 
-  useEffect(() => {
-    fetchData();
-    loadSettings();
+  const loadPreConnect = useCallback(async () => {
+    setPreConnectLoading(true);
+    try {
+      const res = await fetch("/api/network/preconnect", {
+        method: "GET",
+        cache: "no-store",
+        headers: { Accept: "application/json" },
+      });
+      const body = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        if (res.status !== 401) {
+          setPreConnectError(body?.error || `Failed to load pre-connect stats (HTTP ${res.status}).`);
+        }
+        return;
+      }
+      setPreConnectStats(body);
+      setPreConnectError("");
+    } catch {
+      if (mountedRef.current) {
+        setPreConnectError("Unable to load pre-connect pool stats.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setPreConnectLoading(false);
+      }
+    }
   }, []);
+
+  const loadNetTap = useCallback(async () => {
+    setTapLoading(true);
+    try {
+      const res = await fetch("/api/net-tap", {
+        method: "GET",
+        cache: "no-store",
+        headers: { Accept: "application/json" },
+      });
+      const body = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        if (res.status !== 401) {
+          setTapError(body?.error || `Failed to load captured webhooks (HTTP ${res.status}).`);
+        }
+        return;
+      }
+      setTapEntries(Array.isArray(body?.entries) ? body.entries : []);
+      setTapError("");
+    } catch {
+      if (mountedRef.current) {
+        setTapError("Unable to load net-tap entries.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setTapLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      loadPreConnect();
+      loadNetTap();
+    });
+    return () => {
+      active = false;
+    };
+  }, [loadPreConnect, loadNetTap]);
+
+  const handleWarmTopProviders = async () => {
+    if (preConnectWarming) return;
+    setPreConnectWarming(true);
+    setPreConnectError("");
+    setPreConnectWarmResult(null);
+    try {
+      const res = await fetch("/api/network/preconnect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ topN: 3, force: true }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setPreConnectError(body?.error || `Pre-connect failed (HTTP ${res.status}).`);
+        return;
+      }
+      setPreConnectWarmResult(body);
+      await loadPreConnect();
+    } catch {
+      if (mountedRef.current) {
+        setPreConnectError("Unable to warm top providers.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setPreConnectWarming(false);
+      }
+    }
+  };
+
+  const handleClearTap = async () => {
+    if (tapBusy) return;
+    setTapBusy("clear");
+    setTapError("");
+    try {
+      const res = await fetch("/api/net-tap", {
+        method: "DELETE",
+        headers: { Accept: "application/json" },
+      });
+      const body = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setTapError(body?.error || `Clear failed (HTTP ${res.status}).`);
+        return;
+      }
+      setTapEntries([]);
+      setTapReplayStatus(null);
+    } catch {
+      if (mountedRef.current) {
+        setTapError("Unable to clear net-tap entries.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setTapBusy("");
+      }
+    }
+  };
+
+  const handleReplayTap = async (id) => {
+    const targetUrl = tapTargetUrl.trim();
+    if (!targetUrl || tapBusy) {
+      if (!targetUrl) setTapError("Enter a target URL before replaying.");
+      return;
+    }
+    setTapBusy(`replay:${id}`);
+    setTapError("");
+    setTapReplayStatus(null);
+    try {
+      const res = await fetch("/api/net-tap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ id, targetUrl }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setTapReplayStatus({
+          ok: false,
+          id,
+          status: res.status,
+          message: body?.error || `Replay failed (HTTP ${res.status})`,
+        });
+        return;
+      }
+      setTapReplayStatus({
+        ok: Boolean(body?.ok),
+        id: body?.replayedId ?? id,
+        status: body?.status ?? res.status,
+        targetUrl: body?.targetUrl || targetUrl,
+      });
+    } catch {
+      if (mountedRef.current) {
+        setTapReplayStatus({ ok: false, id, message: "Replay request failed." });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setTapBusy("");
+      }
+    }
+  };
+
+  // Client-side reachable only (server no longer probes; watchdog handles backend health).
+  // Miss-debounce: only flip to false after N consecutive misses.
+  const updateReachable = useCallback((_unused, clientRef, missRef, setter, everRef, everSetter) => {
+    const reachable = clientRef.current;
+    if (reachable) {
+      missRef.current = 0;
+      setter(true);
+      if (!everRef.current) {
+        everRef.current = true;
+        everSetter(true);
+      }
+    } else {
+      missRef.current += 1;
+      if (missRef.current >= REACHABLE_MISS_THRESHOLD) setter(false);
+    }
+  }, []);
+
+  const syncTunnelStatus = useCallback(async () => {
+    try {
+      const statusRes = await fetch("/api/tunnel/status", { cache: "no-store" });
+      if (!statusRes.ok) return;
+      const data = await statusRes.json();
+      const tEnabled = data.tunnel?.settingsEnabled ?? data.tunnel?.enabled ?? false;
+      const tUrl = data.tunnel?.tunnelUrl || "";
+      setTunnelUrl(tUrl);
+      setTunnelPublicUrl(data.tunnel?.publicUrl || "");
+      setTunnelEnabled(tEnabled);
+      updateReachable(null, tunnelClientReachableRef, tunnelMissRef, setTunnelReachable, tunnelEverReachableRef, setTunnelEverReachable);
+
+      const tsEn = data.tailscale?.settingsEnabled ?? data.tailscale?.enabled ?? false;
+      const tsUrlVal = data.tailscale?.tunnelUrl || "";
+      setTsUrl(tsUrlVal);
+      setTsEnabled(tsEn);
+      updateReachable(null, tsClientReachableRef, tsMissRef, setTsReachable, tsEverReachableRef, setTsEverReachable);
+    } catch { /* ignore poll errors */ }
+  }, [updateReachable]);
 
   // Status poll: only while degraded (not yet reachable). Stop once healthy to avoid spam.
   // Visibility re-check: refresh once when tab becomes visible.
@@ -120,7 +346,7 @@ export default function APIPageClient({ machineId }) {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [tunnelEnabled, tsEnabled, tunnelReachable, tsReachable]);
+  }, [tunnelEnabled, tsEnabled, tunnelReachable, tsReachable, syncTunnelStatus]);
 
   // Browser-side periodic ping: probes tunnel/tailscale URLs directly so UI stays
   // "reachable" even when backend DNS (1.1.1.1) hiccups on *.ts.net or *.trycloudflare.com.
@@ -155,45 +381,7 @@ export default function APIPageClient({ machineId }) {
     return () => clearInterval(id);
   }, [tunnelEnabled, tunnelUrl, tunnelPublicUrl, tsEnabled, tsUrl, tunnelReachable, tsReachable]);
 
-  // Client-side reachable only (server no longer probes; watchdog handles backend health).
-  // Miss-debounce: only flip to false after N consecutive misses.
-  const updateReachable = useCallback((_unused, clientRef, missRef, setter, everRef, everSetter) => {
-    const reachable = clientRef.current;
-    if (reachable) {
-      missRef.current = 0;
-      setter(true);
-      if (!everRef.current) {
-        everRef.current = true;
-        everSetter(true);
-      }
-    } else {
-      missRef.current += 1;
-      if (missRef.current >= REACHABLE_MISS_THRESHOLD) setter(false);
-    }
-  }, []);
-
-  // Trust user intent (settingsEnabled): UI stays "enabled" while watchdog restarts process
-  const syncTunnelStatus = async () => {
-    try {
-      const statusRes = await fetch("/api/tunnel/status", { cache: "no-store" });
-      if (!statusRes.ok) return;
-      const data = await statusRes.json();
-      const tEnabled = data.tunnel?.settingsEnabled ?? data.tunnel?.enabled ?? false;
-      const tUrl = data.tunnel?.tunnelUrl || "";
-      setTunnelUrl(tUrl);
-      setTunnelPublicUrl(data.tunnel?.publicUrl || "");
-      setTunnelEnabled(tEnabled);
-      updateReachable(null, tunnelClientReachableRef, tunnelMissRef, setTunnelReachable, tunnelEverReachableRef, setTunnelEverReachable);
-
-      const tsEn = data.tailscale?.settingsEnabled ?? data.tailscale?.enabled ?? false;
-      const tsUrlVal = data.tailscale?.tunnelUrl || "";
-      setTsUrl(tsUrlVal);
-      setTsEnabled(tsEn);
-      updateReachable(null, tsClientReachableRef, tsMissRef, setTsReachable, tsEverReachableRef, setTsEverReachable);
-    } catch { /* ignore poll errors */ }
-  };
-
-  const loadSettings = async () => {
+  const loadSettings = useCallback(async () => {
     setTunnelChecking(true);
     try {
       const [settingsData, statusRes] = await Promise.all([
@@ -226,27 +414,9 @@ export default function APIPageClient({ machineId }) {
     } finally {
       setTunnelChecking(false);
     }
-  };
+  }, [updateReachable]);
 
-  const handleTunnelDashboardAccess = async (value) => {
-    try {
-      const updated = await useSettingsStore.getState().patchSettings({ tunnelDashboardAccess: value });
-      if (updated) setTunnelDashboardAccess(value);
-    } catch (error) {
-      console.log("Error updating tunnelDashboardAccess:", error);
-    }
-  };
-
-  const handleRequireApiKey = async (value) => {
-    try {
-      const updated = await useSettingsStore.getState().patchSettings({ requireApiKey: value });
-      if (updated) setRequireApiKey(value);
-    } catch (error) {
-      console.log("Error updating requireApiKey:", error);
-    }
-  };
-
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
     try {
       const fetchKeys = async () => {
         const res = await fetch("/api/keys");
@@ -272,6 +442,32 @@ export default function APIPageClient({ machineId }) {
       console.log("Error fetching data:", error);
     } finally {
       setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const id = setTimeout(() => {
+      fetchData();
+      loadSettings();
+    }, 0);
+    return () => clearTimeout(id);
+  }, [fetchData, loadSettings]);
+
+  const handleTunnelDashboardAccess = async (value) => {
+    try {
+      const updated = await useSettingsStore.getState().patchSettings({ tunnelDashboardAccess: value });
+      if (updated) setTunnelDashboardAccess(value);
+    } catch (error) {
+      console.log("Error updating tunnelDashboardAccess:", error);
+    }
+  };
+
+  const handleRequireApiKey = async (value) => {
+    try {
+      const updated = await useSettingsStore.getState().patchSettings({ requireApiKey: value });
+      if (updated) setRequireApiKey(value);
+    } catch (error) {
+      console.log("Error updating requireApiKey:", error);
     }
   };
 
@@ -713,8 +909,11 @@ export default function APIPageClient({ machineId }) {
   // Hydration fix: Only access window on client side
   useEffect(() => {
     if (typeof window !== "undefined") {
-      setBaseUrl(`${window.location.origin}/v1`);
+      const next = `${window.location.origin}/v1`;
+      const id = setTimeout(() => setBaseUrl(next), 0);
+      return () => clearTimeout(id);
     }
+    return undefined;
   }, []);
 
   if (loading) {
@@ -1098,6 +1297,190 @@ export default function APIPageClient({ machineId }) {
                 </div>
               </div>
             ))}
+          </div>
+        )}
+      </Card>
+
+      <Card>
+        <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-primary">bolt</span>
+            <h2 className="text-lg font-semibold">Upstream Pre-Connect Pool</h2>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              icon="refresh"
+              loading={preConnectLoading}
+              disabled={preConnectLoading || preConnectWarming}
+              onClick={loadPreConnect}
+            >
+              Refresh
+            </Button>
+            <Button
+              size="sm"
+              icon="flash_on"
+              loading={preConnectWarming}
+              disabled={preConnectWarming}
+              onClick={handleWarmTopProviders}
+            >
+              Warm Top Providers
+            </Button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 mb-4">
+          {[
+            { label: "Tracked Origins", value: preConnectStats?.trackedOrigins ?? 0 },
+            { label: "DNS Cache", value: preConnectStats?.dnsCacheSize ?? 0 },
+            { label: "Warm Hits", value: preConnectStats?.warmHits ?? 0 },
+            { label: "Warm Errors", value: preConnectStats?.warmErrors ?? 0 },
+            { label: "Skipped Proxy", value: preConnectStats?.skippedStrictProxy ?? 0 },
+          ].map((metric) => (
+            <div
+              key={metric.label}
+              className="rounded-lg border border-border-subtle bg-surface-2/40 px-3 py-2"
+            >
+              <div className="text-[11px] text-text-muted">{metric.label}</div>
+              <div className="text-base font-semibold font-mono text-text-main">{metric.value}</div>
+            </div>
+          ))}
+        </div>
+
+        {preConnectWarmResult && (
+          <div className="mb-3 rounded-lg border border-green-500/30 bg-green-500/5 px-3 py-2 text-xs text-text-main">
+            Warmed {preConnectWarmResult.warmed ?? 0} of{" "}
+            {Array.isArray(preConnectWarmResult.results) ? preConnectWarmResult.results.length : 0} top providers.
+          </div>
+        )}
+
+        {preConnectError && (
+          <p className="text-xs text-red-500 mb-3">{preConnectError}</p>
+        )}
+
+        {Array.isArray(preConnectStats?.origins) && preConnectStats.origins.length > 0 ? (
+          <div className="divide-y divide-border-subtle rounded-lg border border-border-subtle">
+            {preConnectStats.origins.map((item) => (
+              <div
+                key={item.origin}
+                className="flex items-center justify-between gap-2 px-3 py-2 text-xs flex-wrap"
+              >
+                <span className="font-mono text-text-main truncate">{item.origin}</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <Badge variant="default" size="sm">
+                    {item.hits ?? 0} hits
+                  </Badge>
+                  {item.hasProxy && (
+                    <Badge variant="info" size="sm">
+                      proxy
+                    </Badge>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-xs text-text-muted">No active upstream origins tracked yet.</p>
+        )}
+      </Card>
+
+      <Card>
+        <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-primary">webhook</span>
+            <h2 className="text-lg font-semibold">NetTap Webhook Capture &amp; Replay</h2>
+            <Badge variant="default" size="sm">
+              {tapEntries.length} captured
+            </Badge>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              icon="refresh"
+              loading={tapLoading}
+              disabled={tapLoading || Boolean(tapBusy)}
+              onClick={loadNetTap}
+            >
+              Refresh
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              icon="delete_sweep"
+              loading={tapBusy === "clear"}
+              disabled={Boolean(tapBusy) || tapEntries.length === 0}
+              onClick={handleClearTap}
+            >
+              Clear
+            </Button>
+          </div>
+        </div>
+
+        <div className="mb-3">
+          <Input
+            label="Replay Target URL"
+            value={tapTargetUrl}
+            onChange={(e) => setTapTargetUrl(e.target.value)}
+            placeholder="https://example.com/webhook or http://127.0.0.1:3000/hook"
+            aria-label="Replay target URL"
+          />
+        </div>
+
+        {tapReplayStatus && (
+          <div
+            className={`mb-3 rounded-lg border px-3 py-2 text-xs ${
+              tapReplayStatus.ok
+                ? "border-green-500/30 bg-green-500/5 text-green-600 dark:text-green-400"
+                : "border-red-500/30 bg-red-500/5 text-red-500"
+            }`}
+          >
+            {tapReplayStatus.ok
+              ? `Replayed #${tapReplayStatus.id} -> HTTP ${tapReplayStatus.status}`
+              : tapReplayStatus.message || `Replay #${tapReplayStatus.id} returned HTTP ${tapReplayStatus.status ?? "error"}`}
+          </div>
+        )}
+
+        {tapError && (
+          <p className="text-xs text-red-500 mb-3">{tapError}</p>
+        )}
+
+        {tapEntries.length === 0 ? (
+          <p className="text-xs text-text-muted">No captured webhook entries.</p>
+        ) : (
+          <div className="divide-y divide-border-subtle rounded-lg border border-border-subtle">
+            {tapEntries.map((entry) => {
+              const rawTs = entry.ts ?? entry.capturedAt;
+              const tsLabel = rawTs ? new Date(rawTs).toLocaleTimeString() : "--";
+              return (
+                <div
+                  key={entry.id}
+                  className="flex items-center justify-between gap-2 px-3 py-2 text-xs flex-wrap"
+                >
+                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                    <Badge variant="default" size="sm">
+                      #{entry.id}
+                    </Badge>
+                    <Badge variant="info" size="sm">
+                      {entry.method || "POST"}
+                    </Badge>
+                    <span className="font-mono text-text-main truncate">{entry.path || "/"}</span>
+                    <span className="text-[11px] font-mono text-text-muted">{tsLabel}</span>
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    icon="replay"
+                    loading={tapBusy === `replay:${entry.id}`}
+                    disabled={Boolean(tapBusy) || !tapTargetUrl.trim()}
+                    onClick={() => handleReplayTap(entry.id)}
+                  >
+                    Replay
+                  </Button>
+                </div>
+              );
+            })}
           </div>
         )}
       </Card>

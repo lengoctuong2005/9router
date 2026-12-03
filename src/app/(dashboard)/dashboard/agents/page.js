@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { Badge, Button, Card, Select } from "@/shared/components";
 import AgentOfficeStage from "./components/AgentOfficeStage";
+import AgentCoordinationPanel from "./components/AgentCoordinationPanel";
+import AgentWorkflowToolsPanel from "./components/AgentWorkflowToolsPanel";
 import AgentSetupPanel from "./components/AgentSetupPanel";
 import AgentsTable from "./components/AgentsTable";
 import AuditLogPanel from "./components/AuditLogPanel";
@@ -58,21 +60,12 @@ export default function AgentsDashboardPage() {
   const [status, setStatus] = useState("loading");
   const [errorMessage, setErrorMessage] = useState("");
   const [selectedProject, setSelectedProject] = useState("");
-  const [isTabHidden, setIsTabHidden] = useState(
-    () => typeof document !== "undefined" && document.visibilityState === "hidden"
-  );
+  const [isTabHidden, setIsTabHidden] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [sweeping, setSweeping] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
-  const [pushEnabled, setPushEnabled] = useState(() => {
-    if (typeof window === "undefined") return true;
-    try {
-      return localStorage.getItem(PUSH_STORAGE_KEY) !== "false";
-    } catch {
-      return true;
-    }
-  });
-  const [pushState, setPushState] = useState(() => (pushEnabled ? "connecting" : "disabled"));
+  const [now, setNow] = useState(0);
+  const [pushEnabled, setPushEnabled] = useState(true);
+  const [pushState, setPushState] = useState("connecting");
   const [pushLatencyMs, setPushLatencyMs] = useState(null);
 
   const mountedRef = useRef(false);
@@ -84,7 +77,20 @@ export default function AgentsDashboardPage() {
 
   useEffect(() => {
     mountedRef.current = true;
+    const syncId = setTimeout(() => {
+      if (!mountedRef.current) return;
+      if (typeof document !== "undefined") {
+        setIsTabHidden(document.visibilityState === "hidden");
+      }
+      setNow(Date.now());
+      try {
+        const enabled = localStorage.getItem(PUSH_STORAGE_KEY) !== "false";
+        setPushEnabled(enabled);
+        setPushState(enabled ? "connecting" : "disabled");
+      } catch {}
+    }, 0);
     return () => {
+      clearTimeout(syncId);
       mountedRef.current = false;
       abortRef.current?.abort();
       if (pushDebounceRef.current) clearTimeout(pushDebounceRef.current);
@@ -157,6 +163,8 @@ export default function AgentsDashboardPage() {
 
         if (data && typeof data === "object" && data.unchanged === true) {
           if (data.rev !== undefined) revRef.current = data.rev;
+          setStatus("ready");
+          setErrorMessage("");
           setNow(Date.now());
           return;
         }
@@ -263,8 +271,10 @@ export default function AgentsDashboardPage() {
     return () => clearTimeout(id);
   }, [loadBoard]);
 
+  const isUnauthorized = status === "unauthorized";
+
   useEffect(() => {
-    if (!pushEnabled || isTabHidden || status === "unauthorized" || typeof EventSource === "undefined") {
+    if (!pushEnabled || isTabHidden || isUnauthorized || typeof EventSource === "undefined") {
       return undefined;
     }
 
@@ -308,7 +318,7 @@ export default function AgentsDashboardPage() {
         pushDebounceRef.current = null;
       }
     };
-  }, [pushEnabled, isTabHidden, status, loadBoard]);
+  }, [pushEnabled, isTabHidden, isUnauthorized, loadBoard]);
 
   useEffect(() => {
     if (isTabHidden) return undefined;
@@ -462,7 +472,7 @@ export default function AgentsDashboardPage() {
                 </Badge>
                 {board.conflicts.length > 0 && (
                   <Badge variant="error" size="sm" icon="warning">
-                    {board.conflicts.length} {board.conflicts.length === 1 ? "conflict" : "conflicts"}
+                    {board.conflicts.length} {board.conflicts.length === 1 ? "Conflict" : "Conflicts"}
                   </Badge>
                 )}
                 <Badge variant="default" size="sm" icon="forum">
@@ -589,6 +599,9 @@ export default function AgentsDashboardPage() {
               conflicts={board.conflicts}
               rooms={board.rooms}
               now={now}
+              onAction={handleAction}
+              shadowBackups={board.shadowBackups}
+              selectedProject={selectedProject}
             />
 
             <AgentSetupPanel
@@ -650,6 +663,10 @@ export default function AgentsDashboardPage() {
               drift={board.drift}
               selectedProject={selectedProject}
             />
+
+            <AgentCoordinationPanel selectedProject={selectedProject} />
+
+            <AgentWorkflowToolsPanel selectedProject={selectedProject} />
 
             <MeetingRoomsPanel
               rooms={board.rooms}

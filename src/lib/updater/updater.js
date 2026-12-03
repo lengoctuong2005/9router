@@ -128,6 +128,19 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+const SCRUB_ENV_KEY_RE =
+  /(?:KEY|TOKEN|SECRET|PASS(?:WORD|WD|PHRASE)?|CREDENTIAL|COOKIE|PRIVATE|VAULT|JWT|(?:^|_)AUTH(?:$|_|KEY|TOKEN))/i;
+
+function scrubEnv(baseEnv = process.env) {
+  const clean = {};
+  for (const [k, v] of Object.entries(baseEnv || {})) {
+    if (typeof v !== "string") continue;
+    if (k !== "XAUTHORITY" && k !== "SSH_AUTH_SOCK" && SCRUB_ENV_KEY_RE.test(k)) continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
 function runInstall() {
   state.attempt += 1;
   setPhase("installing");
@@ -141,6 +154,7 @@ function runInstall() {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
     shell: isWin,
+    env: scrubEnv(process.env),
   });
 
   child.stdout.on("data", (buf) => {
@@ -208,7 +222,7 @@ function relaunchApp() {
       stdio: "ignore",
       windowsHide: true,
       shell: isWin,
-      env: { ...process.env, UPDATER_RELAUNCH: "", UPDATER_RELAUNCH_CMD: "", UPDATER_RELAUNCH_ARGS: "" },
+      env: { ...scrubEnv(process.env), UPDATER_RELAUNCH: "", UPDATER_RELAUNCH_CMD: "", UPDATER_RELAUNCH_ARGS: "" },
     });
     child.unref();
     pushLog(`[updater] relaunched: ${cmd} ${args.join(" ")} (pid=${child.pid})`);

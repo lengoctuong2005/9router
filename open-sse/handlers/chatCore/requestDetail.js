@@ -2,6 +2,7 @@ import { saveRequestUsage, appendRequestLog, saveRequestDetail } from "@/lib/usa
 import { COLORS } from "../../utils/stream.js";
 import { canonicalizeUsage } from "../../utils/usageTracking.js";
 import { detectClientSource } from "../../utils/clientDetector.js";
+import { analyzeRequestTokenAutopsy } from "../../rtk/tokenAutopsy.js";
 
 const OPTIONAL_PARAMS = [
   "temperature", "top_p", "top_k",
@@ -84,6 +85,14 @@ export function buildRequestDetail(base, overrides = {}) {
   const { clientRawRequest, ...restOverrides } = overrides || {};
   const client = base.client || restOverrides.client || (clientRawRequest ? detectClientSource(clientRawRequest.headers, base.request) : null) || undefined;
   const chronos = base.chronos || restOverrides.chronos || clientRawRequest?.chronos || undefined;
+  let autopsy = base.autopsy !== undefined ? base.autopsy : restOverrides.autopsy;
+  if (autopsy === undefined) {
+    try {
+      autopsy = analyzeRequestTokenAutopsy(base.request || base.providerRequest) || undefined;
+    } catch {
+      autopsy = undefined;
+    }
+  }
   return {
     provider: base.provider || "unknown",
     model: base.model || "unknown",
@@ -97,6 +106,7 @@ export function buildRequestDetail(base, overrides = {}) {
     providerResponse: base.providerResponse || null,
     response: base.response || {},
     pxpipe: base.pxpipe || undefined,
+    ...(autopsy ? { autopsy } : {}),
     ...(chronos ? { chronos } : {}),
     status: base.status || "success",
     ...restOverrides

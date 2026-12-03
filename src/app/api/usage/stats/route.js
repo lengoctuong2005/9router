@@ -31,11 +31,15 @@ function sanitizePublicUsageStats(stats) {
   const pending = stats.pending && typeof stats.pending === "object"
     ? { ...stats.pending, byAccount: {} }
     : stats.pending;
+  const burnRate15m = stats.burnRate15m && typeof stats.burnRate15m === "object"
+    ? { ...stats.burnRate15m, byConnectionId: {} }
+    : stats.burnRate15m;
   return {
     ...stats,
     byApiKey: {},
     byAccount: {},
     pending,
+    burnRate15m,
     activeRequests,
     recentRequests,
   };

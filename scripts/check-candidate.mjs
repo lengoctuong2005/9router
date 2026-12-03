@@ -18,6 +18,7 @@ const apiKey = randomBytes(24).toString("hex");
 const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/TOKEN|SECRET|PASSWORD|API_KEY|AUTH/.test(name)));
 Object.assign(env, { HOME: home, DATA_DIR: data, PORT: "20138", HOSTNAME: "127.0.0.1", INITIAL_PASSWORD: password, JWT_SECRET: randomBytes(32).toString("hex"), NEXT_TELEMETRY_DISABLED: "1", AGY_CLI_ENABLED: "0" });
 const db = new DatabaseSync(join(data, "db/data.sqlite"));
+db.exec("PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000;");
 db.prepare("INSERT INTO apiKeys(id,key,name,machineId,isActive,createdAt,accessRestricted,accessAllow) VALUES(?,?,?,?,?,?,?,?)").run(randomUUID(), apiKey, "Candidate QA", "local-test", 1, new Date().toISOString(), 0, "[]");
 db.close();
 const log = await open(join(reports, "candidate-server.log"), "w");

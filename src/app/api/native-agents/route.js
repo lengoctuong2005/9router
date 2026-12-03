@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { authorizeAdminRequest, jsonResponse } from "@/lib/auth/nativeAdminGuard";
 import { authorizeGuideReadOrHook } from "@/lib/auth/hookAuth";
 import {
@@ -24,7 +26,12 @@ import {
 import { resolveGitContext } from "@/lib/agents/gitContext";
 import * as meetingRoom from "@/lib/agents/meetingRoom";
 import { importSettingsJson, listPresets, VALID_PRESETS } from "@/lib/agents/presets";
-import { backup as shadowBackupFiles, listBackups as listShadowBackups, restore as restoreShadowBackup } from "@/lib/agents/shadowBackup";
+import {
+  backup as shadowBackupFiles,
+  listBackups as listShadowBackups,
+  restore as restoreShadowBackup,
+  sealBackup as sealShadowBackup,
+} from "@/lib/agents/shadowBackup";
 import { classifyShellCommand } from "@/lib/agents/shellGuard";
 import { VALID_TAINT_FLAGS, getSessionTaint, recordSessionTaint } from "@/lib/security/taintGuard";
 import { emitBoardEvent, getBoardRev } from "@/lib/agents/boardEvents";
@@ -35,6 +42,27 @@ import {
   getRingSnapshot,
   peekSteeringDirectives,
 } from "open-sse/services/runtimeSteering.js";
+import {
+  acquireBuildLock,
+  acquirePortLease,
+  enqueueMerge,
+  ensureAgentWorktree,
+  getBuildLockStatus,
+  listMergeQueue,
+  listPortLeases,
+  listRemoteAlerts,
+  prioritizeConflict,
+  processMergeQueue,
+  raiseRemoteAlert,
+  releaseBuildLock,
+  releasePortLease,
+  resolveRemoteAlert,
+} from "@/lib/agents/orchestrator";
+import { selectAffectedTests } from "@/lib/agents/testSmart";
+import {
+  evaluateOrderedPermissions,
+  getWorkspacePermissionProfile,
+} from "@/lib/permissions/permissionsRegistry";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -141,17 +169,25 @@ const AGENT_REGISTER_KEYS = new Set([
   "status",
   "pid",
   "parentSessionId",
+  "allowedDirs",
 ]);
 const AGENT_HEARTBEAT_KEYS = new Set([
   "action",
   "sessionId",
   "status",
   "task",
+  "model",
   "cwd",
   "projectRoot",
   "pid",
+  "contextTokens",
+  "contextLimit",
+  "contextPct",
+  "spendUsd",
+  "cacheHitPct",
+  "allowedDirs",
 ]);
-const AGENT_END_KEYS = new Set(["action", "sessionId", "status"]);
+const AGENT_END_KEYS = new Set(["action", "sessionId", "status", "worktreePath"]);
 const CLAIM_ADD_KEYS = new Set([
   "action",
   "sessionId",
@@ -211,10 +247,32 @@ const CONFLICT_CHECK_KEYS = new Set([
   "projectRoot",
   "challengeId",
   "approvalToken",
+  "allowedDirs",
 ]);
-const SHADOW_BACKUP_KEYS = new Set(["action", "paths", "path", "cwd", "projectRoot", "sessionId"]);
+const SHADOW_BACKUP_KEYS = new Set([
+  "action",
+  "paths",
+  "path",
+  "cwd",
+  "projectRoot",
+  "sessionId",
+  "checkpointId",
+  "createdPaths",
+]);
 const SHADOW_LIST_KEYS = new Set(["action"]);
-const SHADOW_RESTORE_KEYS = new Set(["action", "id", "backupId", "onlyPaths", "paths"]);
+const SHADOW_RESTORE_KEYS = new Set([
+  "action",
+  "id",
+  "backupId",
+  "onlyPaths",
+  "paths",
+  "sessionId",
+  "dryRun",
+  "force",
+  "cwd",
+  "projectRoot",
+]);
+const SHADOW_SEAL_KEYS = new Set(["action", "id", "checkpointId", "hashes", "cwd", "projectRoot"]);
 const AUDIT_QUERY_KEYS = new Set(["action", "auditAction", "sessionId", "projectRoot", "since", "limit"]);
 const SETTINGS_SET_KEYS = new Set([
   "action",
@@ -349,6 +407,14 @@ const HANDOFF_CREATE_KEYS = new Set([
   "handoff",
   "paths",
   "ttlMinutes",
+  "projectRoot",
+  "summary",
+  "nextAction",
+  "filesChanged",
+  "contextPct",
+  "remaining",
+  "deadEnds",
+  "verifyCmd",
 ]);
 const HANDOFF_ACCEPT_KEYS = new Set(["action", "roomId", "sessionId", "to"]);
 const OVERRIDE_APPROVE_ONCE_KEYS = new Set(["action", "sessionId", "reason", "projectRoot"]);
@@ -358,6 +424,40 @@ const SETUP_AUTO_ALL_KEYS = new Set(["action", "preferRust"]);
 const AGENT_SWEEP_KEYS = new Set(["action", "projectRoot"]);
 const STEERING_PUSH_KEYS = new Set(["action", "sessionId", "directive", "source", "ttlMs"]);
 const STEERING_CLEAR_KEYS = new Set(["action", "sessionId"]);
+const BUILD_LOCK_ACQUIRE_KEYS = new Set(["action", "sessionId", "lockKey", "command", "pid", "ttlMs"]);
+const BUILD_LOCK_RELEASE_KEYS = new Set(["action", "sessionId", "lockKey", "force"]);
+const PORT_LEASE_ACQUIRE_KEYS = new Set(["action", "sessionId", "port", "purpose", "pid", "ttlMs"]);
+const PORT_LEASE_RELEASE_KEYS = new Set(["action", "sessionId", "port", "force"]);
+const WORKTREE_ENSURE_KEYS = new Set(["action", "sessionId", "repoRoot", "baseBranch"]);
+const MERGE_ENQUEUE_KEYS = new Set([
+  "action",
+  "sessionId",
+  "repoRoot",
+  "worktreeRoot",
+  "branch",
+  "targetBranch",
+  "summary",
+]);
+const MERGE_PROCESS_KEYS = new Set(["action", "repoRoot", "skipVerify"]);
+const CONFLICT_PRIORITIZE_KEYS = new Set([
+  "action",
+  "winnerSessionId",
+  "loserSessionId",
+  "filePath",
+  "roomId",
+]);
+const TEST_SMART_KEYS = new Set(["action", "projectRoot", "files", "diffBase", "maxTests"]);
+const REMOTE_ALERT_RAISE_KEYS = new Set([
+  "action",
+  "kind",
+  "severity",
+  "sessionId",
+  "title",
+  "body",
+  "payload",
+]);
+const REMOTE_ALERT_RESOLVE_KEYS = new Set(["action", "alertId", "resolution"]);
+const REMOTE_ALERT_LIST_KEYS = new Set(["action", "status", "limit"]);
 
 function hasOnlyAllowedKeys(obj, allowedKeys) {
   for (const key of Object.keys(obj)) {
@@ -440,6 +540,7 @@ function parseAgentsPayload(body) {
       if (!isOptionalString(body.task, 500)) return null;
       if (body.status !== undefined && !AGENT_STATUSES.has(body.status)) return null;
       if (!isOptionalString(body.parentSessionId, 128)) return null;
+      if (body.allowedDirs !== undefined && !isStringArray(body.allowedDirs, 100, 512)) return null;
       const pid = clampInt(body.pid, 0, 2147483647, undefined);
       if (pid === null) return null;
       const cwd = body.cwd ? body.cwd.trim() : "";
@@ -468,6 +569,7 @@ function parseAgentsPayload(body) {
         status: body.status || "active",
         ...(pid !== undefined ? { pid } : {}),
         ...(body.parentSessionId ? { parentSessionId: body.parentSessionId.trim() } : {}),
+        ...(body.allowedDirs !== undefined ? { allowedDirs: body.allowedDirs.map((d) => d.trim()) } : {}),
       };
     }
 
@@ -476,18 +578,50 @@ function parseAgentsPayload(body) {
       if (!isNonEmptyString(body.sessionId, 128)) return null;
       if (body.status !== undefined && !AGENT_STATUSES.has(body.status)) return null;
       if (!isOptionalString(body.task, 500)) return null;
+      if (!isOptionalString(body.model, 160)) return null;
       if (!isOptionalString(body.cwd, 512)) return null;
       if (!isOptionalString(body.projectRoot, 512)) return null;
+      if (body.allowedDirs !== undefined && !isStringArray(body.allowedDirs, 100, 512)) return null;
       const pid = clampInt(body.pid, 0, 2147483647, undefined);
       if (pid === null) return null;
+      const contextTokens = clampInt(body.contextTokens, 0, 10_000_000, undefined);
+      if (contextTokens === null) return null;
+      const contextLimit = clampInt(body.contextLimit, 1, 10_000_000, undefined);
+      if (contextLimit === null) return null;
+      const contextPct =
+        body.contextPct !== undefined && body.contextPct !== null
+          ? Number(body.contextPct)
+          : undefined;
+      if (contextPct !== undefined && (!Number.isFinite(contextPct) || contextPct < 0 || contextPct > 100)) {
+        return null;
+      }
+      const spendUsd =
+        body.spendUsd !== undefined && body.spendUsd !== null ? Number(body.spendUsd) : undefined;
+      if (spendUsd !== undefined && (!Number.isFinite(spendUsd) || spendUsd < 0 || spendUsd > 100_000)) {
+        return null;
+      }
+      const cacheHitPct =
+        body.cacheHitPct !== undefined && body.cacheHitPct !== null
+          ? Number(body.cacheHitPct)
+          : undefined;
+      if (cacheHitPct !== undefined && (!Number.isFinite(cacheHitPct) || cacheHitPct < 0 || cacheHitPct > 100)) {
+        return null;
+      }
       return {
         action: body.action,
         sessionId: body.sessionId.trim(),
         ...(body.status !== undefined ? { status: body.status } : {}),
         ...(body.task !== undefined ? { task: body.task.trim() } : {}),
+        ...(body.model !== undefined ? { model: body.model.trim() } : {}),
         ...(body.cwd !== undefined ? { cwd: body.cwd.trim() } : {}),
         ...(body.projectRoot !== undefined ? { projectRoot: body.projectRoot.trim() } : {}),
         ...(pid !== undefined ? { pid } : {}),
+        ...(contextTokens !== undefined ? { contextTokens } : {}),
+        ...(contextLimit !== undefined ? { contextLimit } : {}),
+        ...(contextPct !== undefined ? { contextPct } : {}),
+        ...(spendUsd !== undefined ? { spendUsd } : {}),
+        ...(cacheHitPct !== undefined ? { cacheHitPct } : {}),
+        ...(body.allowedDirs !== undefined ? { allowedDirs: body.allowedDirs.map((d) => d.trim()) } : {}),
       };
     }
 
@@ -495,10 +629,12 @@ function parseAgentsPayload(body) {
       if (!hasOnlyAllowedKeys(body, AGENT_END_KEYS)) return null;
       if (!isNonEmptyString(body.sessionId, 128)) return null;
       if (body.status !== undefined && !END_STATUSES.has(body.status)) return null;
+      if (!isOptionalString(body.worktreePath, 512)) return null;
       return {
         action: body.action,
         sessionId: body.sessionId.trim(),
         status: body.status || "done",
+        ...(body.worktreePath ? { worktreePath: body.worktreePath.trim() } : {}),
       };
     }
 
@@ -616,6 +752,7 @@ function parseAgentsPayload(body) {
       if (!isOptionalString(body.projectRoot, 512)) return null;
       if (!isOptionalString(body.challengeId, 256)) return null;
       if (!isOptionalString(body.approvalToken, 256)) return null;
+      if (body.allowedDirs !== undefined && !isStringArray(body.allowedDirs, 100, 512)) return null;
       return {
         action: body.action,
         sessionId: body.sessionId ? body.sessionId.trim() : "__anonymous__",
@@ -627,28 +764,74 @@ function parseAgentsPayload(body) {
         projectRoot: body.projectRoot ? body.projectRoot.trim() : "",
         ...(body.challengeId ? { challengeId: body.challengeId.trim() } : {}),
         ...(body.approvalToken ? { approvalToken: body.approvalToken.trim() } : {}),
+        ...(body.allowedDirs !== undefined ? { allowedDirs: body.allowedDirs.map((d) => d.trim()) } : {}),
       };
     }
 
     case "shadow.backup": {
       if (!hasOnlyAllowedKeys(body, SHADOW_BACKUP_KEYS)) return null;
       const paths = normalizePathList(body);
-      if (!paths || paths.length === 0) return null;
+      if (!paths) return null;
+      let createdPaths;
+      if (body.createdPaths !== undefined) {
+        if (!isStringArray(body.createdPaths, 50, 1024)) return null;
+        createdPaths = body.createdPaths.map((p) => p.trim());
+      }
+      if (paths.length === 0 && (!createdPaths || createdPaths.length === 0)) return null;
       if (!isOptionalString(body.cwd, 512)) return null;
       if (!isOptionalString(body.projectRoot, 512)) return null;
       if (body.sessionId !== undefined && !isNonEmptyString(body.sessionId, 128)) return null;
+      if (
+        body.checkpointId !== undefined &&
+        (!isNonEmptyString(body.checkpointId, 128) || !/^[A-Za-z0-9_-]+$/.test(body.checkpointId.trim()))
+      ) {
+        return null;
+      }
       return {
         action: body.action,
         paths,
         cwd: body.cwd ? body.cwd.trim() : "",
         projectRoot: body.projectRoot ? body.projectRoot.trim() : "",
         ...(body.sessionId ? { sessionId: body.sessionId.trim() } : {}),
+        ...(body.checkpointId ? { checkpointId: body.checkpointId.trim() } : {}),
+        ...(createdPaths && createdPaths.length > 0 ? { createdPaths } : {}),
       };
     }
 
     case "shadow.list": {
       if (!hasOnlyAllowedKeys(body, SHADOW_LIST_KEYS)) return null;
       return { action: body.action };
+    }
+
+    case "shadow.seal": {
+      if (!hasOnlyAllowedKeys(body, SHADOW_SEAL_KEYS)) return null;
+      const rawId = body.id !== undefined ? body.id : body.checkpointId;
+      if (!isNonEmptyString(rawId, 128) || !/^[A-Za-z0-9_-]+$/.test(rawId.trim())) return null;
+      if (
+        body.id !== undefined &&
+        body.checkpointId !== undefined &&
+        (!isNonEmptyString(body.checkpointId, 128) || !/^[A-Za-z0-9_-]+$/.test(body.checkpointId.trim()))
+      ) {
+        return null;
+      }
+      if (!body.hashes || typeof body.hashes !== "object" || Array.isArray(body.hashes)) return null;
+      const entries = Object.entries(body.hashes);
+      if (entries.length > 200) return null;
+      const hashes = {};
+      for (const [k, v] of entries) {
+        if (!isNonEmptyString(k, 1024)) return null;
+        if (typeof v !== "string" || !/^[0-9a-f]{64}$/i.test(v.trim())) return null;
+        hashes[k.trim()] = v.trim().toLowerCase();
+      }
+      if (!isOptionalString(body.cwd, 512)) return null;
+      if (!isOptionalString(body.projectRoot, 512)) return null;
+      return {
+        action: body.action,
+        id: rawId.trim(),
+        hashes,
+        cwd: body.cwd ? body.cwd.trim() : "",
+        projectRoot: body.projectRoot ? body.projectRoot.trim() : "",
+      };
     }
 
     case "shadow.restore": {
@@ -661,10 +844,20 @@ function parseAgentsPayload(body) {
         if (!isStringArray(rawOnly, 50, 1024)) return null;
         onlyPaths = rawOnly.map((p) => p.trim());
       }
+      if (body.sessionId !== undefined && !isNonEmptyString(body.sessionId, 128)) return null;
+      if (body.dryRun !== undefined && typeof body.dryRun !== "boolean") return null;
+      if (body.force !== undefined && typeof body.force !== "boolean") return null;
+      if (!isOptionalString(body.cwd, 512)) return null;
+      if (!isOptionalString(body.projectRoot, 512)) return null;
       return {
         action: body.action,
         id: rawId.trim(),
         ...(onlyPaths !== undefined ? { onlyPaths } : {}),
+        ...(body.sessionId ? { sessionId: body.sessionId.trim() } : {}),
+        ...(body.dryRun !== undefined ? { dryRun: body.dryRun } : {}),
+        ...(body.force !== undefined ? { force: body.force } : {}),
+        ...(body.cwd ? { cwd: body.cwd.trim() } : {}),
+        ...(body.projectRoot ? { projectRoot: body.projectRoot.trim() } : {}),
       };
     }
 
@@ -1083,24 +1276,58 @@ function parseAgentsPayload(body) {
 
     case "handoff.create": {
       if (!hasOnlyAllowedKeys(body, HANDOFF_CREATE_KEYS)) return null;
-      if (!isNonEmptyString(body.roomId, 128)) return null;
+      if (body.roomId !== undefined && !isNonEmptyString(body.roomId, 128)) return null;
       if (body.from !== undefined && !isNonEmptyString(body.from, 128)) return null;
       if (body.sessionId !== undefined && !isNonEmptyString(body.sessionId, 128)) return null;
       const from = body.from ? body.from.trim() : body.sessionId ? body.sessionId.trim() : "";
       if (!from) return null;
       if (body.to !== undefined && !isNonEmptyString(body.to, 128)) return null;
-      const ticket = body.ticket !== undefined ? body.ticket : body.handoff;
-      if (!ticket || typeof ticket !== "object" || Array.isArray(ticket)) return null;
+      const rawTicket = body.ticket !== undefined ? body.ticket : body.handoff;
+      if (rawTicket !== undefined && (!rawTicket || typeof rawTicket !== "object" || Array.isArray(rawTicket))) {
+        return null;
+      }
+      if (!body.roomId && !isNonEmptyString(body.summary, 2000) && !rawTicket) return null;
+      if (body.roomId && !rawTicket) return null;
       if (body.paths !== undefined && !isStringArray(body.paths, 50, 1024)) return null;
+      if (body.filesChanged !== undefined && !isStringArray(body.filesChanged, 50, 1024)) return null;
+      if (!isOptionalString(body.projectRoot, 512)) return null;
+      if (!isOptionalString(body.summary, 2000)) return null;
+      if (!isOptionalString(body.nextAction, 500)) return null;
+      if (!isOptionalString(body.remaining, 1000)) return null;
+      if (!isOptionalString(body.deadEnds, 1000)) return null;
+      if (!isOptionalString(body.verifyCmd, 500)) return null;
+      const contextPct =
+        body.contextPct !== undefined && body.contextPct !== null ? Number(body.contextPct) : undefined;
+      if (contextPct !== undefined && (!Number.isFinite(contextPct) || contextPct < 0 || contextPct > 100)) {
+        return null;
+      }
       const ttlMinutes = clampInt(body.ttlMinutes, 1, 1440, undefined);
       if (ttlMinutes === null) return null;
+      const ticket = rawTicket || {
+        completed: body.summary ? body.summary.trim() : "Completed current work slice",
+        remaining:
+          body.remaining !== undefined
+            ? body.remaining.trim()
+            : `Continue shift (${contextPct !== undefined ? `${Math.round(contextPct)}% context used` : "handover"})`,
+        dead_ends: body.deadEnds !== undefined ? body.deadEnds.trim() : "None reported",
+        verify_cmd: body.verifyCmd ? body.verifyCmd.trim() : "node scripts/test-smart.mjs --run",
+        next_action: body.nextAction
+          ? body.nextAction.trim()
+          : "Inspect claimed files, review context, and continue work.",
+      };
+      const paths = body.paths
+        ? body.paths.map((p) => p.trim())
+        : body.filesChanged
+          ? body.filesChanged.map((p) => p.trim())
+          : undefined;
       return {
         action: body.action,
-        roomId: body.roomId.trim(),
+        ...(body.roomId ? { roomId: body.roomId.trim() } : {}),
+        ...(body.projectRoot ? { projectRoot: body.projectRoot.trim() } : {}),
         from,
         ...(body.to ? { to: body.to.trim() } : {}),
         ticket,
-        ...(body.paths ? { paths: body.paths.map((p) => p.trim()) } : {}),
+        ...(paths ? { paths } : {}),
         ...(ttlMinutes !== undefined ? { ttlMinutes } : {}),
       };
     }
@@ -1239,6 +1466,214 @@ function parseAgentsPayload(body) {
       };
     }
 
+    case "build.lock.acquire": {
+      if (!hasOnlyAllowedKeys(body, BUILD_LOCK_ACQUIRE_KEYS)) return null;
+      if (!isNonEmptyString(body.sessionId, 128)) return null;
+      if (!isOptionalString(body.lockKey, 64)) return null;
+      if (!isOptionalString(body.command, 256)) return null;
+      const pid = clampInt(body.pid, 1, 2147483647, undefined);
+      if (pid === null) return null;
+      const ttlMs = clampInt(body.ttlMs, 5000, 3_600_000, undefined);
+      if (ttlMs === null) return null;
+      return {
+        action: body.action,
+        sessionId: body.sessionId.trim(),
+        ...(body.lockKey ? { lockKey: body.lockKey.trim() } : {}),
+        ...(body.command ? { command: body.command.trim() } : {}),
+        ...(pid !== undefined ? { pid } : {}),
+        ...(ttlMs !== undefined ? { ttlMs } : {}),
+      };
+    }
+
+    case "build.lock.release": {
+      if (!hasOnlyAllowedKeys(body, BUILD_LOCK_RELEASE_KEYS)) return null;
+      if (!isOptionalString(body.sessionId, 128)) return null;
+      if (!isOptionalString(body.lockKey, 64)) return null;
+      if (body.force !== undefined && typeof body.force !== "boolean") return null;
+      return {
+        action: body.action,
+        ...(body.sessionId ? { sessionId: body.sessionId.trim() } : {}),
+        ...(body.lockKey ? { lockKey: body.lockKey.trim() } : {}),
+        ...(body.force !== undefined ? { force: body.force } : {}),
+      };
+    }
+
+    case "build.lock.status": {
+      if (!hasOnlyAllowedKeys(body, SETUP_STATUS_KEYS)) return null;
+      return { action: body.action };
+    }
+
+    case "port.lease.acquire": {
+      if (!hasOnlyAllowedKeys(body, PORT_LEASE_ACQUIRE_KEYS)) return null;
+      if (!isNonEmptyString(body.sessionId, 128)) return null;
+      if (!isOptionalString(body.purpose, 64)) return null;
+      const port = clampInt(body.port, 21000, 21999, undefined);
+      if (port === null) return null;
+      const pid = clampInt(body.pid, 1, 2147483647, undefined);
+      if (pid === null) return null;
+      const ttlMs = clampInt(body.ttlMs, 5000, 14_400_000, undefined);
+      if (ttlMs === null) return null;
+      return {
+        action: body.action,
+        sessionId: body.sessionId.trim(),
+        ...(port !== undefined ? { port } : {}),
+        ...(body.purpose ? { purpose: body.purpose.trim() } : {}),
+        ...(pid !== undefined ? { pid } : {}),
+        ...(ttlMs !== undefined ? { ttlMs } : {}),
+      };
+    }
+
+    case "port.lease.release": {
+      if (!hasOnlyAllowedKeys(body, PORT_LEASE_RELEASE_KEYS)) return null;
+      if (!isOptionalString(body.sessionId, 128)) return null;
+      const port = clampInt(body.port, 21000, 21999, undefined);
+      if (port === null) return null;
+      if (body.force !== undefined && typeof body.force !== "boolean") return null;
+      if (!body.sessionId && port === undefined) return null;
+      return {
+        action: body.action,
+        ...(body.sessionId ? { sessionId: body.sessionId.trim() } : {}),
+        ...(port !== undefined ? { port } : {}),
+        ...(body.force !== undefined ? { force: body.force } : {}),
+      };
+    }
+
+    case "port.lease.list": {
+      if (!hasOnlyAllowedKeys(body, SETUP_STATUS_KEYS)) return null;
+      return { action: body.action };
+    }
+
+    case "worktree.ensure": {
+      if (!hasOnlyAllowedKeys(body, WORKTREE_ENSURE_KEYS)) return null;
+      if (!isNonEmptyString(body.sessionId, 128)) return null;
+      if (!isNonEmptyString(body.repoRoot, 512)) return null;
+      if (!isOptionalString(body.baseBranch, 128)) return null;
+      return {
+        action: body.action,
+        sessionId: body.sessionId.trim(),
+        repoRoot: body.repoRoot.trim(),
+        ...(body.baseBranch ? { baseBranch: body.baseBranch.trim() } : {}),
+      };
+    }
+
+    case "merge.enqueue": {
+      if (!hasOnlyAllowedKeys(body, MERGE_ENQUEUE_KEYS)) return null;
+      if (!isNonEmptyString(body.sessionId, 128)) return null;
+      if (!isNonEmptyString(body.repoRoot, 512)) return null;
+      if (!isNonEmptyString(body.worktreeRoot, 512)) return null;
+      if (!isNonEmptyString(body.branch, 128)) return null;
+      if (!isOptionalString(body.targetBranch, 128)) return null;
+      if (!isOptionalString(body.summary, 500)) return null;
+      return {
+        action: body.action,
+        sessionId: body.sessionId.trim(),
+        repoRoot: body.repoRoot.trim(),
+        worktreeRoot: body.worktreeRoot.trim(),
+        branch: body.branch.trim(),
+        targetBranch: body.targetBranch ? body.targetBranch.trim() : "main",
+        ...(body.summary ? { summary: body.summary.trim() } : {}),
+      };
+    }
+
+    case "merge.process": {
+      if (!hasOnlyAllowedKeys(body, MERGE_PROCESS_KEYS)) return null;
+      if (!isNonEmptyString(body.repoRoot, 512)) return null;
+      if (body.skipVerify !== undefined && typeof body.skipVerify !== "boolean") return null;
+      return {
+        action: body.action,
+        repoRoot: body.repoRoot.trim(),
+        ...(body.skipVerify !== undefined ? { skipVerify: body.skipVerify } : {}),
+      };
+    }
+
+    case "merge.list": {
+      if (!hasOnlyAllowedKeys(body, MERGE_PROCESS_KEYS)) return null;
+      if (body.repoRoot !== undefined && !isNonEmptyString(body.repoRoot, 512)) return null;
+      return {
+        action: body.action,
+        ...(body.repoRoot ? { repoRoot: body.repoRoot.trim() } : {}),
+      };
+    }
+
+    case "conflict.prioritize": {
+      if (!hasOnlyAllowedKeys(body, CONFLICT_PRIORITIZE_KEYS)) return null;
+      if (!isNonEmptyString(body.winnerSessionId, 128)) return null;
+      if (!isNonEmptyString(body.loserSessionId, 128)) return null;
+      if (!isOptionalString(body.filePath, 1024)) return null;
+      if (!isOptionalString(body.roomId, 128)) return null;
+      return {
+        action: body.action,
+        winnerSessionId: body.winnerSessionId.trim(),
+        loserSessionId: body.loserSessionId.trim(),
+        ...(body.filePath ? { filePath: body.filePath.trim() } : {}),
+        ...(body.roomId ? { roomId: body.roomId.trim() } : {}),
+      };
+    }
+
+    case "test.smart": {
+      if (!hasOnlyAllowedKeys(body, TEST_SMART_KEYS)) return null;
+      if (!isOptionalString(body.projectRoot, 512)) return null;
+      if (body.files !== undefined && !isStringArray(body.files, 100, 1024)) return null;
+      if (!isOptionalString(body.diffBase, 64)) return null;
+      const maxTests = clampInt(body.maxTests, 1, 100, undefined);
+      if (maxTests === null) return null;
+      return {
+        action: body.action,
+        ...(body.projectRoot ? { projectRoot: body.projectRoot.trim() } : {}),
+        ...(body.files ? { files: body.files.map((f) => f.trim()) } : {}),
+        ...(body.diffBase ? { diffBase: body.diffBase.trim() } : {}),
+        ...(maxTests !== undefined ? { maxTests } : {}),
+      };
+    }
+
+    case "remote.alert.raise": {
+      if (!hasOnlyAllowedKeys(body, REMOTE_ALERT_RAISE_KEYS)) return null;
+      if (!isOptionalString(body.kind, 48)) return null;
+      if (!isOptionalString(body.severity, 16)) return null;
+      if (!isOptionalString(body.sessionId, 128)) return null;
+      if (!isNonEmptyString(body.title, 200)) return null;
+      if (!isOptionalString(body.body, 2000)) return null;
+      if (
+        body.payload !== undefined &&
+        (!body.payload || typeof body.payload !== "object" || Array.isArray(body.payload))
+      ) {
+        return null;
+      }
+      return {
+        action: body.action,
+        ...(body.kind ? { kind: body.kind.trim() } : {}),
+        ...(body.severity ? { severity: body.severity.trim() } : {}),
+        ...(body.sessionId ? { sessionId: body.sessionId.trim() } : {}),
+        title: body.title.trim(),
+        ...(body.body ? { body: body.body.trim() } : {}),
+        ...(body.payload ? { payload: body.payload } : {}),
+      };
+    }
+
+    case "remote.alert.resolve": {
+      if (!hasOnlyAllowedKeys(body, REMOTE_ALERT_RESOLVE_KEYS)) return null;
+      const alertId = clampInt(body.alertId, 1, Number.MAX_SAFE_INTEGER, undefined);
+      if (!alertId) return null;
+      if (!isOptionalString(body.resolution, 120)) return null;
+      return {
+        action: body.action,
+        alertId,
+        ...(body.resolution ? { resolution: body.resolution.trim() } : {}),
+      };
+    }
+
+    case "remote.alert.list": {
+      if (!hasOnlyAllowedKeys(body, REMOTE_ALERT_LIST_KEYS)) return null;
+      if (!isOptionalString(body.status, 16)) return null;
+      const limit = clampInt(body.limit, 1, 200, undefined);
+      if (limit === null) return null;
+      return {
+        action: body.action,
+        ...(body.status ? { status: body.status.trim() } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      };
+    }
+
     default:
       return null;
   }
@@ -1261,10 +1696,20 @@ const ADMIN_ONLY_ACTIONS = new Set([
   "agent.sweep",
   "steering.push",
   "steering.clear",
+  "worktree.ensure",
+  "merge.enqueue",
+  "merge.process",
+  "conflict.prioritize",
+  "test.smart",
+  "remote.alert.resolve",
+  "remote.alert.list",
 ]);
 
 function isAdminOnlyAction(parsed) {
   if (ADMIN_ONLY_ACTIONS.has(parsed.action)) {
+    return true;
+  }
+  if ((parsed.action === "build.lock.release" || parsed.action === "port.lease.release") && parsed.force) {
     return true;
   }
   if (
@@ -1435,7 +1880,7 @@ export async function GET(request) {
         if (!filter.sessionId && status === 400) return null;
         throw err;
       });
-    const [agents, claims, initialConflicts, rawRooms, events, settings, antigravityLeases, audit] =
+    const [agents, claims, initialConflicts, rawRooms, events, settings, antigravityLeases, audit, buildLocks, portLeases, mergeQueue, remoteAlerts] =
       await Promise.all([
         listAgents(filter),
         getPlannedVsActual({ ...filter, activeOnly: true, eventLimit: 200, claimLimit: 100 }),
@@ -1445,6 +1890,10 @@ export async function GET(request) {
         getBoardSettings(projectRoot),
         readAntigravityLeases(),
         listAuditFn ? Promise.resolve(listAuditFn({ ...filter, limit: 50 })).catch(() => []) : Promise.resolve([]),
+        Promise.resolve(getBuildLockStatus()).catch(() => []),
+        Promise.resolve(listPortLeases()).catch(() => []),
+        Promise.resolve(listMergeQueue(filter)).catch(() => []),
+        Promise.resolve(listRemoteAlerts({ status: "open", limit: 30 })).catch(() => []),
       ]);
     const drift =
       claims && typeof claims === "object"
@@ -1509,6 +1958,10 @@ export async function GET(request) {
         antigravityLeases,
         shadowBackups: typeof listShadowBackups === "function" ? listShadowBackups() : [],
         setup: getCachedSetupStatus(),
+        buildLocks,
+        portLeases,
+        mergeQueue,
+        remoteAlerts,
       },
       200
     );
@@ -1566,11 +2019,17 @@ export async function POST(request) {
       case "agent.heartbeat": {
         const { action: _a, sessionId, ...patch } = parsed;
         const res = await heartbeat(sessionId, patch);
+        if (res === null) {
+          return jsonResponse({ error: "Resource not found" }, 404);
+        }
         notifyBoardMutation(parsed);
         return jsonResponse(res, 200);
       }
       case "agent.end": {
-        const res = await endAgent(parsed.sessionId, { status: parsed.status });
+        const res = await endAgent(parsed.sessionId, {
+          status: parsed.status,
+          ...(parsed.worktreePath ? { worktreePath: parsed.worktreePath } : {}),
+        });
         notifyBoardMutation(parsed);
         return jsonResponse(res, 200);
       }
@@ -1689,6 +2148,37 @@ export async function POST(request) {
           approvalToken: undefined,
         });
 
+        const effectiveCwd = parsed.cwd || parsed.projectRoot || "";
+        if (effectiveCwd && Array.isArray(parsed.paths) && parsed.paths.length > 0 && Array.isArray(conflicts)) {
+          const wsProfile = getWorkspacePermissionProfile(effectiveCwd);
+          if (wsProfile?.exists && wsProfile.rules.length > 0) {
+            for (const targetPath of parsed.paths) {
+              let resolvedTarget = targetPath;
+              if (path.isAbsolute(targetPath)) {
+                try {
+                  resolvedTarget = fs.realpathSync(targetPath);
+                } catch {
+                  resolvedTarget = path.resolve(targetPath);
+                }
+              }
+              const normRel = path.isAbsolute(resolvedTarget)
+                ? path.relative(wsProfile.cwd, resolvedTarget).replace(/\\/g, "/")
+                : resolvedTarget.replace(/\\/g, "/").replace(/^\.\//, "");
+              if (evaluateOrderedPermissions(wsProfile.rules, [normRel]) === "deny") {
+                conflicts.push({
+                  path: targetPath,
+                  otherSessionId: parsed.sessionId || "workspace-policy",
+                  otherHarness: "workspace-policy",
+                  otherTask: "",
+                  reason: "workspace_permission_deny",
+                  severity: "high",
+                  detail: `Denied by workspace permission profile for ${wsProfile.cwd}`,
+                });
+              }
+            }
+          }
+        }
+
         if (override) {
           if (typeof recordAudit === "function") {
             await recordAudit({
@@ -1730,12 +2220,14 @@ export async function POST(request) {
           ).catch(() => null);
           const policy = settings?.conflict_policy || settings?.conflictPolicy;
           const autoOpen = Boolean(settings?.auto_open_on_conflict ?? settings?.autoOpenOnConflict);
-          if (
+          const first = conflicts[0];
+          if (first?.conflictRoomId) {
+            conflictRoom = { id: first.conflictRoomId, reused: true };
+          } else if (
             autoOpen &&
             (policy === "warn" || policy === "block") &&
             typeof meetingRoom.createRoom === "function"
           ) {
-            const first = conflicts[0];
             const members = [parsed.sessionId, first?.otherSessionId].filter(
               (m) => m && m !== "__anonymous__"
             );
@@ -1764,6 +2256,12 @@ export async function POST(request) {
           notifyBoardMutation(parsed);
         }
 
+        const scopeFenceBlocked =
+          Array.isArray(conflicts) && conflicts.some((c) => c && c.reason === "scope_fence_violation");
+        const workspaceBlocked =
+          Array.isArray(conflicts) && conflicts.some((c) => c && c.reason === "workspace_permission_deny");
+        const policyBlocked = scopeFenceBlocked || workspaceBlocked;
+
         if (shellGuard !== null) {
           const worktreeLevel =
             shellGuard.some((f) => f.worktreeLevel) ||
@@ -1774,7 +2272,21 @@ export async function POST(request) {
               shellGuard,
               worktreeLevel,
               taintBlocked,
-              ...(taintBlocked ? { taintBlockReason, policy: "block" } : {}),
+              ...(scopeFenceBlocked ? { scopeFenceBlocked: true } : {}),
+              ...(workspaceBlocked ? { workspaceDenied: true } : {}),
+              ...(taintBlocked || policyBlocked ? { ...(taintBlocked ? { taintBlockReason } : {}), policy: "block" } : {}),
+              ...(conflictRoom ? { conflictRoom } : {}),
+            },
+            200
+          );
+        }
+        if (policyBlocked) {
+          return jsonResponse(
+            {
+              conflicts,
+              policy: "block",
+              ...(scopeFenceBlocked ? { scopeFenceBlocked: true } : {}),
+              ...(workspaceBlocked ? { workspaceDenied: true } : {}),
               ...(conflictRoom ? { conflictRoom } : {}),
             },
             200
@@ -1788,21 +2300,42 @@ export async function POST(request) {
       case "shadow.backup": {
         const res = shadowBackupFiles(parsed.paths, {
           baseDir: parsed.cwd || parsed.projectRoot || undefined,
+          ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
+          ...(parsed.checkpointId ? { checkpointId: parsed.checkpointId } : {}),
+          ...(parsed.createdPaths ? { createdPaths: parsed.createdPaths } : {}),
         });
         notifyBoardMutation(parsed);
         return jsonResponse(res, 200);
       }
       case "shadow.list":
         return jsonResponse(listShadowBackups(), 200);
+      case "shadow.seal": {
+        const res = sealShadowBackup(parsed.id, parsed.hashes, {
+          baseDir: parsed.cwd || parsed.projectRoot || undefined,
+        });
+        notifyBoardMutation(parsed);
+        return jsonResponse(res, 200);
+      }
       case "shadow.restore": {
         const res = restoreShadowBackup(parsed.id, {
           ...(parsed.onlyPaths ? { onlyPaths: parsed.onlyPaths } : {}),
+          ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
+          ...(parsed.dryRun !== undefined ? { dryRun: parsed.dryRun } : {}),
+          ...(parsed.force !== undefined ? { force: parsed.force } : {}),
+          ...(parsed.cwd ? { cwd: parsed.cwd } : {}),
+          ...(parsed.projectRoot ? { projectRoot: parsed.projectRoot } : {}),
         });
         if (typeof recordAudit === "function") {
           await recordAudit({
             action: "shadow_restore",
             actor: "human",
-            details: { id: parsed.id, onlyPaths: parsed.onlyPaths || null },
+            details: {
+              id: parsed.id,
+              onlyPaths: parsed.onlyPaths || null,
+              sessionId: parsed.sessionId || null,
+              dryRun: Boolean(parsed.dryRun),
+              force: Boolean(parsed.force),
+            },
           });
         }
         notifyBoardMutation(parsed);
@@ -1936,7 +2469,18 @@ export async function POST(request) {
         return jsonResponse(res, 200);
       }
       case "handoff.create": {
-        const res = await meetingRoom.createHandoff(parsed);
+        let handoffPayload = parsed;
+        if (!parsed.roomId) {
+          const room = await meetingRoom.createRoom({
+            topic: `Shift handoff: ${parsed.from}`,
+            mode: "handoff",
+            createdBy: parsed.from,
+            ...(parsed.projectRoot ? { projectRoot: parsed.projectRoot } : {}),
+            members: [parsed.from],
+          });
+          handoffPayload = { ...parsed, roomId: room.id };
+        }
+        const res = await meetingRoom.createHandoff(handoffPayload);
         notifyBoardMutation(parsed);
         return jsonResponse(res, 200);
       }
@@ -2015,6 +2559,73 @@ export async function POST(request) {
         const result = clearSteeringSession(parsed.sessionId);
         return jsonResponse({ ok: true, ...result }, 200);
       }
+      case "build.lock.acquire": {
+        const res = await acquireBuildLock(parsed);
+        notifyBoardMutation(parsed);
+        return jsonResponse(res, 200);
+      }
+      case "build.lock.release": {
+        const res = await releaseBuildLock(parsed);
+        notifyBoardMutation(parsed);
+        return jsonResponse(res, 200);
+      }
+      case "build.lock.status":
+        return jsonResponse({ locks: await getBuildLockStatus() }, 200);
+      case "port.lease.acquire": {
+        const res = await acquirePortLease(parsed);
+        notifyBoardMutation(parsed);
+        return jsonResponse(res, 200);
+      }
+      case "port.lease.release": {
+        const res = await releasePortLease(parsed);
+        notifyBoardMutation(parsed);
+        return jsonResponse(res, 200);
+      }
+      case "port.lease.list":
+        return jsonResponse({ leases: await listPortLeases() }, 200);
+      case "worktree.ensure": {
+        const res = await ensureAgentWorktree(parsed);
+        notifyBoardMutation(parsed);
+        return jsonResponse(res, 200);
+      }
+      case "merge.enqueue": {
+        const res = await enqueueMerge(parsed);
+        notifyBoardMutation(parsed);
+        return jsonResponse(res, 200);
+      }
+      case "merge.process": {
+        const res = await processMergeQueue(parsed);
+        notifyBoardMutation(parsed);
+        return jsonResponse(res, 200);
+      }
+      case "merge.list":
+        return jsonResponse({ queue: await listMergeQueue(parsed) }, 200);
+      case "conflict.prioritize": {
+        const res = await prioritizeConflict(parsed);
+        notifyBoardMutation(parsed);
+        return jsonResponse(res, 200);
+      }
+      case "test.smart": {
+        const res = selectAffectedTests({
+          repoRoot: parsed.projectRoot || process.cwd(),
+          files: parsed.files || null,
+          diffBase: parsed.diffBase || "HEAD",
+          maxTests: parsed.maxTests || 25,
+        });
+        return jsonResponse(res, 200);
+      }
+      case "remote.alert.raise": {
+        const res = await raiseRemoteAlert(parsed);
+        notifyBoardMutation(parsed);
+        return jsonResponse(res, 200);
+      }
+      case "remote.alert.resolve": {
+        const res = await resolveRemoteAlert(parsed.alertId, parsed.resolution);
+        notifyBoardMutation(parsed);
+        return jsonResponse(res, 200);
+      }
+      case "remote.alert.list":
+        return jsonResponse({ alerts: await listRemoteAlerts(parsed) }, 200);
       default:
         return jsonResponse({ error: "Invalid request payload" }, 400);
     }

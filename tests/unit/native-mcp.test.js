@@ -1165,9 +1165,14 @@ describe("/api/native-mcp security and ContextForge integration", () => {
     );
     assert.equal(singleRes.status, 200);
     assert.equal(fs.existsSync(revFile), true);
-    const firstRev = fs.readFileSync(revFile, "utf8");
-    assert.match(firstRev, /^\d+\n$/);
-    assert.ok(Number(firstRev.trim()) > 0);
+    const firstRevRaw = fs.readFileSync(revFile, "utf8");
+    const firstRevLines = firstRevRaw.trim().split("\n");
+    assert.equal(firstRevLines.length, 1);
+    const firstRev = JSON.parse(firstRevLines[0]);
+    assert.ok(firstRev.toolsRev > 0);
+    assert.equal(firstRev.modeRev, 0);
+    assert.equal(firstRev.rev, firstRev.toolsRev);
+    assert.equal(firstRev.event, "notifications/tools/list_changed");
 
     await new Promise((resolve) => setTimeout(resolve, 5));
 
@@ -1183,9 +1188,12 @@ describe("/api/native-mcp security and ContextForge integration", () => {
       })
     );
     assert.equal(batchRes.status, 200);
-    const secondRev = fs.readFileSync(revFile, "utf8");
-    assert.match(secondRev, /^\d+\n$/);
-    assert.ok(Number(secondRev.trim()) >= Number(firstRev.trim()));
+    const secondRevRaw = fs.readFileSync(revFile, "utf8");
+    const secondRevLines = secondRevRaw.trim().split("\n");
+    assert.equal(secondRevLines.length, 1);
+    const secondRev = JSON.parse(secondRevLines[0]);
+    assert.ok(secondRev.toolsRev > firstRev.toolsRev);
+    assert.ok(secondRev.rev > firstRev.rev);
   });
 
   it("saves, lists, validates, and deletes custom MCP presets with 0600 file mode", async () => {
@@ -1489,9 +1497,11 @@ describe("/api/native-mcp security and ContextForge integration", () => {
     assert.deepEqual(reenabledControl.activeMcpServers, ["context7", "obsidian"]);
 
     const revLinesAfterEnable = fs.readFileSync(process.env.MCP_TOOLS_REV_FILE, "utf8").trim().split("\n");
-    assert.equal(revLinesAfterEnable.length, 2);
-    const revEvent2 = JSON.parse(revLinesAfterEnable[1]);
+    assert.equal(revLinesAfterEnable.length, 1);
+    const revEvent2 = JSON.parse(revLinesAfterEnable[0]);
     assert.equal(revEvent2.event, "notifications/tools/list_changed");
     assert.equal(revEvent2.server, "obsidian");
+    assert.ok(revEvent2.toolsRev > revEvent1.toolsRev);
+    assert.ok(revEvent2.rev > revEvent1.rev);
   });
 });

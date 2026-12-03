@@ -4,9 +4,11 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  approvePendingMemory,
   getBoundedMemorySnapshot,
   listPendingMemory,
   proposeBoundedMemoryWrite,
+  rejectPendingMemory,
   sanitizeFtsQuery,
   searchCrossHarnessSessions,
 } from "@/lib/knowledge/sessionSearch";
@@ -317,5 +319,41 @@ describe("sessionSearch", () => {
         envFixture
       )
     ).toThrow(/Invalid target/);
+  });
+
+  it("approves and rejects pending memory proposals atomically with 0600, redaction, and cap checks", () => {
+    const beforePending = listPendingMemory(envFixture);
+    expect(beforePending.count).toBe(2);
+    const [firstProposal, secondProposal] = beforePending.proposals;
+
+    const rejectRes = rejectPendingMemory(
+      secondProposal.id,
+      { reason: "superseded sk-rejectsecret1234567890" },
+      envFixture
+    );
+    expect(rejectRes.ok).toBe(true);
+    expect(rejectRes.action).toBe("rejected");
+    expect(rejectRes.proposalId).toBe(secondProposal.id);
+    expect(rejectRes.reason).not.toContain("sk-rejectsecret1234567890");
+    expect(rejectRes.pendingCount).toBe(1);
+    expect(fs.readFileSync(hermesUserFile, "utf8")).not.toContain("Prefers minimal diffs");
+
+    const approveRes = approvePendingMemory(firstProposal.id, envFixture);
+    expect(approveRes.ok).toBe(true);
+    expect(approveRes.action).toBe("approved");
+    expect(approveRes.proposalId).toBe(firstProposal.id);
+    expect(approveRes.pendingCount).toBe(0);
+    expect(fs.statSync(hermesMemoryFile).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(hermesMemoryFile, "utf8")).toContain("Use read-only SQLite for sessionSearch");
+    expect(listPendingMemory(envFixture).count).toBe(0);
+
+    const overflowRes = proposeBoundedMemoryWrite(
+      { target: "USER.md", operation: "add", content: "b".repeat(1200) },
+      envFixture
+    );
+    fs.writeFileSync(hermesUserFile, "c".repeat(300), "utf8");
+    expect(() => approvePendingMemory(overflowRes.proposal.id, envFixture)).toThrow(/exceeds cap/);
+    expect(() => approvePendingMemory("missing-id", envFixture)).toThrow(/not found/);
+    expect(() => rejectPendingMemory("missing-id", {}, envFixture)).toThrow(/not found/);
   });
 });

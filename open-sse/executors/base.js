@@ -6,6 +6,56 @@ import { dbg } from "../utils/debugLog.js";
 import { ANTHROPIC_API_VERSION, OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE } from "../providers/shared.js";
 import { resolveOpenAICompatibleApiType } from "../services/provider.js";
 
+function truncatePartString(value, limit = 4000, head = 2500, tail = 1000) {
+  if (typeof value !== "string" || value.length <= limit) return value;
+  return `${value.slice(0, head)}\n...[truncated]...\n${value.slice(-tail)}`;
+}
+
+export function compactAntigravityBodyToLimit(transformedBody, maxBytes) {
+  const contents = transformedBody?.request?.contents;
+  if (!Array.isArray(contents) || contents.length === 0) return false;
+
+  let mutated = false;
+  const keepCutoff = Math.max(0, contents.length - 2);
+  for (let i = 0; i < keepCutoff; i++) {
+    const parts = contents[i]?.parts;
+    if (!Array.isArray(parts)) continue;
+    for (let j = 0; j < parts.length; j++) {
+      const part = parts[j];
+      if (!part || typeof part !== "object") continue;
+      if (part.inlineData) {
+        parts[j] = { text: "[omitted historical media]" };
+        mutated = true;
+      } else if (typeof part.text === "string" && part.text.length > 4000) {
+        part.text = truncatePartString(part.text);
+        mutated = true;
+      } else if (part.functionResponse?.response != null) {
+        if (typeof part.functionResponse.response === "string" && part.functionResponse.response.length > 4000) {
+          part.functionResponse.response = truncatePartString(part.functionResponse.response);
+          mutated = true;
+        } else if (typeof part.functionResponse.response === "object") {
+          const serialized = JSON.stringify(part.functionResponse.response);
+          if (serialized.length > 4000) {
+            part.functionResponse.response = { result: truncatePartString(serialized) };
+            mutated = true;
+          }
+        }
+      }
+    }
+  }
+
+  if (Buffer.byteLength(JSON.stringify(transformedBody)) <= maxBytes) {
+    return mutated;
+  }
+
+  while (contents.length > 2 && Buffer.byteLength(JSON.stringify(transformedBody)) > maxBytes) {
+    contents.splice(1, 1);
+    mutated = true;
+  }
+
+  return mutated;
+}
+
 /**
  * BaseExecutor - Base class for provider executors
  */
@@ -146,17 +196,22 @@ export class BaseExecutor {
       const mergedSignal = signal ? AbortSignal.any([signal, connectCtrl.signal]) : connectCtrl.signal;
 
       try {
-        const bodyStr = JSON.stringify(transformedBody);
+        let bodyStr = JSON.stringify(transformedBody);
         const parsedMaxBytes = Number.parseInt(process.env.ANTIGRAVITY_MAX_REQUEST_BYTES || "", 10);
         const maxAntigravityBytes = Number.isFinite(parsedMaxBytes) && parsedMaxBytes > 0 ? parsedMaxBytes : 4194304;
-        if ((this.provider === "antigravity" || this.provider === "agy") && transformedBody.requestType !== "image_gen" && Buffer.byteLength(bodyStr) > maxAntigravityBytes) {
-          clearTimeout(connectTimer);
-          return {
-            response: Response.json({ error: { type: "request_too_large", message: `Antigravity request exceeds the local ${maxAntigravityBytes}-byte limit. Reduce tools or history explicitly.` } }, { status: 413 }),
-            url, headers, transformedBody,
-          };
+        if ((this.provider === "antigravity" || this.provider === "agy") && transformedBody?.requestType !== "image_gen" && Buffer.byteLength(bodyStr) > maxAntigravityBytes) {
+          compactAntigravityBodyToLimit(transformedBody, maxAntigravityBytes);
+          bodyStr = JSON.stringify(transformedBody);
+          if (Buffer.byteLength(bodyStr) > maxAntigravityBytes) {
+            clearTimeout(connectTimer);
+            return {
+              response: Response.json({ error: { type: "request_too_large", message: `Antigravity request exceeds the local ${maxAntigravityBytes}-byte limit. Reduce tools or history explicitly.` } }, { status: 413 }),
+              url, headers, transformedBody,
+            };
+          }
         }
         const fetchT0 = Date.now();
+        const fetchPerfT0 = performance.now();
         dbg("FETCH", `${this.provider.toUpperCase()} → ${url} | body=${bodyStr.length}B | connectTimeout=${timeoutMs}ms`);
         const effectiveProxyOptions = forceFreshSocketByUrl[urlIndex]
           ? { ...(proxyOptions || {}), forceFreshSocket: true }
@@ -171,6 +226,7 @@ export class BaseExecutor {
           ...(directFetch ? { directFetch } : {}),
         }, effectiveProxyOptions);
         clearTimeout(connectTimer);
+        const upstreamTtfbMs = Number((performance.now() - fetchPerfT0).toFixed(2));
         const ct = response.headers?.get?.("content-type") || "";
         const cl = response.headers?.get?.("content-length") || "?";
         dbg("FETCH", `${this.provider.toUpperCase()} ← ${response.status} | ttft=${Date.now() - fetchT0}ms | ct=${ct} | cl=${cl}`);
@@ -178,7 +234,7 @@ export class BaseExecutor {
         const retryAfter = response.headers?.get?.("retry-after")?.trim();
         if (response.status === HTTP_STATUS.RATE_LIMITED && retryAfter &&
             (/^\d+$/.test(retryAfter) ? Number(retryAfter) > 0 : Date.parse(retryAfter) > Date.now())) {
-          return { response, url, headers, transformedBody };
+          return { response, url, headers, transformedBody, upstreamTtfbMs };
         }
 
         if (await tryRetry(urlIndex, response.status, `status ${response.status}`, response)) {
@@ -195,7 +251,7 @@ export class BaseExecutor {
           continue;
         }
 
-        return { response, url, headers, transformedBody };
+        return { response, url, headers, transformedBody, upstreamTtfbMs };
       } catch (error) {
         clearTimeout(connectTimer);
         signal?.throwIfAborted();
@@ -205,8 +261,19 @@ export class BaseExecutor {
         // Connect timeout is internal — convert to retryable network error, don't propagate AbortError
         if (error.name === "AbortError" && !isConnectTimeout) throw error;
 
-        // Map network/fetch exceptions to 502 retry config; force a fresh socket on retry
-        // so a silently-dropped keep-alive socket is never reused from the pool.
+        if (isConnectTimeout) {
+          if (!forceFreshSocketByUrl[urlIndex]) {
+            forceFreshSocketByUrl[urlIndex] = true;
+            urlIndex--;
+            continue;
+          }
+          if (urlIndex + 1 < fallbackCount) {
+            log?.debug?.("RETRY", `Connect timeout on ${url}, trying fallback ${urlIndex + 1}`);
+            continue;
+          }
+          throw error;
+        }
+
         if (await tryRetry(urlIndex, HTTP_STATUS.BAD_GATEWAY, `network "${error.message}"`)) {
           forceFreshSocketByUrl[urlIndex] = true;
           urlIndex--;

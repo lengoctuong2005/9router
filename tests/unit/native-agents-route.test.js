@@ -1,4 +1,9 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { handleJsonRpcMessage } from "../../scripts/agent-board-mcp.mjs";
 
 const mockAuthorizeAdminRequest = vi.fn();
 const mockHasTrustedPeerHeaders = vi.fn();
@@ -45,6 +50,7 @@ const mockResolveGitContext = vi.fn();
 const mockShadowBackup = vi.fn();
 const mockShadowListBackups = vi.fn();
 const mockShadowRestore = vi.fn();
+const mockShadowSealBackup = vi.fn();
 const mockClassifyShellCommand = vi.fn();
 const mockListPresets = vi.fn();
 const mockImportSettingsJson = vi.fn();
@@ -118,6 +124,7 @@ vi.mock("@/lib/agents/shadowBackup", () => ({
   backup: (...args) => mockShadowBackup(...args),
   listBackups: (...args) => mockShadowListBackups(...args),
   restore: (...args) => mockShadowRestore(...args),
+  sealBackup: (...args) => mockShadowSealBackup(...args),
 }));
 
 vi.mock("@/lib/agents/shellGuard", () => ({
@@ -977,6 +984,124 @@ describe("/api/native-agents", () => {
       expect(cc2.status).toBe(200);
       const cc2Json = await cc2.json();
       expect(cc2Json).toHaveLength(1);
+    });
+
+    it("executes fs_undo end-to-end with shadowBackup.js across backup, edit, seal, restore('last'), and post-agent human-edit drift skip", async () => {
+      const actualShadow = await vi.importActual("@/lib/agents/shadowBackup");
+      mockShadowBackup.mockImplementation(actualShadow.backup);
+      mockShadowListBackups.mockImplementation(actualShadow.listBackups);
+      mockShadowRestore.mockImplementation(actualShadow.restore);
+      mockShadowSealBackup.mockImplementation(actualShadow.sealBackup);
+      mockAuthorizeAdminRequest.mockResolvedValue({ ok: true, settings: {} });
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-fs-undo-e2e-"));
+      const prevDataDir = process.env.DATA_DIR;
+      process.env.DATA_DIR = path.join(tmpDir, "data");
+      const workDir = path.join(tmpDir, "repo");
+      fs.mkdirSync(workDir, { recursive: true });
+      const targetFile = path.join(workDir, "app.js");
+      fs.writeFileSync(targetFile, "export const v = 1;\n");
+
+      const routeRestCaller = async (method, urlPath, body) => {
+        const res =
+          method === "GET"
+            ? await GET(makeGetRequest(urlPath.replace("/api/native-agents", "")))
+            : await POST(makePostRequest(body));
+        const json = await res.json();
+        if (!res.ok) {
+          const err = new Error(json?.error || `HTTP ${res.status}`);
+          err.status = res.status;
+          err.payload = json;
+          throw err;
+        }
+        return json;
+      };
+
+      try {
+        const write1 = await handleJsonRpcMessage(
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "file_write",
+              arguments: {
+                path: targetFile,
+                cwd: workDir,
+                content: "export const v = 2;\n",
+                sessionId: "s-undo",
+              },
+            },
+          },
+          { restCaller: routeRestCaller, env: { ...process.env, NATIVE_ACTIVITY_PATH: path.join(tmpDir, "act.jsonl") } }
+        );
+        expect(write1.result.isError).toBe(false);
+        const write1Data = JSON.parse(write1.result.content[0].text);
+        expect(write1Data.checkpointId).toBeTruthy();
+        expect(fs.readFileSync(targetFile, "utf8")).toBe("export const v = 2;\n");
+
+        const undoOk = await handleJsonRpcMessage(
+          {
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: {
+              name: "fs_undo",
+              arguments: { checkpointId: "last", cwd: workDir, sessionId: "s-undo" },
+            },
+          },
+          { restCaller: routeRestCaller, env: { ...process.env, NATIVE_ACTIVITY_PATH: path.join(tmpDir, "act.jsonl") } }
+        );
+        expect(undoOk.result.isError).toBe(false);
+        const undoOkData = JSON.parse(undoOk.result.content[0].text);
+        expect(undoOkData.restored).toEqual([fs.realpathSync(targetFile)]);
+        expect(undoOkData.skipped).toEqual([]);
+        expect(fs.readFileSync(targetFile, "utf8")).toBe("export const v = 1;\n");
+
+        const cp2 = await routeRestCaller("POST", "/api/native-agents", {
+          action: "shadow.backup",
+          sessionId: "s-undo-2",
+          paths: [targetFile],
+          cwd: workDir,
+          projectRoot: workDir,
+        });
+        const agentEdit = "export const v = 3;\n";
+        fs.writeFileSync(targetFile, agentEdit);
+        const agentSha = crypto.createHash("sha256").update(agentEdit).digest("hex");
+        await routeRestCaller("POST", "/api/native-agents", {
+          action: "shadow.seal",
+          id: cp2.id,
+          hashes: { [targetFile]: agentSha },
+          cwd: workDir,
+          projectRoot: workDir,
+        });
+
+        fs.writeFileSync(targetFile, "export const v = 999;\n");
+
+        const undoDrift = await handleJsonRpcMessage(
+          {
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: {
+              name: "fs_undo",
+              arguments: { checkpointId: "last", cwd: workDir, sessionId: "s-undo-2" },
+            },
+          },
+          { restCaller: routeRestCaller, env: { ...process.env, NATIVE_ACTIVITY_PATH: path.join(tmpDir, "act.jsonl") } }
+        );
+        expect(undoDrift.result.isError).toBe(false);
+        const driftData = JSON.parse(undoDrift.result.content[0].text);
+        expect(driftData.restored).toEqual([]);
+        expect(driftData.skipped).toEqual([
+          { path: fs.realpathSync(targetFile), reason: "modified_after_agent_edit" },
+        ]);
+        expect(fs.readFileSync(targetFile, "utf8")).toBe("export const v = 999;\n");
+      } finally {
+        if (prevDataDir === undefined) delete process.env.DATA_DIR;
+        else process.env.DATA_DIR = prevDataDir;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     });
   });
 });

@@ -360,6 +360,45 @@ describe("rust suite binaries", () => {
     );
     expect(pyRes.code).toBe(0);
     expect(pyRes.stderr).toContain("[PYTHON SYNTAX ERROR]");
+
+    server = await startMockServer((req, res, body) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, alertsCreated: 0, file: body?.filePath }));
+    });
+    const jsOk = path.join(tmpDir, "api.js");
+    fs.writeFileSync(jsOk, "export function greet(name) { return name; }\n");
+    const driftRes = await runBin(
+      VERIFIER_BIN,
+      [],
+      JSON.stringify({ cwd: tmpDir, session_id: "sess-1", tool_input: { file_path: jsOk } }),
+      { HOME: tmpHome, NINEROUTER_PORT: String(server.port) }
+    );
+    expect(driftRes.code).toBe(0);
+    expect(driftRes.stderr).toBe("");
+    expect(server.requests).toHaveLength(1);
+    expect(server.requests[0].url).toBe("/api/native-agents/contract-drift");
+    expect(server.requests[0].body).toMatchObject({
+      repoRoot: tmpDir,
+      filePath: jsOk,
+      sessionId: "sess-1",
+    });
+
+    const pyOk = path.join(tmpDir, "mod.py");
+    fs.writeFileSync(pyOk, "def py_export(a, b):\n    return a + b\n");
+    const pyDriftRes = await runBin(
+      VERIFIER_BIN,
+      [],
+      JSON.stringify({ cwd: tmpDir, session_id: "sess-1", tool_input: { file_path: pyOk } }),
+      { HOME: tmpHome, NINEROUTER_PORT: String(server.port) }
+    );
+    expect(pyDriftRes.code).toBe(0);
+    expect(pyDriftRes.stderr).toBe("");
+    expect(server.requests).toHaveLength(2);
+    expect(server.requests[1].body).toMatchObject({
+      repoRoot: tmpDir,
+      filePath: pyOk,
+      sessionId: "sess-1",
+    });
   });
 
   it("9router-agents executes --version, status --json, who, claim, release, and room open/post/read", async () => {

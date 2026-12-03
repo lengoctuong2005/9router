@@ -62,6 +62,8 @@ function getDb() {
     db = new Database(dbPath);
     db.exec("PRAGMA busy_timeout = 5000;");
     db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA synchronous = NORMAL;");
+    db.exec("PRAGMA wal_autocheckpoint = 1000;");
     db.exec(
       "CREATE TABLE IF NOT EXISTS security_taint_kv (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(scope, key))"
     );

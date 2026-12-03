@@ -3,7 +3,7 @@ import { extractCausalEnvelope } from "open-sse/utils/sessionManager.js";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getMeta, setMeta } from "../helpers/metaStore.js";
-import { syncUsageToBudgetLedger } from "../../budget/atomicBudget.js";
+import { ensureBudgetTables, finalizeUsageBudgetSync, syncUsageToBudgetLedgerInTx } from "../../budget/atomicBudget.js";
 
 function maskApiKey(key) {
   if (!key || typeof key !== "string") return null;
@@ -302,6 +302,18 @@ export async function saveRequestUsage(entry) {
     const promptTokens = tokens.prompt_tokens || tokens.input_tokens || 0;
     const completionTokens = tokens.completion_tokens || tokens.output_tokens || 0;
 
+    const dateKey = getLocalDateKey(entry.timestamp);
+    const budgetArgs = {
+      dateKey,
+      apiKey: entry.apiKey || null,
+      costUsd: entry.cost || 0,
+      sessionId: entry.sessionId || null,
+      budgetReservationId: entry.budgetReservationId || null,
+    };
+    if (budgetArgs.costUsd > 0 || budgetArgs.budgetReservationId) {
+      ensureBudgetTables(db);
+    }
+
     let inserted = false;
 
     // All 3 writes (history insert, daily upsert, lifetime counter) in ONE transaction.
@@ -351,7 +363,6 @@ export async function saveRequestUsage(entry) {
         ]
       );
 
-      const dateKey = getLocalDateKey(entry.timestamp);
       const row = db.get(`SELECT data FROM usageDaily WHERE dateKey = ?`, [dateKey]);
       const day = row ? parseJson(row.data, {}) : {
         requests: 0, promptTokens: 0, completionTokens: 0, cost: 0,
@@ -364,20 +375,14 @@ export async function saveRequestUsage(entry) {
       const cur = db.get(`SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'`);
       const next = (cur ? parseInt(cur.value, 10) : 0) + 1;
       db.run(`INSERT INTO _meta(key, value) VALUES('totalRequestsLifetime', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, [String(next)]);
+      syncUsageToBudgetLedgerInTx(db, { ...budgetArgs, isExternalAdapter: true });
       inserted = true;
     });
 
     if (inserted) {
       todayCostCache.ts = 0;
       todayCostCache.value = null;
-      syncUsageToBudgetLedger({
-        dateKey: getLocalDateKey(entry.timestamp),
-        apiKey: entry.apiKey || null,
-        costUsd: entry.cost || 0,
-        sessionId: entry.sessionId || null,
-        adapter: db,
-        budgetReservationId: entry.budgetReservationId || null,
-      });
+      finalizeUsageBudgetSync(db, { ...budgetArgs, isExternalAdapter: true });
       pushToRing(entry);
       scheduleStatsEvent("update", 250);
       if (global._usagePruneCounter === undefined) global._usagePruneCounter = 0;
@@ -850,6 +855,63 @@ export async function getUsageStats(period = "all") {
       if (new Date(r.timestamp) > new Date(epe.lastUsed)) epe.lastUsed = r.timestamp;
     }
   }
+
+  const recent15Start = new Date(now.getTime() - 15 * 60 * 1000);
+  const recent15Rows = db.all(
+    `SELECT provider, connectionId, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= ? AND timestamp <= ?`,
+    [recent15Start.toISOString(), now.toISOString()]
+  );
+  const burnByProvider = {};
+  const burnByConnection = {};
+  let burnTotalTokens = 0;
+  let burnTotalRequests = 0;
+  let burnTotalCost = 0;
+  for (const r of recent15Rows) {
+    const tok = (Number(r.promptTokens) || 0) + (Number(r.completionTokens) || 0);
+    const cost = Number(r.cost) || 0;
+    const prov = r.provider || "unknown";
+    burnTotalRequests += 1;
+    burnTotalTokens += tok;
+    burnTotalCost += cost;
+    if (!burnByProvider[prov]) {
+      burnByProvider[prov] = { requests: 0, tokens: 0, cost: 0, tokensPerMin: 0, requestsPerMin: 0 };
+    }
+    burnByProvider[prov].requests += 1;
+    burnByProvider[prov].tokens += tok;
+    burnByProvider[prov].cost += cost;
+    if (r.connectionId) {
+      if (!burnByConnection[r.connectionId]) {
+        burnByConnection[r.connectionId] = { provider: prov, requests: 0, tokens: 0, cost: 0, tokensPerMin: 0, requestsPerMin: 0 };
+      }
+      burnByConnection[r.connectionId].requests += 1;
+      burnByConnection[r.connectionId].tokens += tok;
+      burnByConnection[r.connectionId].cost += cost;
+    }
+  }
+  for (const entry of Object.values(burnByProvider)) {
+    entry.tokensPerMin = Math.round((entry.tokens / 15) * 10) / 10;
+    entry.requestsPerMin = Math.round((entry.requests / 15) * 100) / 100;
+  }
+  for (const entry of Object.values(burnByConnection)) {
+    entry.tokensPerMin = Math.round((entry.tokens / 15) * 10) / 10;
+    entry.requestsPerMin = Math.round((entry.requests / 15) * 100) / 100;
+  }
+  let concurrency = null;
+  try {
+    const { getAccountConcurrencySnapshot } = await import("@/sse/services/accountConcurrency.js");
+    concurrency = getAccountConcurrencySnapshot(now.getTime());
+  } catch {}
+  stats.burnRate15m = {
+    windowMinutes: 15,
+    requests: burnTotalRequests,
+    tokens: burnTotalTokens,
+    cost: burnTotalCost,
+    tokensPerMin: Math.round((burnTotalTokens / 15) * 10) / 10,
+    requestsPerMin: Math.round((burnTotalRequests / 15) * 100) / 100,
+    byProvider: burnByProvider,
+    byConnectionId: burnByConnection,
+  };
+  stats.concurrency = concurrency;
 
   stats.totalRequests = Object.values(stats.byProvider).reduce((sum, p) => sum + (p.requests || 0), 0);
   return stats;

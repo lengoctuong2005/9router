@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import PropTypes from "prop-types";
 import Modal from "@/shared/components/Modal";
 import Input from "@/shared/components/Input";
@@ -10,67 +10,21 @@ import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS
 import Select from "@/shared/components/Select";
 
 export default function EditConnectionModal({ isOpen, connection, proxyPools, onSave, onClose }) {
-  const [formData, setFormData] = useState({
-    name: "",
-    priority: 1,
-    apiKey: "",
-  });
-  const [azureData, setAzureData] = useState({
-    azureEndpoint: "",
-    apiVersion: "2024-10-01-preview",
-    deployment: "",
-    organization: "",
-  });
-  const [cloudflareData, setCloudflareData] = useState({ accountId: "" });
-  const [awsData, setAwsData] = useState({ profile: "", region: "", accessKeyId: "", sessionToken: "" });
-  const [clearAwsSessionToken, setClearAwsSessionToken] = useState(false);
-  const [region, setRegion] = useState("");
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState(null);
-  const [validating, setValidating] = useState(false);
-  const [validationResult, setValidationResult] = useState(null);
-  const [saving, setSaving] = useState(false);
+  if (!isOpen || !connection) return null;
 
-  useEffect(() => {
-    if (connection) {
-      setFormData({
-        name: connection.name || "",
-        priority: connection.priority || 1,
-        apiKey: "",
-      });
-      // Load Azure-specific data if present
-      if (connection.provider === "azure" && connection.providerSpecificData) {
-        setAzureData({
-          azureEndpoint: connection.providerSpecificData.azureEndpoint || "",
-          apiVersion: connection.providerSpecificData.apiVersion || "2024-10-01-preview",
-          deployment: connection.providerSpecificData.deployment || "",
-          organization: connection.providerSpecificData.organization || "",
-        });
-      }
-      if (connection.provider === "cloudflare-ai" && connection.providerSpecificData) {
-        setCloudflareData({ accountId: connection.providerSpecificData.accountId || "" });
-      }
-      if (AI_PROVIDERS?.[connection.provider]?.credentialForm === "aws") {
-        const psd = connection.providerSpecificData || {};
-        setAwsData({
-          profile: psd.profile || "",
-          region: psd.region || "",
-          accessKeyId: psd.accessKeyId || "",
-          sessionToken: "",
-        });
-        setClearAwsSessionToken(false);
-      }
-      // Load region for providers that support it (e.g. xiaomi-tokenplan)
-      const providerCfg = AI_PROVIDERS?.[connection.provider];
-      if (providerCfg?.regions) {
-        const savedRegion = connection.providerSpecificData?.region || providerCfg.defaultRegion || providerCfg.regions[0]?.id || "";
-        setRegion(savedRegion);
-      }
-      setTestResult(null);
-      setValidationResult(null);
-    }
-  }, [connection, isOpen]);
+  return (
+    <EditConnectionForm
+      key={connection.id}
+      isOpen={isOpen}
+      connection={connection}
+      proxyPools={proxyPools}
+      onSave={onSave}
+      onClose={onClose}
+    />
+  );
+}
 
+function EditConnectionForm({ isOpen, connection, proxyPools, onSave, onClose }) {
   const isOAuth = connection?.authType === "oauth";
   const isAzure = connection?.provider === "azure";
   const isCloudflareAi = connection?.provider === "cloudflare-ai";
@@ -79,6 +33,40 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
     ? (isOpenAICompatibleProvider(connection.provider) || isAnthropicCompatibleProvider(connection.provider))
     : false;
   const providerRegions = connection ? (AI_PROVIDERS?.[connection.provider]?.regions || null) : null;
+  const psd = connection?.providerSpecificData || {};
+
+  const [formData, setFormData] = useState({
+    name: connection.name || "",
+    note: psd.note || "",
+    priority: connection.priority || 1,
+    apiKey: "",
+  });
+  const [azureData, setAzureData] = useState({
+    azureEndpoint: isAzure ? (psd.azureEndpoint || "") : "",
+    apiVersion: isAzure ? (psd.apiVersion || "2024-10-01-preview") : "2024-10-01-preview",
+    deployment: isAzure ? (psd.deployment || "") : "",
+    organization: isAzure ? (psd.organization || "") : "",
+  });
+  const [cloudflareData, setCloudflareData] = useState({
+    accountId: isCloudflareAi ? (psd.accountId || "") : "",
+  });
+  const [awsData, setAwsData] = useState({
+    profile: usesAwsCredentialForm ? (psd.profile || "") : "",
+    region: usesAwsCredentialForm ? (psd.region || "") : "",
+    accessKeyId: usesAwsCredentialForm ? (psd.accessKeyId || "") : "",
+    sessionToken: "",
+  });
+  const [clearAwsSessionToken, setClearAwsSessionToken] = useState(false);
+  const [region, setRegion] = useState(() => {
+    const providerCfg = AI_PROVIDERS?.[connection.provider];
+    if (!providerCfg?.regions) return "";
+    return psd.region || providerCfg.defaultRegion || providerCfg.regions[0]?.id || "";
+  });
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState(null);
+  const [validating, setValidating] = useState(false);
+  const [validationResult, setValidationResult] = useState(null);
+  const [saving, setSaving] = useState(false);
 
   // Build providerSpecificData for region-aware providers
   const buildRegionSpecificData = () => {
@@ -198,14 +186,21 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
       if (providerRegions && region) {
         updates.providerSpecificData = buildRegionSpecificData();
       }
-      
+
+      const trimmedNote = formData.note.trim();
+      const existingNote = (connection.providerSpecificData?.note || "").trim();
+      if (trimmedNote !== existingNote) {
+        updates.providerSpecificData = {
+          ...(updates.providerSpecificData || {}),
+          note: trimmedNote || null,
+        };
+      }
+
       await onSave(updates);
     } finally {
       setSaving(false);
     }
   };
-
-  if (!connection) return null;
 
   return (
     <Modal isOpen={isOpen} title="Edit Connection" onClose={onClose}>
@@ -215,6 +210,12 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
           value={formData.name}
           onChange={(e) => setFormData({ ...formData, name: e.target.value })}
           placeholder={isOAuth ? "Account name" : "Production Key"}
+        />
+        <Input
+          label="Note"
+          value={formData.note}
+          onChange={(e) => setFormData({ ...formData, note: e.target.value })}
+          placeholder="Optional note (status & tier badges update automatically)"
         />
         {isOAuth && connection.email && (
           <div className="bg-sidebar/50 p-3 rounded-lg">

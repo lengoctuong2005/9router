@@ -224,6 +224,7 @@ export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADL
 // only ever one outstanding reader.read() at a time.
 export function reconstructStream(head, reader, pendingRead = null) {
   let pending = pendingRead;
+  if (pending) pending.catch(() => {});
   return new ReadableStream({
     start(controller) {
       for (const chunk of head) controller.enqueue(chunk);
@@ -241,7 +242,7 @@ export function reconstructStream(head, reader, pendingRead = null) {
         pending.catch(() => {});
         pending = null;
       }
-      try { reader.cancel(reason); } catch { /* already closed */ }
+      try { reader?.cancel?.(reason)?.catch?.(() => {}); } catch {}
     },
   });
 }
@@ -395,6 +396,42 @@ async function readWithOptionalTimeout(reader, timeoutMs) {
   }
 }
 
+function isToolCallSSELine(line) {
+  const parsed = parseSSELine(line.trimStart());
+  if (!parsed || parsed.done) return false;
+  if (typeof parsed.type === "string" && !Array.isArray(parsed.choices)) {
+    if (
+      parsed.type === CLAUDE_EVENT.CONTENT_BLOCK_START &&
+      (parsed.content_block?.type === CLAUDE_BLOCK.TOOL_USE ||
+        parsed.content_block?.type === CLAUDE_BLOCK.SERVER_TOOL_USE)
+    ) {
+      return true;
+    }
+    if (parsed.type === CLAUDE_EVENT.CONTENT_BLOCK_DELTA && parsed.delta?.type === CLAUDE_DELTA.INPUT_JSON) {
+      return true;
+    }
+    if (RESPONSES_TOOL_ITEMS.has(parsed.item?.type)) return true;
+    if (
+      parsed.type === RESPONSES_EVENT.FUNCTION_CALL_ARGUMENTS_DELTA ||
+      parsed.type === RESPONSES_EVENT.CUSTOM_TOOL_CALL_INPUT_DELTA
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (Array.isArray(parsed.choices)) {
+    return parsed.choices.some(
+      (c) =>
+        (Array.isArray(c.delta?.tool_calls) && c.delta.tool_calls.length > 0) ||
+        (Array.isArray(c.message?.tool_calls) && c.message.tool_calls.length > 0)
+    );
+  }
+  if (Array.isArray(parsed.candidates)) {
+    return parsed.candidates.some((c) => c.content?.parts?.some((p) => Boolean(p?.functionCall)));
+  }
+  return false;
+}
+
 export function createStitchingStream(primaryResponse, { onMidStreamDrop, maxHeadWaitMs, signal } = {}) {
   if (!primaryResponse?.body) return primaryResponse;
 
@@ -405,6 +442,7 @@ export function createStitchingStream(primaryResponse, { onMidStreamDrop, maxHea
   let accumulatedText = "";
   let sawTerminal = false;
   let sawDone = false;
+  let sawToolCall = false;
   let isClaudeStream = false;
   let chunksEmitted = 0;
   let textBuf = "";
@@ -423,6 +461,7 @@ export function createStitchingStream(primaryResponse, { onMidStreamDrop, maxHea
         isClaudeStream = true;
       }
     }
+    if (isToolCallSSELine(line)) sawToolCall = true;
     accumulatedText += extractTextFromSSELine(line);
     if (isTerminalSSELine(line)) sawTerminal = true;
     if (isDoneSSELine(line)) sawDone = true;
@@ -447,16 +486,42 @@ export function createStitchingStream(primaryResponse, { onMidStreamDrop, maxHea
         enqueueSafe(SSE_DONE_FRAME);
       };
 
+      const onSignalAbort = () => {
+        cancelled = true;
+        try { reader.cancel(signal?.reason).catch(() => {}); } catch {}
+        try { fbReader?.cancel?.(signal?.reason)?.catch?.(() => {}); } catch {}
+      };
+      const detachAbort = () => {
+        if (signal) signal.removeEventListener("abort", onSignalAbort);
+      };
+      if (signal) {
+        if (signal.aborted) {
+          onSignalAbort();
+          try { controller.close(); } catch {}
+          return;
+        }
+        signal.addEventListener("abort", onSignalAbort, { once: true });
+      }
+
       let primaryError = null;
+      let hasUnterminatedTrailingFragment = false;
       try {
         while (!cancelled) {
-          if (signal?.aborted) throw signal.reason || new Error("Aborted");
+          if (signal?.aborted) {
+            onSignalAbort();
+            break;
+          }
           const { done, value } = await readWithOptionalTimeout(
             reader,
             chunksEmitted === 0 ? maxHeadWaitMs : 0
           );
           if (done) {
-            if (textBuf) scanLineMeta(textBuf);
+            if (textBuf) {
+              scanLineMeta(textBuf);
+              if (textBuf.trim().length > 0 && !parseSSELine(textBuf.trimStart())) {
+                hasUnterminatedTrailingFragment = true;
+              }
+            }
             break;
           }
           chunksEmitted++;
@@ -468,13 +533,29 @@ export function createStitchingStream(primaryResponse, { onMidStreamDrop, maxHea
         }
       } catch (err) {
         primaryError = err;
+        if (textBuf.trim().length > 0) {
+          hasUnterminatedTrailingFragment = true;
+        }
       }
 
-      if (cancelled) return;
+      if (cancelled || signal?.aborted) {
+        detachAbort();
+        try { reader.cancel(signal?.reason).catch(() => {}); } catch {}
+        try { controller.close(); } catch {}
+        return;
+      }
 
-      const needsStitch = accumulatedText.length > 0 && (primaryError !== null || !sawTerminal);
+      const needsStitch =
+        !sawToolCall &&
+        !hasUnterminatedTrailingFragment &&
+        accumulatedText.length > 0 &&
+        (primaryError !== null || !sawTerminal);
       if (!needsStitch) {
-        if (primaryError && accumulatedText.length === 0) {
+        detachAbort();
+        if (primaryError) {
+          try { reader.cancel(primaryError).catch(() => {}); } catch {}
+        }
+        if (primaryError && (accumulatedText.length === 0 || sawToolCall || hasUnterminatedTrailingFragment)) {
           errorSafe(primaryError);
           return;
         }
@@ -482,7 +563,10 @@ export function createStitchingStream(primaryResponse, { onMidStreamDrop, maxHea
         return;
       }
 
+      try { reader.cancel(primaryError || "mid_stream_drop").catch(() => {}); } catch {}
+
       if (typeof onMidStreamDrop !== "function") {
+        detachAbort();
         emitEndMarker(sawDone);
         closeSafe();
         return;
@@ -492,6 +576,7 @@ export function createStitchingStream(primaryResponse, { onMidStreamDrop, maxHea
       try {
         fallbackRes = await onMidStreamDrop({ accumulatedText, chunksEmitted, error: primaryError });
       } catch (err) {
+        detachAbort();
         const errPayload = `data: ${JSON.stringify({ error: { message: err?.message || "Mid-stream failover failed" } })}\n\n`;
         enqueueSafe(encoder.encode(errPayload));
         emitEndMarker(sawDone);
@@ -499,7 +584,15 @@ export function createStitchingStream(primaryResponse, { onMidStreamDrop, maxHea
         return;
       }
 
-      if (cancelled || !fallbackRes?.body) {
+      if (cancelled || signal?.aborted || !fallbackRes?.body) {
+        detachAbort();
+        if (fallbackRes?.body) {
+          try { fallbackRes.body.cancel(signal?.reason || "cancelled").catch(() => {}); } catch {}
+        }
+        if (cancelled || signal?.aborted) {
+          try { controller.close(); } catch {}
+          return;
+        }
         emitEndMarker(sawDone);
         closeSafe();
         return;
@@ -507,6 +600,7 @@ export function createStitchingStream(primaryResponse, { onMidStreamDrop, maxHea
 
       const fbCt = (fallbackRes.headers?.get?.("content-type") || "").toLowerCase();
       if (fbCt && !fbCt.includes("text/event-stream") && !fbCt.includes("octet-stream")) {
+        detachAbort();
         try { await fallbackRes.body.cancel(); } catch {}
         emitEndMarker(sawDone);
         closeSafe();
@@ -591,9 +685,12 @@ export function createStitchingStream(primaryResponse, { onMidStreamDrop, maxHea
           enqueueSafe(encoder.encode(errPayload));
         }
       } finally {
+        detachAbort();
         if (!cancelled) {
           emitEndMarker(fbSawDone);
           closeSafe();
+        } else {
+          try { controller.close(); } catch {}
         }
       }
     },

@@ -314,23 +314,27 @@ function inspectFilterSSELine(line) {
     let text = "";
     let finishReason = null;
     let hasToolCall = false;
+    let hasThinking = false;
     if (parsed.type === CLAUDE_EVENT.CONTENT_BLOCK_DELTA) {
       const d = parsed.delta || {};
       if (d.type === CLAUDE_DELTA.TEXT && typeof d.text === "string") text = d.text;
       if (d.type === CLAUDE_DELTA.INPUT_JSON) hasToolCall = true;
+      if (d.type === CLAUDE_DELTA.THINKING || d.type === "thinking_delta" || d.type === "signature_delta") hasThinking = true;
     } else if (parsed.type === CLAUDE_EVENT.CONTENT_BLOCK_START) {
       const b = parsed.content_block || {};
       if (b.type === CLAUDE_BLOCK.TOOL_USE) hasToolCall = true;
       if (b.type === CLAUDE_BLOCK.TEXT && typeof b.text === "string") text = b.text;
+      if (b.type === CLAUDE_BLOCK.THINKING || b.type === "thinking") hasThinking = true;
     } else if (parsed.type === CLAUDE_EVENT.MESSAGE_DELTA && parsed.delta?.stop_reason) {
       finishReason = toOpenAIFinish(parsed.delta.stop_reason, FORMATS.CLAUDE);
     }
-    return { text, finishReason, hasToolCall };
+    return { text, finishReason, hasToolCall, hasThinking };
   }
 
   let text = "";
   let finishReason = null;
   let hasToolCall = false;
+  let hasThinking = false;
   for (const choice of parsed.choices || []) {
     const delta = choice.delta || choice.message || {};
     if (typeof delta.content === "string") text += delta.content;
@@ -338,12 +342,14 @@ function inspectFilterSSELine(line) {
       text += delta.content.map((p) => (typeof p?.text === "string" ? p.text : "")).join("");
     }
     if (typeof delta.output_text === "string") text += delta.output_text;
+    if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) hasThinking = true;
+    if (typeof delta.reasoning === "string" && delta.reasoning.length > 0) hasThinking = true;
     if ((Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) || delta.function_call) {
       hasToolCall = true;
     }
     if (choice.finish_reason) finishReason = String(choice.finish_reason).toLowerCase();
   }
-  return { text, finishReason, hasToolCall };
+  return { text, finishReason, hasToolCall, hasThinking };
 }
 
 function scanFilterSSEBuffer(buffer, state) {
@@ -353,6 +359,7 @@ function scanFilterSSEBuffer(buffer, state) {
     const info = inspectFilterSSELine(line);
     if (info.text) state.text += info.text;
     if (info.hasToolCall) state.hasToolCall = true;
+    if (info.hasThinking) state.hasThinking = true;
     if (info.finishReason) state.finishReason = info.finishReason;
   }
   return state;
@@ -365,12 +372,27 @@ export async function peekStreamForFilterInterruption(
     maxPeekLines = DEFAULT_MAX_PEEK_LINES,
     postTextTimeoutMs = DEFAULT_POST_TEXT_TIMEOUT_MS,
     deadlineMs = EMPTY_PEEK_DEADLINE_MS,
+    signal = null,
   } = {}
 ) {
+  if (signal?.aborted) {
+    try { await body.cancel(signal.reason); } catch {}
+    return {
+      interrupted: false,
+      timedOut: false,
+      aborted: true,
+      head: [],
+      reader: null,
+      pendingRead: null,
+      text: "",
+      finishReason: null,
+      hasToolCall: false,
+    };
+  }
   const reader = body.getReader();
   const decoder = new TextDecoder();
   const head = [];
-  const state = { text: "", finishReason: null, hasToolCall: false, pending: "" };
+  const state = { text: "", finishReason: null, hasToolCall: false, hasThinking: false, pending: "" };
   let textBuf = "";
   let pendingRead = null;
 
@@ -379,9 +401,15 @@ export async function peekStreamForFilterInterruption(
   let overallTimer = null;
   let postTextTimer = null;
   let resolveTimeout = null;
+  let onAbort = null;
   const timeoutPromise = new Promise((resolve) => {
     resolveTimeout = resolve;
     overallTimer = setTimeout(() => resolve("__deadline__"), validDeadline);
+    overallTimer.unref?.();
+    if (signal) {
+      onAbort = () => resolve("__aborted__");
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
   });
 
   const settle = (result) => {
@@ -392,6 +420,10 @@ export async function peekStreamForFilterInterruption(
     if (postTextTimer) {
       clearTimeout(postTextTimer);
       postTextTimer = null;
+    }
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+      onAbort = null;
     }
     return result;
   };
@@ -413,6 +445,23 @@ export async function peekStreamForFilterInterruption(
         finishReason: state.finishReason,
         hasToolCall: state.hasToolCall,
         error,
+      });
+    }
+
+    if (res === "__aborted__") {
+      if (pendingRead) pendingRead.catch(() => {});
+      pendingRead = null;
+      try { reader.cancel(signal?.reason).catch(() => {}); } catch {}
+      return settle({
+        interrupted: false,
+        timedOut: false,
+        aborted: true,
+        head,
+        reader: null,
+        pendingRead: null,
+        text: state.text,
+        finishReason: state.finishReason,
+        hasToolCall: state.hasToolCall,
       });
     }
 
@@ -468,8 +517,9 @@ export async function peekStreamForFilterInterruption(
       });
     }
 
-    if (!postTextTimer && state.text.trim().length > 0 && resolveTimeout) {
+    if (!postTextTimer && (state.text.trim().length > 0 || state.hasThinking) && resolveTimeout) {
       postTextTimer = setTimeout(() => resolveTimeout("__post_text_deadline__"), validPostText);
+      postTextTimer.unref?.();
     }
   }
 }

@@ -1,8 +1,10 @@
 import os from "os";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
-import { existsSync } from "fs";
-import { cleanupProviderConnections, getSettings, updateSettings, getApiKeys } from "@/lib/localDb";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
+import { cleanupProviderConnections, getProviderConnections, getSettings, updateSettings, getApiKeys } from "@/lib/localDb";
+import { getDataDir } from "@/lib/dataDir";
+import { getConsistentMachineId } from "@/shared/utils/machineId";
 import {
   enableTunnel, enableTailscale,
   isTunnelManuallyDisabled, isTunnelReconnecting, isTailscaleReconnecting,
@@ -39,6 +41,8 @@ const STARTUP_DEFER_MS = 3000;
 // Survive Next.js hot reload
 const g = global.__appSingleton ??= {
   signalHandlersRegistered: false,
+  heavyStartupScheduled: false,
+  networkMonitorInFlight: false,
   watchdogInterval: null,
   networkMonitorInterval: null,
   lastNetworkFingerprint: null,
@@ -49,14 +53,59 @@ const g = global.__appSingleton ??= {
   tailscaleAutoResumed: false,
 };
 
+export async function ensureBootCliToken() {
+  try {
+    const token = await getConsistentMachineId("9r-cli-auth");
+    if (!token) return;
+    const dir = getDataDir();
+    const tokenPath = join(dir, ".cli-token");
+    let existing = "";
+    try {
+      existing = readFileSync(tokenPath, "utf8").trim();
+    } catch {}
+    if (existing === token) return;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmpPath = join(dir, `.cli-token.tmp.${process.pid}.${Date.now()}`);
+    writeFileSync(tmpPath, `${token}\n`, { encoding: "utf8", mode: 0o600 });
+    try {
+      chmodSync(tmpPath, 0o600);
+    } catch {}
+    renameSync(tmpPath, tokenPath);
+  } catch {}
+}
+
+async function seedPreConnectTargets(recordActiveOrigin) {
+  try {
+    const [{ PROVIDERS }, connections] = await Promise.all([
+      import("open-sse/config/providers.js"),
+      getProviderConnections({ isActive: true }).catch(() => []),
+    ]);
+    if (!Array.isArray(connections)) return;
+    for (const conn of connections) {
+      const providerId = conn?.provider;
+      const transport = providerId ? PROVIDERS?.[providerId] : null;
+      const rawUrl =
+        conn?.providerSpecificData?.baseUrl ||
+        conn?.baseUrl ||
+        transport?.baseUrl ||
+        transport?.chatConfig?.baseUrl;
+      if (typeof rawUrl === "string" && rawUrl.trim()) {
+        recordActiveOrigin(rawUrl.trim());
+      }
+    }
+  } catch {}
+}
+
 export async function initializeApp() {
   try {
-    // Register cleanup + exit-respawn callback immediately so signals and
-    // unexpected cloudflared exits are handled even during the deferred window.
+    await ensureBootCliToken();
+
     if (!g.signalHandlersRegistered) {
       const cleanup = () => {
         try { removeAllDNSEntriesSync(); } catch { /* best effort */ }
         try { killAllBridges(); } catch { /* best effort */ }
+        try { globalThis.__9routerTelegramBot?.claude?.stop?.(); } catch {}
+        try { globalThis.__9routerTelegramBot?.terminal?.stop?.(); } catch {}
         killCloudflared();
         process.exit();
       };
@@ -70,10 +119,12 @@ export async function initializeApp() {
       safeRestartTunnel("unexpected-exit").catch(() => {});
     });
 
-    // Defer the heavy work — nothing here blocks incoming requests.
-    setTimeout(() => {
-      runHeavyStartup().catch((e) => console.error("[InitApp] deferred startup failed:", e.message));
-    }, STARTUP_DEFER_MS);
+    if (!g.heavyStartupScheduled) {
+      g.heavyStartupScheduled = true;
+      setTimeout(() => {
+        runHeavyStartup().catch((e) => console.error("[InitApp] deferred startup failed:", e.message));
+      }, STARTUP_DEFER_MS);
+    }
   } catch (error) {
     console.error("[InitApp] Error:", error);
   }
@@ -83,21 +134,29 @@ async function runHeavyStartup() {
   await cleanupProviderConnections();
   const settings = await getSettings();
 
-  // Auto-resume tunnel (once per process)
+  const authHardened = settings.requireLogin === true && settings.requireApiKey === true;
+
   if (settings.tunnelEnabled && !g.tunnelAutoResumed) {
     g.tunnelAutoResumed = true;
-    console.log("[InitApp] Tunnel was enabled, auto-resuming...");
-    safeRestartTunnel("startup").catch((e) => console.log("[InitApp] Tunnel resume failed:", e.message));
+    if (!authHardened) {
+      console.warn("[InitApp] Refusing tunnel auto-resume: requireLogin and requireApiKey must both be true");
+    } else {
+      console.log("[InitApp] Tunnel was enabled, auto-resuming...");
+      safeRestartTunnel("startup").catch((e) => console.log("[InitApp] Tunnel resume failed:", e.message));
+    }
   }
 
-  // Auto-resume tailscale (once per process)
   if (settings.tailscaleEnabled && !g.tailscaleAutoResumed) {
     g.tailscaleAutoResumed = true;
-    console.log("[InitApp] Tailscale was enabled, auto-resuming...");
-    safeRestartTailscale("startup").catch((e) => console.log("[InitApp] Tailscale resume failed:", e.message));
+    if (!authHardened) {
+      console.warn("[InitApp] Refusing Tailscale auto-resume: requireLogin and requireApiKey must both be true");
+    } else {
+      console.log("[InitApp] Tailscale was enabled, auto-resuming...");
+      safeRestartTailscale("startup").catch((e) => console.log("[InitApp] Tailscale resume failed:", e.message));
+    }
   }
 
-  if (settings.tunnelEnabled) ensureCloudflared().catch(() => {});
+  if (settings.tunnelEnabled && authHardened) ensureCloudflared().catch(() => {});
 
   if (settings.mitmEnabled) {
     // Sync mitmAlias DB → JSON cache so standalone MITM server can read it.
@@ -118,6 +177,20 @@ async function runHeavyStartup() {
   import("@/sse/services/backgroundTokenRefresh.js")
     .then(({ startBackgroundTokenRefresh }) => startBackgroundTokenRefresh())
     .catch((e) => console.log("[BackgroundTokenRefresh] scheduler start failed:", e.message));
+
+  import("@/lib/knowledge/dejaVuHint").then(({ syncDejaVuHintsToRtk }) => syncDejaVuHintsToRtk()).catch(() => {});
+  import("open-sse/utils/preConnectPool.js")
+    .then(async ({ recordActiveOrigin, warmTopProviders }) => {
+      await seedPreConnectTargets(recordActiveOrigin);
+      return warmTopProviders({ topN: 3 });
+    })
+    .catch(() => {});
+  import("@/shared/services/quotaAutoPark").then(({ reconcileQuotaReset }) => reconcileQuotaReset()).catch(() => {});
+  if (settings.telegramEnabled && (settings.telegramBotToken || process.env.TELEGRAM_BOT_TOKEN)) {
+    import("@/lib/telegram/botManager")
+      .then(({ startTelegramBot }) => startTelegramBot())
+      .catch((e) => console.log("[Telegram] auto-start failed:", e.message));
+  }
 }
 
 // Cheap local check: keeps the scheduler module (and its provider graph) unloaded
@@ -294,6 +367,8 @@ function startNetworkMonitor() {
   g.lastOnline = null;
 
   g.networkMonitorInterval = setInterval(async () => {
+    if (g.networkMonitorInFlight) return;
+    g.networkMonitorInFlight = true;
     try {
       const now = Date.now();
       const elapsed = now - g.lastWatchdogTick;
@@ -324,6 +399,8 @@ function startNetworkMonitor() {
       safeRestartTailscale(reason).catch(() => {});
     } catch (err) {
       console.log("[NetworkMonitor] error:", err.message);
+    } finally {
+      g.networkMonitorInFlight = false;
     }
   }, NETWORK_CHECK_INTERVAL_MS);
 

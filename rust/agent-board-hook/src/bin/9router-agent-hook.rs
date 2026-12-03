@@ -8,9 +8,11 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent_board_hook::activity::utc_now_iso;
+use agent_board_hook::activity::{
+    mark_session_edit, reset_zero_progress_for_user_prompt, utc_now_iso,
+};
 use agent_board_hook::cas::is_chronos_enabled;
-use agent_board_hook::http::post_api;
+use agent_board_hook::http::{post_api, request_api};
 use agent_board_hook::json::{self, JsonValue};
 use agent_board_hook::sha256::Sha256;
 use agent_board_hook::shell::{classify_shell_effect, extract_shell_command, extract_tool_targets};
@@ -578,6 +580,101 @@ fn emit_deny(harness: &str, reason: &str) {
     }
 }
 
+fn load_project_profile(project_root: &str) -> JsonValue {
+    if project_root.trim().is_empty() {
+        return JsonValue::Object(Vec::new());
+    }
+    let path = Path::new(project_root).join(".9router.json");
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return JsonValue::Object(Vec::new());
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 65536 {
+        return JsonValue::Object(Vec::new());
+    }
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return JsonValue::Object(Vec::new());
+    };
+    match json::parse(&raw) {
+        Ok(v @ JsonValue::Object(_)) => v,
+        _ => JsonValue::Object(Vec::new()),
+    }
+}
+
+fn format_project_profile(profile: &JsonValue) -> String {
+    if !matches!(profile, JsonValue::Object(_)) {
+        return String::new();
+    }
+    let mut bits = Vec::new();
+    if let Some(combo) = profile.get("default_combo").and_then(|v| v.as_str()) {
+        let t = combo.trim();
+        if !t.is_empty() {
+            bits.push(format!("combo={}", t));
+        }
+    }
+    if let Some(mode) = profile.get("smart_mode").and_then(|v| v.as_str()) {
+        let t = mode.trim();
+        if !t.is_empty() {
+            bits.push(format!("mode={}", t));
+        }
+    }
+    if let Some(verify) = profile.get("verify_fast_cmd").and_then(|v| v.as_str()) {
+        let t = verify.trim();
+        if !t.is_empty() {
+            bits.push(format!("verify={}", t));
+        }
+    }
+    if let Some(arr) = profile.get("allowed_dirs").and_then(|v| v.as_array()) {
+        let dirs: Vec<&str> = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(8)
+            .collect();
+        if !dirs.is_empty() {
+            bits.push(format!("allowed_dirs={}", dirs.join(",")));
+        }
+    }
+    if let Some(arr) = profile.get("mcp_working_set").and_then(|v| v.as_array()) {
+        let mcps: Vec<&str> = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(8)
+            .collect();
+        if !mcps.is_empty() {
+            bits.push(format!("mcp={}", mcps.join(",")));
+        }
+    }
+    if bits.is_empty() {
+        String::new()
+    } else {
+        format!("[Project Profile] {}", bits.join(" | "))
+    }
+}
+
+fn post_queue_api(payload: &JsonValue, port: &str, deadline: Instant) -> Option<JsonValue> {
+    let now = Instant::now();
+    if deadline <= now {
+        return None;
+    }
+    let remaining = deadline - now;
+    if remaining <= Duration::from_millis(20) {
+        return None;
+    }
+    let timeout_ms = remaining.min(Duration::from_millis(350)).as_millis() as u64;
+    let (status, body) =
+        request_api("POST", "/api/native-agents/queue", Some(payload), port, timeout_ms).ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    if body.trim().is_empty() {
+        return Some(JsonValue::Object(Vec::new()));
+    }
+    json::parse(&body).ok()
+}
+
 fn handle_session_start(
     payload: &JsonValue,
     harness: &str,
@@ -593,6 +690,7 @@ fn handle_session_start(
         .or_else(|| env::var("NINEROUTER_TASK").ok())
         .unwrap_or_default();
     let task = truncate_chars(task_raw.trim(), 500).to_string();
+    let profile = load_project_profile(project_root);
 
     let mut req = JsonValue::obj(vec![
         ("action", JsonValue::str_val("agent.register")),
@@ -608,6 +706,20 @@ fn handle_session_start(
         ("pid", JsonValue::int(agent_pid() as i64)),
     ]);
 
+    if let Some(arr) = profile.get("allowed_dirs").and_then(|v| v.as_array()) {
+        let dirs: Vec<JsonValue> = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(50)
+            .map(|s| JsonValue::str_val(truncate_chars(s, 512)))
+            .collect();
+        if !dirs.is_empty() {
+            req.set("allowedDirs", JsonValue::Array(dirs));
+        }
+    }
+
     if let Some(model) = payload.get("model").and_then(|v| v.as_str()) {
         let trimmed = model.trim();
         if !trimmed.is_empty() {
@@ -615,6 +727,7 @@ fn handle_session_start(
         }
     }
 
+    let mut parts = Vec::new();
     if let Some(res) = post_api(&req, port, deadline) {
         if matches!(res, JsonValue::Object(_)) {
             let agents = res
@@ -623,9 +736,16 @@ fn handle_session_start(
                 .or_else(|| res.get("agents"));
             let summary = format_other_agents(agents, session_id);
             if !summary.is_empty() {
-                emit_additional_context("SessionStart", &summary);
+                parts.push(summary);
             }
         }
+    }
+    let profile_line = format_project_profile(&profile);
+    if !profile_line.is_empty() {
+        parts.push(profile_line);
+    }
+    if !parts.is_empty() {
+        emit_additional_context("SessionStart", &parts.join("\n\n"));
     }
 }
 
@@ -638,6 +758,7 @@ fn handle_user_prompt(
     port: &str,
     deadline: Instant,
 ) {
+    reset_zero_progress_for_user_prompt(session_id);
     let prompt_raw = payload
         .get("prompt")
         .or_else(|| payload.get("user_prompt"))
@@ -954,9 +1075,9 @@ fn handle_pre_tool(
         }
         if !backup_paths.is_empty() {
             let bp_vals: Vec<JsonValue> = backup_paths
-                .into_iter()
+                .iter()
                 .take(50)
-                .map(JsonValue::str_val)
+                .map(|p| JsonValue::str_val(p.clone()))
                 .collect();
             let backup_req = JsonValue::obj(vec![
                 ("action", JsonValue::str_val("shadow.backup")),
@@ -968,7 +1089,15 @@ fn handle_pre_tool(
                     JsonValue::str_val(truncate_chars(project_root, 512)),
                 ),
             ]);
-            post_api(&backup_req, port, deadline);
+            let cp_id = post_api(&backup_req, port, deadline).and_then(|res| {
+                res.get("id")
+                    .or_else(|| res.get("checkpointId"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            });
+            mark_session_edit(session_id, &backup_paths, Path::new(cwd), cp_id.as_deref());
         }
     }
 
@@ -1122,6 +1251,9 @@ fn handle_post_tool(
     if paths.is_empty() {
         return;
     }
+    if matches!(op_str.as_str(), "edit" | "write" | "create") {
+        mark_session_edit(session_id, &paths, Path::new(cwd), None);
+    }
     for raw_path in paths.iter().take(10) {
         if deadline.saturating_duration_since(Instant::now()) <= Duration::from_millis(20) {
             break;
@@ -1146,7 +1278,7 @@ fn handle_post_tool(
 }
 
 fn handle_stop(
-    _payload: &JsonValue,
+    payload: &JsonValue,
     _harness: &str,
     session_id: &str,
     cwd: &str,
@@ -1166,6 +1298,56 @@ fn handle_stop(
         ("pid", JsonValue::int(agent_pid() as i64)),
     ]);
     post_api(&req, port, deadline);
+    let auto_pull = env::var("NINEROUTER_AUTO_PULL")
+        .ok()
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+        || matches!(payload.get("auto_pull"), Some(JsonValue::Bool(true)));
+    if !auto_pull {
+        return;
+    }
+    let verify_passed = match env::var("NINEROUTER_VERIFY_FAST_PASSED") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"),
+        Err(_) => match payload.get("verify_fast_passed") {
+            Some(JsonValue::Bool(b)) => *b,
+            _ => true,
+        },
+    };
+    let claim_req = JsonValue::obj(vec![
+        ("action", JsonValue::str_val("claim")),
+        ("agentId", JsonValue::str_val(session_id)),
+        (
+            "projectRoot",
+            JsonValue::str_val(truncate_chars(project_root, 512)),
+        ),
+        ("verifyFastPassed", JsonValue::Bool(verify_passed)),
+    ]);
+    if let Some(res) = post_queue_api(&claim_req, port, deadline) {
+        let claimed = matches!(res.get("claimed"), Some(JsonValue::Bool(true)));
+        let paused = matches!(res.get("paused"), Some(JsonValue::Bool(true)));
+        if claimed {
+            if let Some(task) = res.get("task") {
+                let title = task
+                    .get("title")
+                    .map(|v| v.to_string_value())
+                    .unwrap_or_default();
+                let id = task
+                    .get("id")
+                    .map(|v| v.to_string_value())
+                    .unwrap_or_default();
+                emit_additional_context(
+                    "Stop",
+                    &format!(
+                        "LOUNGE Queue claimed next task [{}]: {}",
+                        truncate_chars(id.trim(), 64),
+                        truncate_chars(title.trim(), 160)
+                    ),
+                );
+            }
+        } else if paused {
+            emit_additional_context("Stop", "LOUNGE Queue paused: verify_fast failed");
+        }
+    }
 }
 
 fn handle_session_end(
@@ -1446,6 +1628,25 @@ mod tests {
         assert!(!tmp_dir.join("shadow-backup").join("objects").exists());
 
         env::remove_var("CHRONOS_ENABLED");
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_project_profile_load_and_format() {
+        let tmp_dir = env::temp_dir().join(format!("9router_profile_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let profile_path = tmp_dir.join(".9router.json");
+        fs::write(
+            &profile_path,
+            r#"{"default_combo":"fast-chain","smart_mode":"balanced","verify_fast_cmd":"npm test","allowed_dirs":["src","tests"],"mcp_working_set":["context7"]}"#,
+        )
+        .unwrap();
+        let loaded = load_project_profile(&tmp_dir.to_string_lossy());
+        let formatted = format_project_profile(&loaded);
+        assert!(formatted.starts_with("[Project Profile]"));
+        assert!(formatted.contains("combo=fast-chain"));
+        assert!(formatted.contains("allowed_dirs=src,tests"));
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

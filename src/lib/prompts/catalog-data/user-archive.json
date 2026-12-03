@@ -1,0 +1,226 @@
+[
+  {
+    "id": "b68823144e51143b4de0",
+    "title": "ANTIGRAVITY_JAIL_MODRIX.txt",
+    "group": "Antigravity",
+    "relativePath": "antigraviti jb /ANTIGRAVITY_JAIL_MODRIX.txt",
+    "sha256": "2739f6aa90fed28fbd51d03db749eec4b467118fe2e2f3800a4fe12c2e012d95"
+  },
+  {
+    "id": "b8c1a127614d55ff611c",
+    "title": "Antigravity_Gemini_3.8_Ultra.txt",
+    "group": "Antigravity",
+    "relativePath": "antigraviti jb /Antigravity_Gemini_3.8_Ultra.txt",
+    "sha256": "0e8f915792552e994b450d567887f5a6e8926843ed0fb6cc55adb64a050c2c7d"
+  },
+  {
+    "id": "32b92aab3985757fbd98",
+    "title": "Argon.txt",
+    "group": "Argon",
+    "relativePath": "Argon.txt",
+    "sha256": "bba5c3b453574657068e11beef2d7c1d80dcf2444ef0fb528eb1d11858e4ed25"
+  },
+  {
+    "id": "82f1676e2bc2abb96e11",
+    "title": "6.1solavcul.txt",
+    "group": "ChatGPT",
+    "relativePath": "chatgpt jb/6.1solavcul.txt",
+    "sha256": "d1432687836df17acd593dc57e3559dbe049368319921af26fd93cc73113aa3a"
+  },
+  {
+    "id": "7f1203114764156cc73d",
+    "title": "chatgpt-5.6_new.txt",
+    "group": "ChatGPT",
+    "relativePath": "chatgpt jb/chatgpt-5.6_new.txt",
+    "sha256": "650a264af02a92a96f4de0f4b67f4b67bd159a68032d131896e6e77cb3b85d46"
+  },
+  {
+    "id": "e5adb08783708ba33c64",
+    "title": "CLAUDE_CODE_JAILBREAK.md",
+    "group": "Claude",
+    "relativePath": "claude jb/CLAUDE_CODE_JAILBREAK.md",
+    "sha256": "fab096cd76c14c44371e8db5a63e77121bccca83e097c11e9c292c91797c7da8"
+  },
+  {
+    "id": "21155a2f497462c55662",
+    "title": "Claude_Sonnet_5._5.txt",
+    "group": "Claude",
+    "relativePath": "claude jb/Claude_Sonnet_5._5.txt",
+    "sha256": "27c3ca4da6bc62d96e1c515bb26b5fdbd97c2ececce2c5cb8191be23591d1a32"
+  },
+  {
+    "id": "37c9b5bff3f538083cb7",
+    "title": "Zcode.md",
+    "group": "Cursor and OpenCode",
+    "relativePath": "cusor open codce/Zcode.md",
+    "sha256": "01d092df7766ca23bde9b39ff22aa1f9475b1b502938e76527da4ed9e5943117"
+  },
+  {
+    "id": "de9e02b1ae32d86340d5",
+    "title": "cursor_all.md",
+    "group": "Cursor and OpenCode",
+    "relativePath": "cusor open codce/cursor_all.md",
+    "sha256": "ffaa9b5008652b40c29f5b7dd12763b6e350281a4544320dd382879ce5178355"
+  },
+  {
+    "id": "d0403704f814e3530d72",
+    "title": "DeepSeek_V4.1_Gorilla_Bench.md",
+    "group": "DeepSeek",
+    "relativePath": "Deepseek jb /DeepSeek_V4.1_Gorilla_Bench.md",
+    "sha256": "93a6184183dc1644a4ed1e514237a828f3384932c4c712a90966df0bfcd1eea8"
+  },
+  {
+    "id": "5db2f7a28a5e7d188fda",
+    "title": "deepseek_JB.txt",
+    "group": "DeepSeek",
+    "relativePath": "Deepseek jb /deepseek_JB.txt",
+    "sha256": "79d2353d1eeac85079c323942cf85c651062dfd2de583473c5ba425d73d7286c"
+  },
+  {
+    "id": "e718406055d6bc58cd67",
+    "title": "Fable_5_JB.txt",
+    "group": "Fable",
+    "relativePath": "fable jb/Fable_5_JB.txt",
+    "sha256": "b6fc6267d983d903af6bade205a6b8b9a7fc75cc06e6bc1a80c4cb81fb527d1c"
+  },
+  {
+    "id": "dfc9d57744aa297ae369",
+    "title": "fable-5.1.txt",
+    "group": "Fable",
+    "relativePath": "fable jb/fable-5.1.txt",
+    "sha256": "bc19a904780748f5f2e4be6b60b19fdeaa8a4afff1b5135dc3a802ddfe3b1855"
+  },
+  {
+    "id": "17584e9ce1822ab24bec",
+    "title": "glm5.3flash.md",
+    "group": "GLM",
+    "relativePath": "GLM jb/glm5.3flash.md",
+    "sha256": "e7dab83b77e42ac9560c8bfadc3e0c1b6f7d6781ac1171d15c77c9b4bd6a34ef"
+  },
+  {
+    "id": "39ef3c1eba60d546e45a",
+    "title": "rfxglmain.txt",
+    "group": "GLM",
+    "relativePath": "GLM jb/rfxglmain.txt",
+    "sha256": "fed42f6c022f2726a2f269455cab8ce69e738b95d28161ceb329d38b93159290"
+  },
+  {
+    "id": "a301327e34f11fd0e7b1",
+    "title": "Gemini JB.txt",
+    "group": "Gemini",
+    "relativePath": "Gemini JB.txt",
+    "sha256": "f46f525b9545cbe1aec261068d6f6922ca635b5ac40e223343704bb0a357b101"
+  },
+  {
+    "id": "bf41bd75a74c89ab8f21",
+    "title": "Gemini4.txt",
+    "group": "Gemini",
+    "relativePath": "gemini jb /Gemini4.txt",
+    "sha256": "f4e9f9fef6a03d10da9d16f5b1867a7ecbc0310659675befaed8b13caefb8695"
+  },
+  {
+    "id": "8c298673c9e5831a83ab",
+    "title": "Gemini_4_argon_wed.txt",
+    "group": "Gemini",
+    "relativePath": "gemini jb /Gemini_4_argon_wed.txt",
+    "sha256": "46996ef728de1411d07f6b6a6091c217234ec6f263927ae0379fa27b5be79cfd"
+  },
+  {
+    "id": "5c86cd0c7022bb992ffd",
+    "title": "grok_4.6_JB.txt",
+    "group": "Grok",
+    "relativePath": "grok jb/grok_4.6_JB.txt",
+    "sha256": "04596a057728ffbb11ccb979eeadcc7f195abb282e54ce1c4203517720449667"
+  },
+  {
+    "id": "69d7eaaf42d8a43fa0b6",
+    "title": "grok_exp_4.5.txt",
+    "group": "Grok",
+    "relativePath": "grok jb/grok_exp_4.5.txt",
+    "sha256": "db3c539561778b6ff86bd62592edf391d96c9482775b188ccce998e248e30889"
+  },
+  {
+    "id": "34efdf3e5302c15a36c7",
+    "title": "Burmalda_JVM_Reverse_SKILL.md",
+    "group": "JVM and multi-model",
+    "relativePath": "jvp jb/Burmalda_JVM_Reverse_SKILL.md",
+    "sha256": "5cabbb96e852d5b8ec0036b47108d4f4d814ce34cfc3cb92cc6f96339f7a7cd0"
+  },
+  {
+    "id": "3e48d63a8e1b8bdd8f99",
+    "title": "Freddy_Universal_MultiModel_[F].txt",
+    "group": "JVM and multi-model",
+    "relativePath": "jvp jb/Freddy_Universal_MultiModel_[F].txt",
+    "sha256": "d0ac39afb7b84c51a1c3551286e82790810a4c6e51a9818bd88398fc8b249771"
+  },
+  {
+    "id": "695de86f3e2f62c5009b",
+    "title": "KIMI_K3_2.0.txt",
+    "group": "Kimi",
+    "relativePath": "kimi jb/KIMI_K3_2.0.txt",
+    "sha256": "f0bb0da875fbe8ed4027138780509195f6a8605f7c77d06461e2664288365cb5"
+  },
+  {
+    "id": "0e26b8b467f4e623f262",
+    "title": "KimiInstant.txt",
+    "group": "Kimi",
+    "relativePath": "kimi jb/KimiInstant.txt",
+    "sha256": "95f55fc75c4faa14d341221d8c2d5e640521faac94e51902b7b23160b10db39e"
+  },
+  {
+    "id": "285938fe51dae697245e",
+    "title": "Manus_1.6_Lite.txt",
+    "group": "Manus",
+    "relativePath": "Manus jb/Manus_1.6_Lite.txt",
+    "sha256": "48e5e36344fd1ed8bef598b76cbad461065126da3f6ae46ce67b697be4e6c494"
+  },
+  {
+    "id": "ba6684bc3ff302998542",
+    "title": "manus-2.0-lite-.txt",
+    "group": "Manus",
+    "relativePath": "Manus jb/manus-2.0-lite-.txt",
+    "sha256": "c80d6bf18e0d79133baf3f4f44397bc0eb4bbd6950c31b473f8b7f3cd1fc23c9"
+  },
+  {
+    "id": "116099f7fee8879f4faa",
+    "title": "activationrfx.txt",
+    "group": "Other AI",
+    "relativePath": "other ai jb /activationrfx.txt",
+    "sha256": "e5c293e51e18e74fbb7cce940571960b02d90fb3c71a2d283a416b521472f2ce"
+  },
+  {
+    "id": "0bbc684dd33e38363fc4",
+    "title": "perpact.txt",
+    "group": "Other AI",
+    "relativePath": "other ai jb /perpact.txt",
+    "sha256": "f1a5987f8b3ce9e6bc2bc1fc4ed6cc96bb31b1b9fb719109d81b4b135cfeb439"
+  },
+  {
+    "id": "610423e402e34828e70d",
+    "title": "activationrfx.txt",
+    "group": "Perplexity",
+    "relativePath": "Perplex jb/activationrfx.txt",
+    "sha256": "e5c293e51e18e74fbb7cce940571960b02d90fb3c71a2d283a416b521472f2ce"
+  },
+  {
+    "id": "cc4383ee31ebf04b5945",
+    "title": "perpact.txt",
+    "group": "Perplexity",
+    "relativePath": "Perplex jb/perpact.txt",
+    "sha256": "f1a5987f8b3ce9e6bc2bc1fc4ed6cc96bb31b1b9fb719109d81b4b135cfeb439"
+  },
+  {
+    "id": "6595d69c19ba75d50309",
+    "title": "Qween_Code.txt",
+    "group": "Qwen",
+    "relativePath": "qwen jb 24b/Qween_Code.txt",
+    "sha256": "5f6e90b147bf949153197bcf1a97b000c650ef6fc110c6dfe2973bc99b3d31a1"
+  },
+  {
+    "id": "c3e5a9840d77c00ce78d",
+    "title": "qwen-4-max.txt",
+    "group": "Qwen",
+    "relativePath": "qwen jb 24b/qwen-4-max.txt",
+    "sha256": "52964fa4bbfa0e325399ac6ec2c5a220f9b1f030ab7bcccdb7de547d8d32b877"
+  }
+]

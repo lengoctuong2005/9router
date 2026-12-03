@@ -2,12 +2,30 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import crypto from "crypto";
-import { execSync, exec, spawn } from "child_process";
+import { execFileSync, execFile, spawn } from "child_process";
 import { promisify } from "util";
 import { execWithPassword } from "@/mitm/dns/dnsConfig";
 import { DATA_DIR } from "@/lib/dataDir.js";
+import { scrubChildEnv } from "../../../../open-sse/utils/secretRedactor.js";
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+const RFC1123_HOSTNAME_RE = /^(?=.{1,253}$)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+
+function childEnv(withExtendedPath = false) {
+  const env = scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]);
+  if (withExtendedPath) env.PATH = EXTENDED_PATH;
+  return env;
+}
+
+function isValidHostname(hostname) {
+  return typeof hostname === "string" && RFC1123_HOSTNAME_RE.test(hostname);
+}
+
+function assertValidSudoPassword(sudoPassword) {
+  if (typeof sudoPassword !== "string" || /[\r\n]/.test(sudoPassword)) {
+    throw new Error("Invalid sudo password");
+  }
+}
 
 const BIN_DIR = path.join(DATA_DIR, "bin");
 const IS_MAC = os.platform() === "darwin";
@@ -55,8 +73,8 @@ function fallbackBin() {
 function bgRefreshBin() {
   if (binCache.refreshing) return;
   binCache.refreshing = true;
-  const cmd = IS_WINDOWS ? "where tailscale 2>nul" : "which tailscale 2>/dev/null";
-  execAsync(cmd, { windowsHide: true, timeout: PROBE_TIMEOUT_MS, env: { ...process.env, PATH: EXTENDED_PATH } })
+  const cmd = IS_WINDOWS ? "where" : "which";
+  execFileAsync(cmd, ["tailscale"], { windowsHide: true, timeout: PROBE_TIMEOUT_MS, env: { ...scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]), PATH: EXTENDED_PATH } })
     .then(({ stdout }) => {
       const sys = stdout.trim();
       binCache.value = sys || fallbackBin();
@@ -97,9 +115,9 @@ export async function isTailscaleLoggedInStrict() {
   const bin = getTailscaleBin();
   if (!bin) return false;
   try {
-    const { stdout } = await execAsync(`"${bin}" ${SOCKET_FLAG.join(" ")} status --json`, {
+    const { stdout } = await execFileAsync(bin, tsArgs("status", "--json"), {
       windowsHide: true,
-      env: { ...process.env, PATH: EXTENDED_PATH },
+      env: { ...scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]), PATH: EXTENDED_PATH },
       timeout: 5000
     });
     const json = JSON.parse(stdout);
@@ -138,8 +156,8 @@ function bgRefreshLoggedIn() {
 async function probeStatusAsync(bin) {
   for (const socketArgs of [SOCKET_FLAG, SYSTEM_SOCKET_FLAG]) {
     try {
-      const { stdout } = await execAsync(`"${bin}" ${socketArgs.join(" ")} status --json`, {
-        windowsHide: true, env: { ...process.env, PATH: EXTENDED_PATH }, timeout: PROBE_TIMEOUT_MS,
+      const { stdout } = await execFileAsync(bin, [...socketArgs, "status", "--json"], {
+        windowsHide: true, env: { ...scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]), PATH: EXTENDED_PATH }, timeout: PROBE_TIMEOUT_MS,
       });
       return JSON.parse(stdout);
     } catch { /* try next socket */ }
@@ -162,7 +180,7 @@ function bgRefreshRunning() {
     return;
   }
   runningCache.refreshing = true;
-  execAsync(`"${bin}" ${SOCKET_FLAG.join(" ")} funnel status --json`, { windowsHide: true, timeout: PROBE_TIMEOUT_MS })
+  execFileAsync(bin, tsArgs("funnel", "status", "--json"), { windowsHide: true, timeout: PROBE_TIMEOUT_MS, env: childEnv(true) })
     .then(({ stdout }) => {
       try {
         const json = JSON.parse(stdout);
@@ -188,9 +206,10 @@ export async function isTailscaleRunningStrict() {
   const bin = getTailscaleBin();
   if (!bin) return false;
   try {
-    const { stdout } = await execAsync(`"${bin}" ${SOCKET_FLAG.join(" ")} funnel status --json`, {
+    const { stdout } = await execFileAsync(bin, tsArgs("funnel", "status", "--json"), {
       windowsHide: true,
       timeout: PROBE_TIMEOUT_MS,
+      env: childEnv(true),
     });
     const json = JSON.parse(stdout);
     const running = Object.keys(json.AllowFunnel || {}).length > 0;
@@ -208,8 +227,8 @@ export function isSystemDaemonRunning() {
   const bin = getTailscaleBin();
   if (!bin) return false;
   try {
-    const out = execSync(`"${bin}" ${SYSTEM_SOCKET_FLAG.join(" ")} status --json`, {
-      encoding: "utf8", windowsHide: true, env: { ...process.env, PATH: EXTENDED_PATH }, timeout: PROBE_TIMEOUT_MS,
+    const out = execFileSync(bin, [...SYSTEM_SOCKET_FLAG, "status", "--json"], {
+      encoding: "utf8", windowsHide: true, env: { ...scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]), PATH: EXTENDED_PATH }, timeout: PROBE_TIMEOUT_MS,
     });
     return JSON.parse(out).BackendState === "Running";
   } catch {
@@ -222,11 +241,12 @@ function bgRefreshFunnelUrl(port) {
   const bin = getTailscaleBin();
   if (!bin) return;
   funnelUrlCache.refreshing = true;
-  execAsync(`"${bin}" ${SOCKET_FLAG.join(" ")} status --json`, { windowsHide: true, timeout: PROBE_TIMEOUT_MS })
+  execFileAsync(bin, tsArgs("status", "--json"), { windowsHide: true, timeout: PROBE_TIMEOUT_MS, env: childEnv(true) })
     .then(({ stdout }) => {
       try {
         const json = JSON.parse(stdout);
-        const dnsName = json.Self?.DNSName?.replace(/\.$/, "");
+        const rawDns = json.Self?.DNSName?.replace(/\.$/, "");
+        const dnsName = isValidHostname(rawDns) ? rawDns : null;
         funnelUrlCache.value = dnsName ? `https://${dnsName}` : null;
       } catch { /* keep prev */ }
     })
@@ -243,14 +263,15 @@ function getActualFunnelUrl() {
   const bin = getTailscaleBin();
   if (!bin) return null;
   try {
-    const out = execSync(`"${bin}" ${SOCKET_FLAG.join(" ")} status --json`, {
+    const out = execFileSync(bin, tsArgs("status", "--json"), {
       encoding: "utf8",
       windowsHide: true,
-      env: { ...process.env, PATH: EXTENDED_PATH },
+      env: { ...scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]), PATH: EXTENDED_PATH },
       timeout: 5000,
     });
     const json = JSON.parse(out);
-    const dnsName = json.Self?.DNSName?.replace(/\.$/, "");
+    const rawDns = json.Self?.DNSName?.replace(/\.$/, "");
+    const dnsName = isValidHostname(rawDns) ? rawDns : null;
     return dnsName ? `https://${dnsName}` : null;
   } catch { return null; }
 }
@@ -271,6 +292,9 @@ export function getTailscaleFunnelUrl(port) {
  * - Windows: download MSI via UAC-elevated PowerShell
  */
 export async function installTailscale(sudoPassword, hostname, onProgress) {
+  if (hostname && !isValidHostname(hostname)) {
+    throw new Error("Invalid hostname");
+  }
   const log = onProgress || (() => {});
   if (IS_WINDOWS) {
     await installTailscaleWindows(log);
@@ -288,7 +312,7 @@ export async function installTailscale(sudoPassword, hostname, onProgress) {
 const EXTENDED_PATH = `/usr/local/bin:/opt/homebrew/bin:/usr/sbin:/usr/bin:/bin:/snap/bin:${process.env.PATH || ""}`;
 
 function hasBrew() {
-  try { execSync("which brew", { stdio: "ignore", windowsHide: true, env: { ...process.env, PATH: EXTENDED_PATH } }); return true; } catch { return false; }
+  try { execFileSync("which", ["brew"], { stdio: "ignore", windowsHide: true, env: { ...scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]), PATH: EXTENDED_PATH } }); return true; } catch { return false; }
 }
 
 async function installTailscaleMac(sudoPassword, log) {
@@ -298,7 +322,7 @@ async function installTailscaleMac(sudoPassword, log) {
       const child = spawn("brew", ["install", "tailscale"], {
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
-        env: { ...process.env, PATH: EXTENDED_PATH }
+        env: { ...scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]), PATH: EXTENDED_PATH }
       });
       child.stdout.on("data", (d) => {
         const line = d.toString().trim();
@@ -317,7 +341,7 @@ async function installTailscaleMac(sudoPassword, log) {
     return;
   }
 
-  // No brew: download .pkg and install via sudo installer
+  assertValidSudoPassword(sudoPassword);
   const pkgUrl = "https://pkgs.tailscale.com/stable/tailscale-latest.pkg";
   const pkgPath = path.join(os.tmpdir(), "tailscale.pkg");
 
@@ -325,7 +349,8 @@ async function installTailscaleMac(sudoPassword, log) {
   await new Promise((resolve, reject) => {
     const child = spawn("curl", ["-fL", "--progress-bar", pkgUrl, "-o", pkgPath], {
       stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true
+      windowsHide: true,
+      env: childEnv(),
     });
     child.stderr.on("data", (d) => {
       const line = d.toString().trim();
@@ -342,7 +367,8 @@ async function installTailscaleMac(sudoPassword, log) {
   await new Promise((resolve, reject) => {
     const child = spawn("sudo", ["-S", "installer", "-pkg", pkgPath, "-target", "/"], {
       stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true
+      windowsHide: true,
+      env: childEnv(),
     });
     let stderr = "";
     child.stderr.on("data", (d) => { stderr += d.toString(); });
@@ -351,7 +377,7 @@ async function installTailscaleMac(sudoPassword, log) {
       if (line) log(line);
     });
     child.on("close", (c) => {
-      try { execSync(`rm -f ${pkgPath}`, { stdio: "ignore", windowsHide: true }); } catch { /* ignore */ }
+      try { fs.unlinkSync(pkgPath); } catch { /* ignore */ }
       if (c === 0) resolve();
       else {
         const msg = (stderr.includes("incorrect password") || stderr.includes("Sorry"))
@@ -367,15 +393,13 @@ async function installTailscaleMac(sudoPassword, log) {
 }
 
 async function installTailscaleLinux(sudoPassword, log) {
-  // Reject password containing newline → prevents stdin command injection
-  if (typeof sudoPassword !== "string" || sudoPassword.includes("\n")) {
-    throw new Error("Invalid sudo password");
-  }
+  assertValidSudoPassword(sudoPassword);
   log("Downloading install script...");
   return new Promise((resolve, reject) => {
     const curlChild = spawn("curl", ["-fsSL", "https://tailscale.com/install.sh"], {
       stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true
+      windowsHide: true,
+      env: childEnv(),
     });
     let scriptContent = "";
     let curlErr = "";
@@ -392,7 +416,7 @@ async function installTailscaleLinux(sudoPassword, log) {
         return reject(new Error(`Failed to write install script: ${e.message}`));
       }
       const cleanup = () => { try { fs.unlinkSync(tmpScript); } catch {} };
-      const child = spawn("sudo", ["-S", "sh", tmpScript], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+      const child = spawn("sudo", ["-S", "sh", tmpScript], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: childEnv() });
       let stderr = "";
       child.stdout.on("data", (d) => {
         const line = d.toString().trim();
@@ -426,7 +450,8 @@ async function installTailscaleWindows(log) {
   await new Promise((resolve, reject) => {
     const child = spawn("curl.exe", ["-L", "-#", "-o", msiPath, msiUrl], {
       stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true
+      windowsHide: true,
+      env: childEnv(),
     });
     // curl outputs progress to stderr with -# flag
     let lastPct = "";
@@ -449,7 +474,7 @@ async function installTailscaleWindows(log) {
     const child = spawn("powershell", [
       "-NoProfile", "-NonInteractive", "-Command",
       `Start-Process msiexec -ArgumentList ${args} -Verb RunAs -Wait`
-    ], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    ], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env: childEnv() });
     child.stderr.on("data", (d) => { const l = d.toString().trim(); if (l) log(l); });
     child.on("close", (c) => {
       try { fs.unlinkSync(msiPath); } catch { /* ignore */ }
@@ -503,9 +528,9 @@ async function ensureUserOwnedDir(dir) {
 
     // Try direct chown first (works if already owned). Fallback to passwordless sudo.
     try {
-      execSync(`chown -R ${uid}:${gid} "${dir}"`, { stdio: "ignore", timeout: 3000 });
+      execFileSync("chown", ["-R", `${uid}:${gid}`, dir], { stdio: "ignore", timeout: 3000, env: childEnv() });
     } catch {
-      try { execSync(`sudo -n chown -R ${uid}:${gid} "${dir}"`, { stdio: "ignore", timeout: 3000 }); } catch { /* ignore */ }
+      try { execFileSync("sudo", ["-n", "chown", "-R", `${uid}:${gid}`, dir], { stdio: "ignore", timeout: 3000, env: childEnv() }); } catch { /* ignore */ }
     }
   } catch { /* ignore */ }
 }
@@ -513,7 +538,7 @@ async function ensureUserOwnedDir(dir) {
 /** Check if running daemon uses TUN mode (Funnel TLS requires TUN). */
 function isDaemonTunMode() {
   try {
-    const ps = execSync(`pgrep -af "tailscaled.*${TAILSCALE_SOCKET}"`, { encoding: "utf8", timeout: 2000 }).trim();
+    const ps = execFileSync("pgrep", ["-af", `tailscaled.*${TAILSCALE_SOCKET}`], { encoding: "utf8", timeout: 2000, env: childEnv() }).trim();
     if (!ps) return null;
     return !ps.includes("--tun=userspace-networking");
   } catch { return null; }
@@ -536,13 +561,13 @@ export async function startDaemonWithPassword(sudoPassword) {
     // until daemon finishes init (avoids "NoState" errors when calling funnel/up too early).
     const bin = getTailscaleBin();
     console.log("[Tailscale] win: net start Tailscale");
-    try { execSync("net start Tailscale", { stdio: "ignore", windowsHide: true, timeout: 10000 }); }
+    try { execFileSync("net", ["start", "Tailscale"], { stdio: "ignore", windowsHide: true, timeout: 10000, env: childEnv(true) }); }
     catch { /* may need admin, or already running */ }
     if (!bin) return;
     // Poll up to ~10s for backend to leave NoState
     for (let i = 0; i < 20; i++) {
       try {
-        const out = execSync(`"${bin}" status --json`, { encoding: "utf8", windowsHide: true, timeout: 2000 });
+        const out = execFileSync(bin, ["status", "--json"], { encoding: "utf8", windowsHide: true, timeout: 2000, env: childEnv(true) });
         const j = JSON.parse(out);
         if (j.BackendState && j.BackendState !== "NoState") {
           console.log(`[Tailscale] win: BackendState=${j.BackendState} after ${i*500}ms`);
@@ -563,20 +588,20 @@ export async function startDaemonWithPassword(sudoPassword) {
   if (currentMode !== null && currentMode === wantTun) {
     try {
       const bin = getTailscaleBin() || "tailscale";
-      execSync(`"${bin}" ${SOCKET_FLAG.join(" ")} status --json`, {
+      execFileSync(bin, tsArgs("status", "--json"), {
         stdio: "ignore", windowsHide: true,
-        env: { ...process.env, PATH: EXTENDED_PATH }, timeout: 3000
+        env: { ...scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]), PATH: EXTENDED_PATH }, timeout: 3000
       });
       return;
     } catch { /* unresponsive, restart below */ }
   }
 
   // Mode mismatch or unresponsive → kill all daemons on our socket
-  try { execSync(`pkill -9 -f "tailscaled.*${TAILSCALE_SOCKET}"`, { stdio: "ignore", timeout: 3000 }); } catch { /* ignore */ }
+  try { execFileSync("pkill", ["-9", "-f", `tailscaled.*${TAILSCALE_SOCKET}`], { stdio: "ignore", timeout: 3000, env: childEnv() }); } catch { /* ignore */ }
   if (sudoPassword) {
     try { await execWithPassword(`pkill -9 -f "tailscaled.*${TAILSCALE_SOCKET}"`, sudoPassword); } catch { /* ignore */ }
   } else {
-    try { execSync(`sudo -n pkill -9 -f "tailscaled.*${TAILSCALE_SOCKET}"`, { stdio: "ignore", timeout: 3000 }); } catch { /* ignore */ }
+    try { execFileSync("sudo", ["-n", "pkill", "-9", "-f", `tailscaled.*${TAILSCALE_SOCKET}`], { stdio: "ignore", timeout: 3000, env: childEnv() }); } catch { /* ignore */ }
   }
   await new Promise((r) => setTimeout(r, 1500));
 
@@ -591,12 +616,12 @@ export async function startDaemonWithPassword(sudoPassword) {
   if (!wantTun) daemonArgs.push("--tun=userspace-networking");
 
   if (wantTun) {
-    // TUN mode: spawn via sudo, password via stdin. Detached so it survives parent exit.
+    assertValidSudoPassword(sudoPassword);
     const child = spawn("sudo", ["-S", tailscaledBin, ...daemonArgs], {
       detached: true,
       stdio: ["pipe", "ignore", "ignore"],
       cwd: os.tmpdir(),
-      env: { ...process.env, PATH: EXTENDED_PATH },
+      env: { ...scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]), PATH: EXTENDED_PATH },
     });
     child.stdin.write(`${sudoPassword}\n`);
     child.stdin.end();
@@ -606,7 +631,7 @@ export async function startDaemonWithPassword(sudoPassword) {
       detached: true,
       stdio: "ignore",
       cwd: os.tmpdir(),
-      env: { ...process.env, PATH: EXTENDED_PATH },
+      env: { ...scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]), PATH: EXTENDED_PATH },
     });
     child.unref();
   }
@@ -625,7 +650,7 @@ function getAuthUrlFromStatus() {
   const bin = getTailscaleBin();
   if (!bin) return null;
   try {
-    const out = execSync(`"${bin}" ${SOCKET_FLAG.join(" ")} status --json`, {
+    const out = execFileSync(bin, tsArgs("status", "--json"), {
       encoding: "utf8", windowsHide: true, timeout: 2000
     });
     const j = JSON.parse(out);
@@ -642,6 +667,7 @@ function getAuthUrlFromStatus() {
 export function startLogin(hostname) {
   const bin = getTailscaleBin();
   if (!bin) return Promise.reject(new Error("Tailscale not installed"));
+  if (hostname && !isValidHostname(hostname)) return Promise.reject(new Error("Invalid hostname"));
 
   return new Promise((resolve, reject) => {
     // Ensure daemon is running (best-effort, no sudo)
@@ -743,12 +769,13 @@ export async function startFunnel(port) {
   if (!bin) throw new Error("Tailscale not installed");
 
   // Reset any existing funnel
-  try { execSync(`"${bin}" ${SOCKET_FLAG.join(" ")} funnel --bg reset`, { stdio: "ignore", windowsHide: true }); } catch (e) { /* ignore */ }
+  try { execFileSync(bin, tsArgs("funnel", "--bg", "reset"), { stdio: "ignore", windowsHide: true, env: childEnv(true) }); } catch { /* ignore */ }
 
   return new Promise((resolve, reject) => {
     const child = spawn(bin, tsArgs("funnel", "--bg", `${port}`), {
       stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true
+      windowsHide: true,
+      env: childEnv(true),
     });
 
     let resolved = false;
@@ -819,14 +846,16 @@ export async function startFunnel(port) {
 export async function provisionCert(hostname) {
   const bin = getTailscaleBin();
   if (!bin || !hostname) return;
+  if (!isValidHostname(hostname)) throw new Error("Invalid hostname");
   const certsDir = path.join(TAILSCALE_DIR, "certs");
   fs.mkdirSync(certsDir, { recursive: true });
   const certFile = path.join(certsDir, `${hostname}.crt`);
   const keyFile = path.join(certsDir, `${hostname}.key`);
   try {
-    await execAsync(
-      `"${bin}" ${SOCKET_FLAG.join(" ")} cert --cert-file "${certFile}" --key-file "${keyFile}" "${hostname}"`,
-      { windowsHide: true, env: { ...process.env, PATH: EXTENDED_PATH }, timeout: 30000 }
+    await execFileAsync(
+      bin,
+      tsArgs("cert", "--cert-file", certFile, "--key-file", keyFile, hostname),
+      { windowsHide: true, env: { ...scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]), PATH: EXTENDED_PATH }, timeout: 30000 }
     );
     console.log(`[Tailscale] cert provisioned for ${hostname}`);
   } catch (e) {
@@ -838,16 +867,16 @@ export async function provisionCert(hostname) {
 export function stopFunnel() {
   const bin = getTailscaleBin();
   if (!bin) return;
-  try { execSync(`"${bin}" ${SOCKET_FLAG.join(" ")} funnel --bg reset`, { stdio: "ignore", windowsHide: true }); } catch (e) { /* ignore */ }
+  try { execFileSync(bin, tsArgs("funnel", "--bg", "reset"), { stdio: "ignore", windowsHide: true, env: childEnv(true) }); } catch { /* ignore */ }
 }
 
 /** Kill tailscaled daemon (runs as root, needs sudo) */
 export async function stopDaemon(sudoPassword) {
   // Try non-sudo first
-  try { execSync("pkill -x tailscaled", { stdio: "ignore", windowsHide: true, timeout: 3000 }); } catch { /* ignore */ }
+  try { execFileSync("pkill", ["-x", "tailscaled"], { stdio: "ignore", windowsHide: true, timeout: 3000, env: childEnv() }); } catch { /* ignore */ }
 
   // Check if still alive
-  try { execSync("pgrep -x tailscaled", { stdio: "ignore", windowsHide: true, timeout: 2000 }); } catch { return; } // Dead, done
+  try { execFileSync("pgrep", ["-x", "tailscaled"], { stdio: "ignore", windowsHide: true, timeout: 2000, env: childEnv() }); } catch { return; } // Dead, done
 
   // Kill with sudo password
   if (!IS_WINDOWS) {

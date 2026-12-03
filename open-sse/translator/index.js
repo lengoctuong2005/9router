@@ -116,6 +116,10 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
         const toOpenAI = requestRegistry.get(`${sourceFormat}:${FORMATS.OPENAI}`);
         if (toOpenAI) {
           result = toOpenAI(model, result, stream, credentials, translationOptions);
+          if (targetFormat !== FORMATS.KIRO) {
+            ensureToolCallIds(result, { maxIdLength: targetFormat === FORMATS.OPENAI ? 40 : null });
+            fixMissingToolResponses(result);
+          }
           // Log OpenAI intermediate format
           reqLogger?.logOpenAIRequest?.(result);
         }
@@ -145,6 +149,7 @@ export function translateRequest(sourceFormat, targetFormat, model, body, stream
   // Always normalize to clean OpenAI format when target is OpenAI
   // This handles hybrid requests (e.g., OpenAI messages + Claude tools)
   if (targetFormat === FORMATS.OPENAI) {
+    ensureToolCallIds(result, { maxIdLength: 40 });
     result = filterToOpenAIFormat(result, translationOptions);
   }
 

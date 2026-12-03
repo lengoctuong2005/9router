@@ -11,6 +11,7 @@ import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 import { stripUnsupportedParams } from "../translator/concerns/paramSupport.js";
 import { extractClaudeSessionIdFromUserId } from "../utils/claudeCloaking.js";
 import { wantsGeminiLongDecode, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
+import { withCredentialRefreshLock } from "../services/oauthCredentialManager.js";
 
 // Auth header descriptors — derived from registry transport.auth, fallback to hardcoded defaults.
 const BEARER = { combined: true, header: "Authorization", scheme: "bearer" };
@@ -304,32 +305,34 @@ export class DefaultExecutor extends BaseExecutor {
   }
 
   async refreshCredentials(credentials, log, proxyOptions = null) {
-    if (!credentials.refreshToken) return null;
+    if (!credentials?.refreshToken) return null;
 
-    const refreshers = {
-      claude: () => this.refreshFromGrant(credentials, proxyOptions),
-      codex: () => this.refreshFromGrant(credentials, proxyOptions),
-      iflow: () => this.refreshIflow(credentials.refreshToken, proxyOptions),
-      gemini: () => this.refreshFromGrant(credentials, proxyOptions),
-      kiro: () => this.refreshKiro(credentials.refreshToken, proxyOptions),
-      cline: () => this.refreshCline(credentials.refreshToken, proxyOptions),
-      clinepass: () => this.refreshCline(credentials.refreshToken, proxyOptions),
-      kimi: () => this.refreshKimi(credentials, proxyOptions),
-      "kimi-coding": () => this.refreshKimi(credentials, proxyOptions),
-      kilocode: () => this.refreshKilocode(credentials.refreshToken, proxyOptions)
-    };
+    return withCredentialRefreshLock(this.provider, credentials, async () => {
+      const refreshers = {
+        claude: () => this.refreshFromGrant(credentials, proxyOptions),
+        codex: () => this.refreshFromGrant(credentials, proxyOptions),
+        iflow: () => this.refreshIflow(credentials.refreshToken, proxyOptions),
+        gemini: () => this.refreshFromGrant(credentials, proxyOptions),
+        kiro: () => this.refreshKiro(credentials.refreshToken, proxyOptions),
+        cline: () => this.refreshCline(credentials.refreshToken, proxyOptions),
+        clinepass: () => this.refreshCline(credentials.refreshToken, proxyOptions),
+        kimi: () => this.refreshKimi(credentials, proxyOptions),
+        "kimi-coding": () => this.refreshKimi(credentials, proxyOptions),
+        kilocode: () => this.refreshKilocode(credentials.refreshToken, proxyOptions)
+      };
 
-    const refresher = refreshers[this.provider];
-    if (!refresher) return null;
+      const refresher = refreshers[this.provider];
+      if (!refresher) return null;
 
-    try {
-      const result = await refresher();
-      if (result) log?.info?.("TOKEN", `${this.provider} refreshed`);
-      return result;
-    } catch (error) {
-      log?.error?.("TOKEN", `${this.provider} refresh error: ${error.message}`);
-      return null;
-    }
+      try {
+        const result = await refresher();
+        if (result) log?.info?.("TOKEN", `${this.provider} refreshed`);
+        return result;
+      } catch (error) {
+        log?.error?.("TOKEN", `${this.provider} refresh error: ${error.message}`);
+        return null;
+      }
+    });
   }
 
   async refreshWithJSON(url, body, proxyOptions = null) {

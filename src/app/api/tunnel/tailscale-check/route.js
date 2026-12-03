@@ -1,17 +1,18 @@
 import os from "os";
-import { exec } from "child_process";
+import { execFile } from "child_process";
 import { promisify } from "util";
 import { NextResponse } from "next/server";
 import { isTailscaleInstalled, isTailscaleLoggedIn, isSystemDaemonRunning, getTailscaleBin, TAILSCALE_SOCKET } from "@/lib/tunnel";
 import { getCachedPassword, loadEncryptedPassword } from "@/mitm/manager";
+import { scrubChildEnv } from "../../../../../open-sse/utils/secretRedactor.js";
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 const EXTENDED_PATH = `/usr/local/bin:/opt/homebrew/bin:/usr/sbin:/usr/bin:/bin:/snap/bin:${process.env.PATH || ""}`;
 const PROBE_TIMEOUT_MS = 1500;
 
 async function hasBrew() {
   try {
-    await execAsync("which brew", { windowsHide: true, env: { ...process.env, PATH: EXTENDED_PATH }, timeout: PROBE_TIMEOUT_MS });
+    await execFileAsync("which", ["brew"], { windowsHide: true, env: { ...scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]), PATH: EXTENDED_PATH }, timeout: PROBE_TIMEOUT_MS });
     return true;
   } catch { return false; }
 }
@@ -19,16 +20,17 @@ async function hasBrew() {
 async function isCustomDaemonRunning() {
   const bin = getTailscaleBin();
   if (!bin) return false;
+  const env = { ...scrubChildEnv(process.env, ["TAILSCALE_AUTHKEY"]), PATH: EXTENDED_PATH };
   try {
-    await execAsync(`"${bin}" --socket ${TAILSCALE_SOCKET} status --json`, {
+    await execFileAsync(bin, ["--socket", TAILSCALE_SOCKET, "status", "--json"], {
       windowsHide: true,
-      env: { ...process.env, PATH: EXTENDED_PATH },
+      env,
       timeout: PROBE_TIMEOUT_MS
     });
     return true;
   } catch {
     try {
-      await execAsync("pgrep -x tailscaled", { windowsHide: true, timeout: PROBE_TIMEOUT_MS });
+      await execFileAsync("pgrep", ["-x", "tailscaled"], { windowsHide: true, env, timeout: PROBE_TIMEOUT_MS });
       return true;
     } catch { return false; }
   }

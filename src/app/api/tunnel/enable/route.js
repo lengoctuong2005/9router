@@ -16,6 +16,7 @@ export async function POST() {
     return NextResponse.json(result);
   } catch (error) {
     console.error("Tunnel enable error:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    const status = error?.code === "EXTERNAL_AUTH_REQUIRED" ? 403 : 500;
+    return NextResponse.json({ error: error.message, code: error?.code || null }, { status });
   }
 }

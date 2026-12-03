@@ -45,6 +45,7 @@ function normalizeHooksPayload(payload) {
       commandPreview: typeof item.commandPreview === "string" ? item.commandPreview.trim() : "",
       timeout: typeof item.timeout === "number" && Number.isFinite(item.timeout) ? item.timeout : null,
       enabled: Boolean(item.enabled),
+      dryRun: Boolean(item.dryRun),
       category: typeof item.category === "string" ? item.category.trim().toLowerCase() : "automation",
       scriptExists: item.scriptExists !== false,
       toggleable: item.toggleable !== false && item.toggle !== false,
@@ -74,13 +75,20 @@ function normalizeHooksPayload(payload) {
       typeof rawSummary?.missingScript === "number"
         ? rawSummary.missingScript
         : hooks.filter((h) => h.scriptExists === false).length,
+    dryRun:
+      typeof rawSummary?.dryRun === "number"
+        ? rawSummary.dryRun
+        : hooks.filter((h) => h.dryRun).length,
   };
 
-  return { hooks, summary };
+  const auditEvents = Array.isArray(payload.auditEvents) ? payload.auditEvents : [];
+
+  return { hooks, summary, auditEvents };
 }
 
 export default function NativeHooksPage() {
   const [hooks, setHooks] = useState([]);
+  const [auditEvents, setAuditEvents] = useState([]);
   const [summary, setSummary] = useState({
     total: 0,
     enabled: 0,
@@ -88,6 +96,7 @@ export default function NativeHooksPage() {
     securityEnabled: 0,
     missingTimeout: 0,
     missingScript: 0,
+    dryRun: 0,
   });
   const [status, setStatus] = useState("loading");
   const [errorMessage, setErrorMessage] = useState("");
@@ -185,6 +194,7 @@ export default function NativeHooksPage() {
 
       setHooks(normalized.hooks);
       setSummary(normalized.summary);
+      setAuditEvents(normalized.auditEvents);
       setStatus(normalized.hooks.length === 0 ? "empty" : "ready");
       return normalized.hooks;
     } catch (error) {
@@ -291,6 +301,7 @@ export default function NativeHooksPage() {
 
       setHooks(confirmed.hooks);
       setSummary(confirmed.summary);
+      setAuditEvents(confirmed.auditEvents);
       const confirmedHook = confirmed.hooks.find((item) => item.id === hook.id);
       if (!confirmedHook || Boolean(confirmedHook.enabled) !== nextEnabled) {
         setStatus("failed");
@@ -305,6 +316,69 @@ export default function NativeHooksPage() {
       }
       setStatus("offline");
       setErrorMessage("Server is offline or unreachable. Changes could not be confirmed.");
+    } finally {
+      pendingRef.current = false;
+      if (mountedRef.current) {
+        setPendingTarget(null);
+      }
+    }
+  };
+
+  const handleToggleDryRun = async (hook) => {
+    if (!hook?.id || hook.toggleable === false || pendingRef.current) return;
+
+    pendingRef.current = true;
+    loadAbortRef.current?.abort();
+    confirmAbortRef.current?.abort();
+    const controller = new AbortController();
+    confirmAbortRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
+    const nextDryRun = !Boolean(hook.dryRun);
+    setPendingTarget(`dryrun:${hook.id}`);
+    setErrorMessage("");
+
+    try {
+      const postRes = await fetch(ENDPOINT, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({ id: hook.id, dryRun: Boolean(nextDryRun) }),
+        signal: controller.signal,
+      });
+
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+
+      if (!postRes.ok) {
+        await applyErrorResponse(postRes, `Failed to toggle dry-run for ${hook.label} (HTTP ${postRes.status}).`, seq);
+        return;
+      }
+
+      const confirmRes = await fetch(ENDPOINT, {
+        method: "GET",
+        cache: "no-store",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      });
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+
+      if (confirmRes.ok) {
+        const confirmData = await confirmRes.json().catch(() => null);
+        const confirmed = normalizeHooksPayload(confirmData);
+        if (confirmed && mountedRef.current) {
+          setHooks(confirmed.hooks);
+          setSummary(confirmed.summary);
+          setAuditEvents(confirmed.auditEvents);
+        }
+      }
+    } catch (error) {
+      if (error?.name === "AbortError" || !mountedRef.current || seq !== requestSeqRef.current) {
+        return;
+      }
+      setStatus("offline");
+      setErrorMessage("Server is offline or unreachable. Dry-run state could not be confirmed.");
     } finally {
       pendingRef.current = false;
       if (mountedRef.current) {
@@ -388,6 +462,7 @@ export default function NativeHooksPage() {
 
       setHooks(confirmed.hooks);
       setSummary(confirmed.summary);
+      setAuditEvents(confirmed.auditEvents);
       setStatus(confirmed.hooks.length === 0 ? "empty" : "ready");
     } catch (error) {
       if (error?.name === "AbortError" || !mountedRef.current || seq !== requestSeqRef.current) {
@@ -935,6 +1010,11 @@ export default function NativeHooksPage() {
                                       {hook.timeout}s
                                     </span>
                                   )}
+                                  {hook.dryRun && (
+                                    <Badge variant="info" size="sm">
+                                      Dry-Run
+                                    </Badge>
+                                  )}
                                 </div>
                                 {(hook.matcher || hook.commandPreview) && (
                                   <p className="text-xs font-mono text-text-muted mt-0.5 truncate">
@@ -943,6 +1023,25 @@ export default function NativeHooksPage() {
                                   </p>
                                 )}
                               </div>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                {!isReadOnly && (
+                                  <button
+                                    type="button"
+                                    disabled={isGlobalBusy}
+                                    onClick={() => handleToggleDryRun(hook)}
+                                    title="Toggle non-blocking audit dry-run mode"
+                                    className={cn(
+                                      "px-2 py-1 text-[11px] font-medium rounded-[6px] border transition-colors cursor-pointer",
+                                      hook.dryRun
+                                        ? "border-primary/40 bg-primary/15 text-primary"
+                                        : "border-border text-text-muted hover:text-text-main",
+                                      isGlobalBusy && "opacity-50 cursor-not-allowed"
+                                    )}
+                                  >
+                                    {pendingTarget === `dryrun:${hook.id}` ? "…" : "Dry-Run"}
+                                  </button>
+                                )}
 
                               <button
                                 type="button"
@@ -968,6 +1067,7 @@ export default function NativeHooksPage() {
                                   )}
                                 />
                               </button>
+                              </div>
                             </div>
                           );
                         })}
@@ -979,6 +1079,31 @@ export default function NativeHooksPage() {
             </div>
           )}
         </>
+      )}
+
+      {auditEvents.length > 0 && status !== "unauthorized" && (
+        <Card padding="none">
+          <div className="px-4 py-3 border-b border-border-subtle flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="material-symbols-outlined text-[18px] text-primary">history</span>
+              <h3 className="text-sm font-semibold text-text-main">Recent Hook Audit Events</h3>
+            </div>
+            <Badge variant="default" size="sm">{auditEvents.length}</Badge>
+          </div>
+          <div className="divide-y divide-border-subtle">
+            {auditEvents.slice(0, 10).map((evt, idx) => (
+              <div key={evt.id || `${evt.ts || idx}`} className="px-4 py-2 text-xs flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <span className="font-mono text-text-main">{evt.tool || evt.event || evt.kind || "hook"}</span>
+                  {evt.reason && <span className="text-text-muted ml-2 truncate">{evt.reason}</span>}
+                </div>
+                <Badge variant={evt.verdict === "deny" ? "error" : "default"} size="sm">
+                  {evt.verdict || evt.status || "logged"}
+                </Badge>
+              </div>
+            ))}
+          </div>
+        </Card>
       )}
 
       <div className="rounded-[10px] border border-border bg-surface px-4 py-3 text-xs text-text-muted">
