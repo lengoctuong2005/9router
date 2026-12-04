@@ -7,6 +7,7 @@ export const HTTP_STATUS = {
   NOT_FOUND: 404,
   NOT_ACCEPTABLE: 406,
   REQUEST_TIMEOUT: 408,
+  PAYLOAD_TOO_LARGE: 413,
   RATE_LIMITED: 429,
   SERVER_ERROR: 500,
   BAD_GATEWAY: 502,
@@ -60,8 +61,30 @@ export const STREAM_FIRST_CHUNK_TIMEOUT_MS = envMs("STREAM_FIRST_CHUNK_TIMEOUT_M
 // Env: EMPTY_PEEK_DEADLINE_MS.
 export const EMPTY_PEEK_DEADLINE_MS = envMs("EMPTY_PEEK_DEADLINE_MS", 45 * 1000);
 
-// Fetch connect timeout: abort if upstream doesn't return response headers within this duration
 export const FETCH_CONNECT_TIMEOUT_MS = envMs("FETCH_CONNECT_TIMEOUT_MS", 45 * 1000);
+export const FETCH_HEADERS_TIMEOUT_MS = envMs("FETCH_HEADERS_TIMEOUT_MS", 180 * 1000);
+
+export function resolveUpstreamHeadersTimeoutMs() {
+  const cached = globalThis._9routerSettingsCache?.value?.upstreamHeadersTimeoutMs;
+  if (typeof cached === "number" && Number.isFinite(cached) && cached >= 15000 && cached <= 900000) {
+    return cached;
+  }
+  const rawHeadersEnv = process.env.FETCH_HEADERS_TIMEOUT_MS;
+  if (rawHeadersEnv != null && rawHeadersEnv !== "") {
+    const envVal = Number(rawHeadersEnv);
+    if (Number.isFinite(envVal) && envVal >= 15000 && envVal <= 900000) {
+      return envVal;
+    }
+  }
+  const rawConnectEnv = process.env.FETCH_CONNECT_TIMEOUT_MS;
+  if (rawConnectEnv != null && rawConnectEnv !== "") {
+    const envVal = Number(rawConnectEnv);
+    if (Number.isFinite(envVal) && envVal >= 5000 && envVal <= 900000) {
+      return envVal;
+    }
+  }
+  return FETCH_HEADERS_TIMEOUT_MS;
+}
 
 export function resolveUpstreamConnectTimeoutMs() {
   const cached = globalThis._9routerSettingsCache?.value?.upstreamConnectTimeoutMs;

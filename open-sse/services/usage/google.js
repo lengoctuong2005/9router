@@ -163,16 +163,27 @@ export async function getAntigravityUsage(accessToken, providerSpecificData, pro
     const data = await response.json();
     const quotas = {};
     const rawModelKeys = Object.keys(data.models || {});
-    const hasNeon4 = rawModelKeys.some((k) => k.startsWith("gemini-4-neon") && !k.endsWith("-disabled"));
-    const hasOpus55 = rawModelKeys.some((k) => k.startsWith("claude-opus-5-5") && !k.endsWith("-disabled"));
-    const hasOpus46 = rawModelKeys.some((k) => k.startsWith("claude-opus-4-6") && !k.endsWith("-disabled"));
+    const availableModels = rawModelKeys.filter((k) => !k.endsWith("-disabled"));
+    const hasNeon4 = availableModels.some((k) => k.startsWith("gemini-4-neon"));
+    const hasArgon4 = availableModels.some((k) => k.startsWith("gemini-4-argon"));
+    const hasCarbon4 = availableModels.some((k) => k.startsWith("gemini-4-carbon"));
+    const hasHydrogen4 = availableModels.some((k) => k.startsWith("gemini-4-hydrogen"));
+    const hasOpus55 = availableModels.some((k) => k.startsWith("claude-opus-5-5") || k.startsWith("claude-opus-5.5"));
+    const hasOpus46 = availableModels.some((k) => k.startsWith("claude-opus-4-6") || k.startsWith("claude-opus-4.6"));
+    const hasSonnet55 = availableModels.some((k) => k.startsWith("claude-sonnet-5-5") || k.startsWith("claude-sonnet-5.5"));
     const modelCapabilities = rawModelKeys.length > 0
       ? {
           hasNeon4,
+          hasArgon4,
+          hasCarbon4,
+          hasHydrogen4,
           hasOpus55,
           hasOpus46,
+          hasSonnet55,
           claudeTier: hasOpus55 ? "Opus 5.5" : hasOpus46 ? "Opus 4.6" : null,
           neonTier: hasNeon4 ? "Có 4 Neon" : "Không có 4 Neon",
+          availableModels,
+          updatedAt: new Date().toISOString(),
         }
       : null;
 

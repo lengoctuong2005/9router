@@ -100,15 +100,16 @@ export function getAdaptiveConcurrencyStats() {
   return stats;
 }
 
-export function getAccountConcurrencySnapshot(now = Date.now()) {
-  const defaultLimit = resolveAccountConcurrencyLimit();
+export function getAccountConcurrencySnapshot(now = Date.now(), settings = null) {
+  const defaultLimit = resolveAccountConcurrencyLimit(settings);
+  const adaptiveEnabled = Boolean(settings?.adaptiveAccountConcurrency);
   let totalActive = 0;
   const accounts = [];
   const seenIds = new Set();
   for (const [connectionId, active] of inFlightByConnection.entries()) {
     if (active > 0) {
       totalActive += active;
-      const effectiveLimit = getEffectiveAccountLimit(connectionId);
+      const effectiveLimit = adaptiveEnabled ? getEffectiveAccountLimit(connectionId, settings) : defaultLimit;
       const aimd = aimdByConnection.get(connectionId);
       accounts.push({
         connectionId,
@@ -123,7 +124,7 @@ export function getAccountConcurrencySnapshot(now = Date.now()) {
 
   for (const [connectionId, aimd] of aimdByConnection.entries()) {
     if (seenIds.has(connectionId)) continue;
-    const effectiveLimit = getEffectiveAccountLimit(connectionId);
+    const effectiveLimit = adaptiveEnabled ? getEffectiveAccountLimit(connectionId, settings) : defaultLimit;
     accounts.push({
       connectionId,
       active: 0,

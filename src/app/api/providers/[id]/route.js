@@ -6,6 +6,7 @@ import {
   deleteProviderConnection,
 } from "@/models";
 import { toProviderConnectionResponse, usesAwsCredentialForm } from "@/lib/providerConnectionResponse";
+import { unquarantineProvider } from "@/lib/providers/healthHeatmap";
 
 function normalizeProxyConfig(body = {}) {
   const hasAnyProxyField =
@@ -110,6 +111,7 @@ export async function PUT(request, { params }) {
       return NextResponse.json({ error: proxyPoolResult.error }, { status: 400 });
     }
 
+    const isManualReenable = isActive === true && existing.isActive === false;
     const updateData = {};
     if (name !== undefined) updateData.name = name;
     if (priority !== undefined) updateData.priority = priority;
@@ -121,7 +123,20 @@ export async function PUT(request, { params }) {
     if (lastError !== undefined) updateData.lastError = lastError;
     if (lastErrorAt !== undefined) updateData.lastErrorAt = lastErrorAt;
 
+    if (isManualReenable) {
+      if (testStatus === undefined) updateData.testStatus = "active";
+      if (lastError === undefined) updateData.lastError = null;
+      if (lastErrorAt === undefined) updateData.lastErrorAt = null;
+      updateData.errorCode = null;
+      updateData.backoffLevel = 0;
+      updateData.rateLimitedUntil = null;
+      for (const key of Object.keys(existing)) {
+        if (key.startsWith("modelLock_")) updateData[key] = null;
+      }
+    }
+
     if (
+      isManualReenable ||
       shouldMergeProviderSpecificData(
         existing.providerSpecificData,
         providerSpecificData,
@@ -131,8 +146,6 @@ export async function PUT(request, { params }) {
     ) {
       const incomingProviderSpecificData = { ...(providerSpecificData || {}) };
       const isAwsCredential = usesAwsCredentialForm(existing.provider);
-      // The edit form cannot read the stored token back. An empty password field means
-      // keep the saved credential; null explicitly removes it.
       if (isAwsCredential && incomingProviderSpecificData.sessionToken === "") {
         delete incomingProviderSpecificData.sessionToken;
       }
@@ -140,6 +153,12 @@ export async function PUT(request, { params }) {
         ...(existing.providerSpecificData || {}),
         ...incomingProviderSpecificData,
       };
+      if (isManualReenable) {
+        delete updateData.providerSpecificData.autoDisabledAt;
+        delete updateData.providerSpecificData.autoDisabledReason;
+        delete updateData.providerSpecificData.autoDisabledCode;
+        delete updateData.providerSpecificData.antigravityCapabilities;
+      }
       if (isAwsCredential && incomingProviderSpecificData.sessionToken === null) {
         delete updateData.providerSpecificData.sessionToken;
       }
@@ -160,6 +179,9 @@ export async function PUT(request, { params }) {
     }
 
     const updated = await updateProviderConnection(id, updateData);
+    if (isManualReenable) {
+      await unquarantineProvider({ connectionId: id }).catch(() => {});
+    }
 
     return NextResponse.json({ connection: toProviderConnectionResponse(updated) });
   } catch (error) {

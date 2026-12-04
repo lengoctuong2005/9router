@@ -1,7 +1,8 @@
 import { getProviderConnections, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
-import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
+import { MAX_RATE_LIMIT_COOLDOWN_MS, isPermanentAccountUnusableError } from "open-sse/config/errorConfig.js";
+import { recordProviderAuthOutcome } from "@/lib/providers/healthHeatmap.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
 import {
   getAntigravityQuotaCache,
@@ -18,6 +19,57 @@ const STICKY_MAX_ENTRIES = 2000;
 
 function getStickyAccountsMap() {
   return (globalThis._9routerStickyAccounts ??= new Map());
+}
+
+const AG_CAPS_STALE_MS = 24 * 60 * 60 * 1000;
+
+function normalizeAgModelKey(value) {
+  return String(value || "")
+    .replace(/^[^/]+\//, "")
+    .replace(/\([^()]+\)\s*$/, "")
+    .replace(/\[[^\]]+\]\s*$/, "")
+    .trim()
+    .toLowerCase()
+    .replace(/(\d)\.(\d)/g, "$1-$2");
+}
+
+function getAgGatedFamily(normalizedModel) {
+  if (/^gemini-4-neon(?:$|-)/.test(normalizedModel)) return "neon4";
+  if (/^gemini-4-argon(?:$|-)/.test(normalizedModel)) return "argon4";
+  if (/^gemini-4-carbon(?:$|-)/.test(normalizedModel)) return "carbon4";
+  if (/^claude-opus-5-5(?:$|-)/.test(normalizedModel)) return "opus55";
+  if (/^claude-opus-4-6(?:$|-)/.test(normalizedModel)) return "opus46";
+  if (/^claude-sonnet-5-5(?:$|-)/.test(normalizedModel)) return "sonnet55";
+  return null;
+}
+
+export function isModelBlockedByAgCaps(agCaps, model) {
+  if (!agCaps || typeof agCaps !== "object" || !model) return false;
+  if (agCaps.updatedAt) {
+    const updatedMs = Date.parse(agCaps.updatedAt);
+    if (Number.isFinite(updatedMs) && Date.now() - updatedMs > AG_CAPS_STALE_MS) {
+      return false;
+    }
+  }
+  const normalized = normalizeAgModelKey(model);
+  const gatedFamily = getAgGatedFamily(normalized);
+  if (!gatedFamily) return false;
+
+  if (Array.isArray(agCaps.availableModels) && agCaps.availableModels.length > 0) {
+    const normAvail = agCaps.availableModels.map(normalizeAgModelKey);
+    const basePrefix = normalized.replace(/(?:-(?:low|medium|high|xhigh|max|extra|thinking|agentic))+$/, "");
+    if (normAvail.some((m) => m === normalized || m === basePrefix || m.startsWith(`${basePrefix}-`))) {
+      return false;
+    }
+    return true;
+  }
+  if (gatedFamily === "neon4" && agCaps.hasNeon4 === false) return true;
+  if (gatedFamily === "argon4" && agCaps.hasArgon4 === false) return true;
+  if (gatedFamily === "carbon4" && agCaps.hasCarbon4 === false) return true;
+  if (gatedFamily === "opus55" && agCaps.hasOpus55 === false) return true;
+  if (gatedFamily === "opus46" && agCaps.hasOpus46 === false) return true;
+  if (gatedFamily === "sonnet55" && agCaps.hasSonnet55 === false) return true;
+  return false;
 }
 
 function isDeprioritizedConnection(c) {
@@ -116,7 +168,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
       if (isAntigravity && model) {
         const agCaps = c.providerSpecificData?.antigravityCapabilities;
-        if (agCaps && agCaps.hasNeon4 === false && /^gemini-4-(?:neon|argon|carbon)|^claude-(?:opus|sonnet)-5-5/i.test(model)) {
+        if (isModelBlockedByAgCaps(agCaps, model)) {
           return false;
         }
       }
@@ -334,22 +386,20 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   // GitHub premium-request exhaustion is account-wide until the next UTC month.
   const githubResetAtMs = githubMonthlyResetMs(status, errorText, provider);
 
-  // Provider-specific precise cooldown (e.g. codex usage_limit_reached resets_at) overrides backoff
-  let shouldFallback, cooldownMs, newBackoffLevel, modelScoped = false, accountWide = false;
+  let shouldFallback, cooldownMs, newBackoffLevel, modelScoped = false, accountWide = false, autoDisable = false;
   if (githubResetAtMs) {
     shouldFallback = true;
     cooldownMs = githubResetAtMs - Date.now();
     newBackoffLevel = 0;
   } else if (resetsAtMs && resetsAtMs > Date.now()) {
     shouldFallback = true;
-    // Antigravity quota API provides exact per-model resetAt. Do not truncate it.
     const resolvedProviderId = resolveProviderId(provider);
     cooldownMs = (resolvedProviderId === "antigravity" || resolvedProviderId === "agy")
       ? resetsAtMs - Date.now()
       : Math.min(resetsAtMs - Date.now(), MAX_RATE_LIMIT_COOLDOWN_MS);
     newBackoffLevel = 0;
   } else {
-    ({ shouldFallback, cooldownMs, newBackoffLevel, modelScoped = false, accountWide = false } = checkFallbackError(status, errorText, backoffLevel, resolveProviderId(provider)));
+    ({ shouldFallback, cooldownMs, newBackoffLevel, modelScoped = false, accountWide = false, autoDisable = false } = checkFallbackError(status, errorText, backoffLevel, resolveProviderId(provider)));
   }
   if (!shouldFallback) return { shouldFallback: false, cooldownMs: 0 };
 
@@ -367,26 +417,58 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     } catch {}
   }
   reason = reason.replace(/\s+/g, " ").slice(0, 200);
-  const lockUpdate = buildModelLockUpdate((githubResetAtMs || accountWide) ? null : model, cooldownMs);
+  const shouldAutoDisable = Boolean(autoDisable || isPermanentAccountUnusableError(status, errorText));
+  const nowIso = new Date().toISOString();
+  const lockUpdate = buildModelLockUpdate((githubResetAtMs || accountWide || shouldAutoDisable) ? null : model, cooldownMs);
 
-  await updateProviderConnection(connectionId, {
+  const connectionUpdates = {
     ...lockUpdate,
-    ...(!modelScoped || !model || [401, 402, 403, 429].includes(Number(status)) ? { testStatus: "unavailable" } : {}),
+    ...(!modelScoped || !model || shouldAutoDisable || [401, 402, 403, 429].includes(Number(status)) ? { testStatus: "unavailable" } : {}),
     lastError: reason,
     errorCode: status,
-    lastErrorAt: new Date().toISOString(),
-    backoffLevel: newBackoffLevel ?? backoffLevel
-  });
+    lastErrorAt: nowIso,
+    backoffLevel: newBackoffLevel ?? backoffLevel,
+  };
+
+  if (shouldAutoDisable) {
+    connectionUpdates.isActive = false;
+    connectionUpdates.providerSpecificData = {
+      ...(conn?.providerSpecificData || {}),
+      autoDisabledAt: nowIso,
+      autoDisabledReason: reason,
+      autoDisabledCode: Number(status) || null,
+    };
+  }
+
+  await updateProviderConnection(connectionId, connectionUpdates);
+
+  if (shouldAutoDisable) {
+    await recordProviderAuthOutcome({
+      connectionId,
+      provider: provider || conn?.provider || null,
+      email: conn?.email || conn?.name || "",
+      statusCode: Number(status) || 403,
+      errorText: reason,
+      permanent: true,
+    }).catch(() => {});
+  }
 
   const lockKey = Object.keys(lockUpdate)[0];
   const connName = conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8);
-  log.warn("AUTH", `${connName} locked ${lockKey} for ${Math.round(cooldownMs / 1000)}s [${status}]`);
+  log.warn(
+    "AUTH",
+    shouldAutoDisable
+      ? `${connName} auto-disabled [${status}]: ${reason}`
+      : `${connName} locked ${lockKey} for ${Math.round(cooldownMs / 1000)}s [${status}]`
+  );
 
   if (provider && status && reason) {
     console.error(`❌ ${provider} [${status}]: ${reason}`);
   }
 
-  return { shouldFallback: true, cooldownMs };
+  return shouldAutoDisable
+    ? { shouldFallback: true, cooldownMs, autoDisabled: true }
+    : { shouldFallback: true, cooldownMs };
 }
 
 /**

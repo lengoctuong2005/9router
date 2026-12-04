@@ -5,6 +5,7 @@ import { detectClientSource } from "../../utils/clientDetector.js";
 import { analyzeRequestTokenAutopsy } from "../../rtk/tokenAutopsy.js";
 
 const OPTIONAL_PARAMS = [
+  "system", "instructions", "systemInstruction",
   "temperature", "top_p", "top_k",
   "max_tokens", "max_completion_tokens",
   "thinking", "reasoning", "enable_thinking",

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { hasValidApiKey, hasValidCliToken, hasValidToken, isLocalRequest } from "@/dashboardGuard";
 import { getAccountConcurrencySnapshot } from "@/sse/services/accountConcurrency";
+import { getSettings } from "@/lib/localDb";
 import * as usageRepo from "@/lib/db/repos/usageRepo";
 
 const METRICS_USAGE_CACHE_TTL_MS = 5000;
@@ -27,21 +28,13 @@ function resolveUsageReader() {
 }
 
 async function fetchUsageTotals(reader) {
-  if (reader.mode === "totals") {
-    const totals = await reader.fn();
-    return {
-      requestsTotal: sanitizeMetricValue(totals?.requestsTotal),
-      tokensTotal: sanitizeMetricValue(totals?.tokensTotal),
-      costUsdTotal: sanitizeMetricValue(totals?.costUsdTotal),
-    };
-  }
-  const usage = await reader.fn("all");
+  const usage = reader.mode === "totals" ? await reader.fn() : await reader.fn("all");
+  const computedTokens =
+    sanitizeMetricValue(usage?.totalPromptTokens) + sanitizeMetricValue(usage?.totalCompletionTokens);
   return {
-    requestsTotal: sanitizeMetricValue(usage?.totalRequests),
-    tokensTotal: sanitizeMetricValue(
-      sanitizeMetricValue(usage?.totalPromptTokens) + sanitizeMetricValue(usage?.totalCompletionTokens)
-    ),
-    costUsdTotal: sanitizeMetricValue(usage?.totalCost),
+    requestsTotal: sanitizeMetricValue(usage?.totalRequests ?? usage?.requestsTotal),
+    tokensTotal: sanitizeMetricValue(computedTokens > 0 ? computedTokens : usage?.tokensTotal),
+    costUsdTotal: sanitizeMetricValue(usage?.totalCost ?? usage?.costUsdTotal),
   };
 }
 
@@ -85,7 +78,8 @@ export async function GET(request) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const concurrency = getAccountConcurrencySnapshot();
+  const settings = await getSettings().catch(() => null);
+  const concurrency = getAccountConcurrencySnapshot(Date.now(), settings);
   const totalActive = sanitizeMetricValue(concurrency?.totalActive);
   const openCircuitCount = sanitizeMetricValue(concurrency?.openCircuitCount);
   const mem = process.memoryUsage();

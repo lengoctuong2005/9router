@@ -312,12 +312,31 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   let bodyCloned = false;
   let preTranslateRtk = null;
-  if (provider === "cursor" && rtkShouldRun) {
+  let preTranslateToolsDeduped = false;
+  const targetUsesWrappedEnvelope = !passthrough && (
+    targetFormat === FORMATS.ANTIGRAVITY ||
+    targetFormat === FORMATS.GEMINI_CLI ||
+    targetFormat === FORMATS.GEMINI ||
+    targetFormat === FORMATS.CURSOR
+  );
+  if ((provider === "cursor" || targetUsesWrappedEnvelope) && rtkShouldRun) {
     body = structuredClone(body);
     bodyCloned = true;
     preTranslateRtk = compressMessages(body, true);
     const preTranslateRtkLine = formatRtkLog(preTranslateRtk);
     if (preTranslateRtkLine) console.log(preTranslateRtkLine);
+  }
+  if (targetUsesWrappedEnvelope && Array.isArray(body?.tools) && body.tools.length > 0) {
+    if (!bodyCloned) {
+      body = structuredClone(body);
+      bodyCloned = true;
+    }
+    const { tools: dedupedPre, stripped: strippedPre } = dedupeTools(body.tools, { clientTool, model, messages: body.messages });
+    if (strippedPre.length > 0) {
+      body.tools = dedupedPre;
+      log?.debug?.("TOOLDEDUP", `pre-translate stripped ${strippedPre.length}: ${strippedPre.slice(0, 3).join(", ")}${strippedPre.length > 3 ? "..." : ""}`);
+    }
+    preTranslateToolsDeduped = true;
   }
   let pruneStats = { prunedCount: 0, bytesSaved: 0, entries: [] };
   if (surgicalPruneEnabled) {
@@ -385,9 +404,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     stripContinuityFields(translatedBody);
   }
 
-  // Tool normalization: MCP-equivalent built-in dedup (Claude clients) + same-name
-  // dedup for DeepSeek models (upstream rejects duplicate tool names on all endpoints).
-  if (Array.isArray(translatedBody.tools)) {
+  if (!preTranslateToolsDeduped && Array.isArray(translatedBody.tools)) {
     const { tools: deduped, stripped } = dedupeTools(translatedBody.tools, { clientTool, model, messages: translatedBody.messages });
     if (stripped.length > 0) {
       translatedBody.tools = deduped;
@@ -644,6 +661,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Most executors return their registry format. Cursor AgentService is an
   // exception: it is decoded by the executor into OpenAI-compatible output.
   let providerResponseFormat = targetFormat;
+  let localPreflight413 = false;
   try {
     const result = await executor.execute({
       model,
@@ -662,6 +680,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     providerHeaders = result.headers;
     finalBody = result.transformedBody;
     providerResponseFormat = result.responseFormat || targetFormat;
+    localPreflight413 = Boolean(result.localPreflight413);
     upstreamTtfbMs = Number.isFinite(result.upstreamTtfbMs) ? result.upstreamTtfbMs : null;
     const renamedToolNames = takeRenamedToolNames(translatedBody);
     if (renamedToolNames?.size) {
@@ -669,15 +688,23 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
     reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
   } catch (error) {
+    const isHeadersTimeout =
+      error?.code === "FETCH_HEADERS_TIMEOUT" ||
+      error?.code === "UND_ERR_HEADERS_TIMEOUT" ||
+      error?.cause?.code === "UND_ERR_HEADERS_TIMEOUT" ||
+      String(error?.message || "").toLowerCase().includes("fetch headers timeout");
+    const failureStatus = error.name === "AbortError"
+      ? 499
+      : (isHeadersTimeout ? HTTP_STATUS.GATEWAY_TIMEOUT : HTTP_STATUS.BAD_GATEWAY);
     trackPendingRequest(model, provider, connectionId, false, true);
-    appendRequestLog({ model, provider, connectionId, status: `FAILED ${error.name === "AbortError" ? 499 : HTTP_STATUS.BAD_GATEWAY}` }).catch(() => { });
+    appendRequestLog({ model, provider, connectionId, status: `FAILED ${failureStatus}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
       latency: { ttft: 0, total: Date.now() - requestStartTime },
       tokens: { prompt_tokens: 0, completion_tokens: 0 },
       request: extractRequestConfig(body, stream),
       providerRequest: translatedBody || null,
-      response: { error: error.message || String(error), status: error.name === "AbortError" ? 499 : 502, thinking: null },
+      response: { error: error.message || String(error), status: failureStatus, thinking: null },
       pxpipe: pxpipeSummary,
       status: "error"
     }, { clientRawRequest })).catch(() => { });
@@ -687,16 +714,16 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       streamController.handleError(error);
       return createErrorResult(499, "Request aborted");
     }
-    const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
+    const errMsg = formatProviderError(error, provider, model, failureStatus);
     if (log?.errorLine) {
-      log.errorLine(reqTag, "✗", `ERROR 502 · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`);
+      log.errorLine(reqTag, "✗", `ERROR ${failureStatus} · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`);
     }
     detachExternalSignal();
     streamController.handleComplete();
-    return createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg);
+    return createErrorResult(failureStatus, errMsg);
   }
 
-  if (providerResponse?.status === 413 && translatedBody && typeof translatedBody === "object") {
+  if (providerResponse?.status === 413 && !localPreflight413 && translatedBody && typeof translatedBody === "object") {
     if (compactBodyFor413Retry(translatedBody)) {
       await providerResponse.body?.cancel?.().catch(() => {});
       try {

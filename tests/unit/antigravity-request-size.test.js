@@ -21,18 +21,40 @@ function request(text) {
 
 describe("Antigravity request-size boundary", () => {
   it("rejects oversize after transformation without dropping tools or caller text", async () => {
-    const executor = new AntigravityExecutor();
-    const body = request("Z".repeat(4_000_000));
-    const snapshot = structuredClone(body);
-    const directFetch = vi.fn();
-    const result = await executor.execute({ model, body, stream: false, credentials, directFetch });
-    expect(result.response.status).toBe(413);
-    expect(directFetch).not.toHaveBeenCalled();
-    expect(result.transformedBody.request.tools[0].functionDeclarations).toHaveLength(384);
-    expect(result.transformedBody.request.contents[0].parts[0].text).toBe(snapshot.request.contents[0].parts[0].text);
-    expect(body.request).toEqual(snapshot.request);
-    const error = (await result.response.json()).error;
-    expect(checkFallbackError(413, error.message, 0, "antigravity")).toMatchObject({ shouldFallback: false, cooldownMs: 0, requestScoped: true });
+    const prevLimit = process.env.ANTIGRAVITY_MAX_REQUEST_BYTES;
+    process.env.ANTIGRAVITY_MAX_REQUEST_BYTES = "4194304";
+    try {
+      const executor = new AntigravityExecutor();
+      const body = request("Z".repeat(4_000_000));
+      const snapshot = structuredClone(body);
+      const directFetch = vi.fn();
+      const result = await executor.execute({ model, body, stream: false, credentials, directFetch });
+      expect(result.response.status).toBe(413);
+      expect(result.localPreflight413).toBe(true);
+      expect(directFetch).not.toHaveBeenCalled();
+      expect(result.transformedBody.request.tools[0].functionDeclarations).toHaveLength(384);
+      expect(result.transformedBody.request.contents[0].parts[0].text).toBe(snapshot.request.contents[0].parts[0].text);
+      expect(body.request).toEqual(snapshot.request);
+      const error = (await result.response.json()).error;
+      expect(checkFallbackError(413, error.message, 0, "antigravity")).toMatchObject({ shouldFallback: false, cooldownMs: 0, requestScoped: true });
+    } finally {
+      if (prevLimit === undefined) delete process.env.ANTIGRAVITY_MAX_REQUEST_BYTES;
+      else process.env.ANTIGRAVITY_MAX_REQUEST_BYTES = prevLimit;
+    }
+  });
+
+  it("allows a 5 MiB request under the default 16 MiB ceiling", async () => {
+    const prevLimit = process.env.ANTIGRAVITY_MAX_REQUEST_BYTES;
+    delete process.env.ANTIGRAVITY_MAX_REQUEST_BYTES;
+    try {
+      const executor = new AntigravityExecutor();
+      const directFetch = vi.fn(async () => Response.json({ ok: true }));
+      const result = await executor.execute({ model, body: request("Z".repeat(4_900_000)), stream: false, credentials, directFetch });
+      expect(result.response.status).toBe(200);
+      expect(directFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      if (prevLimit !== undefined) process.env.ANTIGRAVITY_MAX_REQUEST_BYTES = prevLimit;
+    }
   });
 
   it("preserves every tool for a 1.1 MiB request that fits the 4 MiB ceiling", async () => {

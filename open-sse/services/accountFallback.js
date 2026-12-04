@@ -1,4 +1,4 @@
-import { ERROR_RULES, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS } from "../config/errorConfig.js";
+import { ERROR_RULES, BACKOFF_CONFIG, TRANSIENT_COOLDOWN_MS, isPermanentAccountUnusableError } from "../config/errorConfig.js";
 
 /**
  * Calculate exponential backoff cooldown for rate limits (429)
@@ -31,9 +31,12 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, provider
     ? (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).toLowerCase()
     : "";
 
+  if (isPermanentAccountUnusableError(status, lowerError)) {
+    return { shouldFallback: true, cooldownMs: 6 * 60 * 60 * 1000, accountWide: true, autoDisable: true };
+  }
+
   for (const rule of ERROR_RULES) {
     if (rule.provider && rule.provider !== provider) continue;
-    // Text-based rule: match substring in error message
     if (rule.text && lowerError && lowerError.includes(rule.text)) {
       if (rule.backoff) {
         const newLevel = Math.min(backoffLevel + 1, BACKOFF_CONFIG.maxLevel);
@@ -47,7 +50,6 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, provider
       };
     }
 
-    // Status-based rule: match HTTP status code
     if (rule.status && rule.status === status) {
       if (rule.backoff) {
         const newLevel = Math.min(backoffLevel + 1, BACKOFF_CONFIG.maxLevel);
@@ -60,6 +62,10 @@ export function checkFallbackError(status, errorText, backoffLevel = 0, provider
         ...(rule.accountWide && { accountWide: true }),
       };
     }
+  }
+
+  if (status === 504 || lowerError.includes("fetch headers timeout") || lowerError.includes("und_err_headers_timeout")) {
+    return { shouldFallback: false, cooldownMs: 0, requestScoped: true };
   }
 
   // Request-scoped client errors that matched no rule above: a 400 caused by the

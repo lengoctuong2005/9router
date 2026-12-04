@@ -221,7 +221,11 @@ export async function refreshGoogleToken(refreshToken, clientId, clientSecret, l
 
     if (!response.ok) {
       const errorText = await response.text();
+      const failure = classifyOAuthRefreshError(errorText, response.status);
       log?.error?.("TOKEN_REFRESH", "Failed to refresh Google token", { status: response.status, error: errorText });
+      if (failure.permanent) {
+        return { error: "invalid_grant", code: failure.code || "invalid_grant", message: failure.description || errorText };
+      }
       return null;
     }
 

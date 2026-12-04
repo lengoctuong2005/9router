@@ -924,7 +924,9 @@ export default function ProviderDetailPage() {
         body: JSON.stringify({ isActive }),
       });
       if (res.ok) {
-        setConnections(prev => prev.map(c => c.id === id ? { ...c, isActive } : c));
+        const data = await res.json().catch(() => null);
+        const nextConn = data?.connection;
+        setConnections(prev => prev.map(c => c.id === id ? (nextConn ? { ...c, ...nextConn } : { ...c, isActive }) : c));
       }
     } catch (error) {
       console.log("Error updating connection status:", error);

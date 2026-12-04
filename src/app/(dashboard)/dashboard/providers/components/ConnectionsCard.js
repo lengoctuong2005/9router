@@ -118,10 +118,15 @@ function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, onMov
             <Badge variant={getStatusVariant()} size="sm" dot>
               {connection.isActive === false ? "disabled" : (effectiveStatus || "Unknown")}
             </Badge>
+            {connection.isActive === false && connection.providerSpecificData?.autoDisabledReason && (
+              <Badge variant="error" size="sm">Auto-off</Badge>
+            )}
             {hasAnyProxy && <Badge variant={proxyBadgeVariant} size="sm">Proxy</Badge>}
             {isCooldown && connection.isActive !== false && <CooldownTimer until={modelLockUntil} />}
-            {connection.lastError && connection.isActive !== false && (
-              <span className="text-xs text-red-500 truncate max-w-[300px]" title={connection.lastError}>{connection.lastError}</span>
+            {(connection.lastError || connection.providerSpecificData?.autoDisabledReason) && (
+              <span className="text-xs text-red-500 truncate max-w-[300px]" title={connection.lastError || connection.providerSpecificData?.autoDisabledReason}>
+                {connection.lastError || connection.providerSpecificData?.autoDisabledReason}
+              </span>
             )}
             <span className="text-xs text-text-muted">#{connection.priority}</span>
           </div>
@@ -372,7 +377,11 @@ export default function ConnectionsCard({ providerId, isOAuth, loginProviderId =
   const handleToggleActive = async (id, isActive) => {
     try {
       const res = await fetch(`/api/providers/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ isActive }) });
-      if (res.ok) setConnections((prev) => prev.map((c) => c.id === id ? { ...c, isActive } : c));
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        const nextConn = data?.connection;
+        setConnections((prev) => prev.map((c) => c.id === id ? (nextConn ? { ...c, ...nextConn } : { ...c, isActive }) : c));
+      }
     } catch (e) { console.log("toggle error:", e); }
   };
 

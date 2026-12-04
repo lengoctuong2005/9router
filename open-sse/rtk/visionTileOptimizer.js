@@ -198,7 +198,8 @@ function extractImageRef(block) {
     return { kind: "claude", dataUrl: `data:${mime};base64,${block.source.data}` };
   }
   if (block.inlineData && typeof block.inlineData.data === "string") {
-    const mime = block.inlineData.mimeType || "image/png";
+    const mime = block.inlineData.mimeType || block.inlineData.mime_type || "image/png";
+    if (!String(mime).toLowerCase().startsWith("image/")) return null;
     return { kind: "gemini", dataUrl: `data:${mime};base64,${block.inlineData.data}` };
   }
   return null;
@@ -217,14 +218,19 @@ function applyUpdatedImage(block, kind, updated) {
         block.source.media_type = match[1];
         block.source.data = match[2];
       } else if (kind === "gemini") {
-        block.inlineData.mimeType = match[1];
+        if (block.inlineData.mime_type !== undefined) block.inlineData.mime_type = match[1];
+        else block.inlineData.mimeType = match[1];
         block.inlineData.data = match[2];
       }
     }
     return updated;
   }
   if (Buffer.isBuffer(updated)) {
-    const mime = kind === "claude" ? block.source?.media_type || "image/png" : kind === "gemini" ? block.inlineData?.mimeType || "image/png" : "image/png";
+    const mime = kind === "claude"
+      ? block.source?.media_type || "image/png"
+      : kind === "gemini"
+        ? block.inlineData?.mimeType || block.inlineData?.mime_type || "image/png"
+        : "image/png";
     const b64 = updated.toString("base64");
     const dataUrl = `data:${mime};base64,${b64}`;
     if (kind === "openai") block.image_url.url = dataUrl;
@@ -265,6 +271,11 @@ export async function optimizeVisionPayload(body, options = {}) {
     }
     if (Array.isArray(body.contents)) {
       for (const content of body.contents) {
+        if (content && Array.isArray(content.parts)) containers.push({ list: content.parts, isGemini: true });
+      }
+    }
+    if (Array.isArray(body.request?.contents)) {
+      for (const content of body.request.contents) {
         if (content && Array.isArray(content.parts)) containers.push({ list: content.parts, isGemini: true });
       }
     }

@@ -39,6 +39,8 @@ import {
   refreshProviderCredentials as _refreshProviderCredentials,
   shouldRefreshCredentials as _shouldRefreshCredentials,
 } from "open-sse/services/oauthCredentialManager.js";
+import { isPermanentAccountUnusableError } from "open-sse/config/errorConfig.js";
+import { recordProviderAuthOutcome } from "@/lib/providers/healthHeatmap.js";
 
 export const TOKEN_EXPIRY_BUFFER_MS = BUFFER_MS;
 
@@ -456,7 +458,45 @@ async function runCheckAndRefreshToken(provider, credentials, options = {}, refr
 
       if (refreshState) refreshState.refreshed = true;
       const newCreds = await _refreshProviderCredentials(provider, creds, log);
-      if (newCreds?.accessToken || newCreds?.apiKey || newCreds?.copilotToken) {
+      const refreshErrText = [newCreds?.error, newCreds?.code, newCreds?.message].filter(Boolean).join(": ");
+      const isPermanentRefreshFailure =
+        Boolean(newCreds && !hasUsableTokens(newCreds)) &&
+        (
+          newCreds.error === "invalid_grant" ||
+          newCreds.error === "unrecoverable_refresh_error" ||
+          isPermanentAccountUnusableError(400, refreshErrText, { allowOAuthBadRequest: true }) ||
+          isPermanentAccountUnusableError(401, refreshErrText)
+        );
+      if (isPermanentRefreshFailure) {
+        const nowIso = new Date().toISOString();
+        const reason = `[401]: ${String(refreshErrText || "invalid_grant").slice(0, 180)}`;
+        if (creds.connectionId) {
+          const freshDbConn = await getProviderConnectionById(creds.connectionId).catch(() => null);
+          const persistedSpecificData = freshDbConn?.providerSpecificData || creds._connection?.providerSpecificData || {};
+          await updateProviderConnection(creds.connectionId, {
+            isActive: false,
+            testStatus: "unavailable",
+            errorCode: 401,
+            lastError: reason,
+            lastErrorAt: nowIso,
+            providerSpecificData: {
+              ...persistedSpecificData,
+              autoDisabledAt: nowIso,
+              autoDisabledReason: reason,
+              autoDisabledCode: 401,
+            },
+          }).catch(() => {});
+          await recordProviderAuthOutcome({
+            connectionId: creds.connectionId,
+            provider,
+            email: freshDbConn?.email || creds.email || creds.name || "",
+            statusCode: 401,
+            errorText: reason,
+            permanent: true,
+          }).catch(() => {});
+        }
+        creds = { ...creds, _permanentRefreshError: reason };
+      } else if (newCreds?.accessToken || newCreds?.apiKey || newCreds?.copilotToken) {
         const mergedCreds = {
           ...newCreds,
           existingProviderSpecificData: creds.providerSpecificData,

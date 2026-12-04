@@ -260,6 +260,9 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
             <Badge variant={getStatusVariant()} size="sm" dot>
               {connection.isActive === false ? "disabled" : (effectiveStatus || "Unknown")}
             </Badge>
+            {connection.isActive === false && connection.providerSpecificData?.autoDisabledReason && (
+              <Badge variant="error" size="sm">Auto-off</Badge>
+            )}
             <Badge variant="default" size="sm">
               {authLabel}
             </Badge>
@@ -274,6 +277,16 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
                 >
                   {agCaps.hasNeon4 ? "Có 4 Neon" : "Không có 4 Neon"}
                 </span>
+                {agCaps.hasArgon4 && (
+                  <span className="rounded-full bg-teal-500/15 px-2 py-0.5 text-[10px] font-semibold text-teal-600 dark:text-teal-400">
+                    Argon 4
+                  </span>
+                )}
+                {agCaps.hasCarbon4 && (
+                  <span className="rounded-full bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-600 dark:text-indigo-400">
+                    Carbon 4
+                  </span>
+                )}
                 {agCaps.claudeTier && (
                   <span
                     className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getAdapter, openSqliteAdapter } from "@/lib/db/driver.js";
+import { isPermanentAccountUnusableError } from "open-sse/config/errorConfig.js";
 
 const _ensuredQuarantineAdapters = new WeakSet();
 
@@ -76,6 +77,8 @@ export async function recordProviderAuthOutcome({
   provider = null,
   email = null,
   statusCode,
+  errorText = "",
+  permanent = false,
   now = Date.now(),
   dbPath,
   onAlert,
@@ -85,7 +88,8 @@ export async function recordProviderAuthOutcome({
   }
   const code = Number(statusCode);
   const isSuccess = Number.isFinite(code) && code >= 200 && code < 300;
-  const isAuthError = code === 401 || code === 403;
+  const isPermanent = Boolean(permanent) || isPermanentAccountUnusableError(code, errorText);
+  const isAuthError = code === 401 || code === 403 || isPermanent;
 
   const result = await withQuarantineDb(dbPath, (db) => {
     const prev = rowToState(
@@ -141,9 +145,9 @@ export async function recordProviderAuthOutcome({
 
     const nextStrikes = (prev?.strikes || 0) + 1;
     const wasQuarantined = Boolean(prev?.quarantined);
-    const quarantined = nextStrikes >= 2;
+    const quarantined = isPermanent || nextStrikes >= 2;
     const quarantinedAt = quarantined ? (prev?.quarantinedAt ?? now) : null;
-    const nextProbeAt = quarantined ? now + QUARANTINE_PROBE_MS : null;
+    const nextProbeAt = quarantined ? (isPermanent ? null : now + QUARANTINE_PROBE_MS) : null;
 
     db.run(
       `INSERT INTO provider_quarantine (

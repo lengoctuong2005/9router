@@ -6,6 +6,7 @@ export const ERROR_TYPES = {
   403: { type: "permission_error", code: "insufficient_quota" },
   404: { type: "invalid_request_error", code: "model_not_found" },
   406: { type: "invalid_request_error", code: "model_not_supported" },
+  413: { type: "request_too_large", code: "request_too_large" },
   429: { type: "rate_limit_error", code: "rate_limit_exceeded" },
   500: { type: "server_error", code: "internal_server_error" },
   502: { type: "server_error", code: "bad_gateway" },
@@ -21,6 +22,7 @@ export const DEFAULT_ERROR_MESSAGES = {
   403: "You exceeded your current quota",
   404: "Model not found",
   406: "Model not supported",
+  413: "Request payload too large",
   429: "Rate limit exceeded",
   500: "Internal server error",
   502: "Bad gateway - upstream provider error",
@@ -56,6 +58,51 @@ const COOLDOWN = {
  *   - cooldownMs: fixed cooldown duration
  *   - backoff: true = use exponential backoff (rate limit)
  */
+export const PERMANENT_ACCOUNT_UNUSABLE_PATTERNS = [
+  "disabled in this account",
+  "service has been disabled",
+  "account has been disabled",
+  "account is disabled",
+  "account disabled",
+  "account has been suspended",
+  "account suspended",
+  "account has been terminated",
+  "account terminated",
+  "account has been banned",
+  "account banned",
+  "verify your account",
+];
+
+export const PERMANENT_OAUTH_GRANT_PATTERNS = [
+  "invalid_grant",
+  "token has been expired or revoked",
+  "refresh token is invalid",
+  "refresh token has been revoked",
+  "refresh token expired",
+  "refresh_token_expired",
+  "refresh_token_reused",
+  "refresh_token_invalidated",
+];
+
+export function isPermanentAccountUnusableError(status, errorText, { allowOAuthBadRequest = false } = {}) {
+  const code = Number(status);
+  if (!Number.isFinite(code)) return false;
+  const isAccountAuthStatus = code === 401 || code === 402 || code === 403;
+  const isOAuthBadRequest = allowOAuthBadRequest && code === 400;
+  if (!isAccountAuthStatus && !isOAuthBadRequest) return false;
+  const lower = errorText
+    ? (typeof errorText === "string" ? errorText : JSON.stringify(errorText)).toLowerCase()
+    : "";
+  if (!lower) return false;
+  if (isOAuthBadRequest) {
+    return PERMANENT_OAUTH_GRANT_PATTERNS.some((pattern) => lower.includes(pattern));
+  }
+  return (
+    PERMANENT_ACCOUNT_UNUSABLE_PATTERNS.some((pattern) => lower.includes(pattern)) ||
+    PERMANENT_OAUTH_GRANT_PATTERNS.some((pattern) => lower.includes(pattern))
+  );
+}
+
 export const ERROR_RULES = [
   // --- Text-based rules (checked first, order = priority) ---
   { provider: "codex", text: "model is not supported when using codex with a chatgpt account", cooldownMs: MAX_RATE_LIMIT_COOLDOWN_MS },
@@ -69,8 +116,6 @@ export const ERROR_RULES = [
   { provider: "agy", text: "requested entity was not found", cooldownMs: 6 * 60 * 60 * 1000, modelScoped: true },
   { provider: "antigravity", text: "resource has been exhausted", cooldownMs: 60 * 1000, modelScoped: true },
   { provider: "agy", text: "resource has been exhausted", cooldownMs: 60 * 1000, modelScoped: true },
-  { text: "disabled in this account",   cooldownMs: 6 * 60 * 60 * 1000, accountWide: true },
-  { text: "verify your account",        cooldownMs: 6 * 60 * 60 * 1000, accountWide: true },
   { text: "no credentials",           cooldownMs: COOLDOWN.long },
   { text: "request not allowed",      cooldownMs: COOLDOWN.short },
   { text: "improperly formed request", cooldownMs: COOLDOWN.long },

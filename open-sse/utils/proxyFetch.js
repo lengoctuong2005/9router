@@ -495,12 +495,7 @@ async function createBypassRequest(parsedUrl, realIP, options) {
       clearConnectTimer();
       const reqOptions = {
         socket,
-        // SNI + cert hostname are validated against the hostname the caller
-        // asked for, not the IP we connected to. This keeps the DNS-bypass
-        // (avoiding /etc/hosts MITM) while still rejecting on-path attackers
-        // that present a different cert. The MITM_BYPASS_HOSTS targets are
-        // all public-CA-issued (Google / GitHub / AWS / Cursor) so default
-        // verification works without any extra trust store.
+        ecdhCurve: TLS_ECDH_CURVE,
         servername: parsedUrl.hostname,
         path: parsedUrl.pathname + parsedUrl.search,
         method: options.method || "POST",
@@ -515,20 +510,38 @@ async function createBypassRequest(parsedUrl, realIP, options) {
       req = https.request(reqOptions, (res) => {
         responseBody = res;
         res.once("close", clearAbort);
-        const response = {
-          ok: res.statusCode >= HTTP_SUCCESS_MIN && res.statusCode < HTTP_SUCCESS_MAX,
-          status: res.statusCode,
-          statusText: res.statusMessage,
-          headers: new Map(Object.entries(res.headers)),
-          body: Readable.toWeb(res),
-          text: async () => {
-            const chunks = [];
-            for await (const chunk of res) chunks.push(chunk);
-            return Buffer.concat(chunks).toString();
-          },
-          json: async () => JSON.parse(await response.text()),
-        };
-        resolve(response);
+        try {
+          const statusCode = res.statusCode || 200;
+          const headers = new Headers();
+          for (const [k, v] of Object.entries(res.headers || {})) {
+            if (v === undefined) continue;
+            try {
+              if (Array.isArray(v)) {
+                for (const item of v) headers.append(k, String(item));
+              } else {
+                headers.set(k, String(v));
+              }
+            } catch {}
+          }
+          if (statusCode < 200 || statusCode > 599) {
+            res.resume();
+            clearAbort();
+            reject(new Error(`Unexpected HTTP status ${statusCode}`));
+            return;
+          }
+          const isNullBodyStatus = statusCode === 204 || statusCode === 205 || statusCode === 304;
+          if (isNullBodyStatus) res.resume();
+          const response = new Response(isNullBodyStatus ? null : Readable.toWeb(res), {
+            status: statusCode,
+            statusText: res.statusMessage || "",
+            headers,
+          });
+          resolve(response);
+        } catch (err) {
+          try { res.destroy(err); } catch {}
+          clearAbort();
+          reject(err);
+        }
       });
 
       req.on("error", (err) => {

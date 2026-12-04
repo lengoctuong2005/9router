@@ -1065,6 +1065,15 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       if (requestSignal?.aborted) {
         return errorResponse(499, "Request aborted");
       }
+      if (refreshedCredentials?._permanentRefreshError) {
+        log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} AUTO-DISABLED (refresh revoked) → NEXT ACCOUNT`);
+        excludeConnectionIds.add(credentials.connectionId);
+        if (!lastStatus || lastStatus < 500) {
+          lastError = refreshedCredentials._permanentRefreshError;
+          lastStatus = 401;
+        }
+        continue;
+      }
 
       if ((provider === "antigravity" || provider === "agy" || provider === "gemini-cli") && !refreshedCredentials.projectId) {
         const pid = await getProjectIdForConnection(credentials.connectionId, refreshedCredentials.accessToken, provider);
@@ -1161,6 +1170,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
           provider,
           email: credentials._connection?.email || credentials.email || "",
           statusCode: result.success ? 200 : result.status,
+          errorText: result.success ? "" : (result.error || ""),
           onAlert: (a) =>
             raiseRemoteAlert({
               kind: "provider_quarantine",
@@ -1291,16 +1301,20 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
     }
 
-    const shouldFallback = isAntigravityFamily && quotaResetMs
-      ? true
-      : (await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs)).shouldFallback;
+    const markResult = isAntigravityFamily && quotaResetMs
+      ? { shouldFallback: true, autoDisabled: false }
+      : await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs);
+    const shouldFallback = markResult.shouldFallback;
 
     if (shouldFallback) {
       log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`);
       excludeConnectionIds.add(credentials.connectionId);
-      lastError = result.error;
-      lastStatus = result.status;
-      lastHeaders = upstreamResponseHeaders(result.response?.headers);
+      const preservePriorHealthyError = Boolean(markResult.autoDisabled && lastStatus && lastStatus >= 500);
+      if (!preservePriorHealthyError) {
+        lastError = result.error;
+        lastStatus = result.status;
+        lastHeaders = upstreamResponseHeaders(result.response?.headers);
+      }
       continue;
     }
 

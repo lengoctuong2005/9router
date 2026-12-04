@@ -1,14 +1,194 @@
+import { execFile } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { HTTP_STATUS, RETRY_CONFIG, DEFAULT_RETRY_CONFIG, resolveRetryEntry, FETCH_CONNECT_TIMEOUT_MS, resolveUpstreamConnectTimeoutMs } from "../config/runtimeConfig.js";
+import { HTTP_STATUS, RETRY_CONFIG, DEFAULT_RETRY_CONFIG, resolveRetryEntry, resolveUpstreamConnectTimeoutMs, resolveUpstreamHeadersTimeoutMs } from "../config/runtimeConfig.js";
 import { shouldRefreshCredentials } from "../services/oauthCredentialManager.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { dbg } from "../utils/debugLog.js";
 import { ANTHROPIC_API_VERSION, OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE } from "../providers/shared.js";
 import { resolveOpenAICompatibleApiType } from "../services/provider.js";
+import { inspectImageHeader } from "../rtk/visionTileOptimizer.js";
+
+const DEFAULT_ANTIGRAVITY_COMPACT_BYTES = 4194304;
+const DEFAULT_ANTIGRAVITY_MAX_BYTES = 16777216;
+const ALLOWED_DOWNSCALE_MIMES = new Set(["image/webp", "image/png", "image/jpeg", "image/jpg", "image/gif"]);
+const FFMPEG_INPUT_DEMUXER = { png: "png_pipe", jpeg: "jpeg_pipe", webp: "webp_pipe", gif: "gif" };
+const MAX_SINGLE_IMAGE_DECODE_BYTES = 16 * 1024 * 1024;
+const MAX_SINGLE_IMAGE_B64_CHARS = Math.ceil((MAX_SINGLE_IMAGE_DECODE_BYTES * 4) / 3) + 4;
+const MAX_IMAGE_DIMENSION = 16384;
+const MAX_IMAGE_PIXELS = 33_554_432;
+const MAX_DOWNSCALE_IMAGES_PER_REQUEST = 24;
+const FFMPEG_DOWNSCALE_TIMEOUT_MS = 5000;
+const FFMPEG_TOTAL_BUDGET_MS = 10000;
+const MAX_CONCURRENT_FFMPEG = 2;
+
+let activeFfmpegJobs = 0;
+const ffmpegWaiters = [];
+
+function acquireFfmpegSlot(signal) {
+  if (signal?.aborted) return Promise.resolve(null);
+  if (activeFfmpegJobs < MAX_CONCURRENT_FFMPEG) {
+    activeFfmpegJobs += 1;
+    return Promise.resolve(() => {
+      activeFfmpegJobs = Math.max(0, activeFfmpegJobs - 1);
+      const next = ffmpegWaiters.shift();
+      if (next) next();
+    });
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      const idx = ffmpegWaiters.indexOf(grant);
+      if (idx >= 0) ffmpegWaiters.splice(idx, 1);
+      resolve(null);
+    };
+    const grant = () => {
+      signal?.removeEventListener?.("abort", onAbort);
+      if (signal?.aborted) {
+        const next = ffmpegWaiters.shift();
+        if (next) next();
+        resolve(null);
+        return;
+      }
+      activeFfmpegJobs += 1;
+      resolve(() => {
+        activeFfmpegJobs = Math.max(0, activeFfmpegJobs - 1);
+        const next = ffmpegWaiters.shift();
+        if (next) next();
+      });
+    };
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    ffmpegWaiters.push(grant);
+  });
+}
 
 function truncatePartString(value, limit = 4000, head = 2500, tail = 1000) {
   if (typeof value !== "string" || value.length <= limit) return value;
   return `${value.slice(0, head)}\n...[truncated]...\n${value.slice(-tail)}`;
+}
+
+function hasFunctionCallPart(turn) {
+  return Array.isArray(turn?.parts) && turn.parts.some((p) => p && typeof p === "object" && p.functionCall);
+}
+
+function hasFunctionResponsePart(turn) {
+  return Array.isArray(turn?.parts) && turn.parts.some((p) => p && typeof p === "object" && p.functionResponse);
+}
+
+function downscaleImageBufferWithFfmpeg(inputBuffer, inputFormat, { maxEdge = 1280, quality = 65, timeoutMs = FFMPEG_DOWNSCALE_TIMEOUT_MS, signal } = {}) {
+  const demuxer = FFMPEG_INPUT_DEMUXER[inputFormat];
+  if (!demuxer || signal?.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve(val);
+    };
+    const child = execFile(
+      "ffmpeg",
+      [
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-threads",
+        "1",
+        "-max_pixels",
+        String(MAX_IMAGE_PIXELS),
+        "-protocol_whitelist",
+        "pipe",
+        "-f",
+        demuxer,
+        "-i",
+        "pipe:0",
+        "-vf",
+        `scale='min(${maxEdge},iw)':'min(${maxEdge},ih)':force_original_aspect_ratio=decrease`,
+        "-frames:v",
+        "1",
+        "-c:v",
+        "libwebp",
+        "-quality",
+        String(quality),
+        "-f",
+        "webp",
+        "pipe:1",
+      ],
+      { encoding: "buffer", maxBuffer: 8 * 1024 * 1024, timeout: Math.max(500, timeoutMs), killSignal: "SIGKILL" },
+      (err, stdout) => {
+        if (err || !Buffer.isBuffer(stdout) || stdout.length === 0) {
+          finish(null);
+          return;
+        }
+        finish(stdout);
+      }
+    );
+    const onAbort = () => {
+      try { child.kill("SIGKILL"); } catch {}
+      finish(null);
+    };
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    child.stdin?.on("error", () => {});
+    try {
+      child.stdin?.end(inputBuffer);
+    } catch {
+      onAbort();
+    }
+  });
+}
+
+export async function downscaleAntigravityInlineMedia(transformedBody, targetBytes = DEFAULT_ANTIGRAVITY_COMPACT_BYTES, signal = null) {
+  const contents = transformedBody?.request?.contents;
+  if (!Array.isArray(contents) || contents.length === 0 || signal?.aborted) return false;
+
+  const mediaRefs = [];
+  for (const turn of contents) {
+    if (!Array.isArray(turn?.parts)) continue;
+    for (const part of turn.parts) {
+      const inline = part?.inlineData;
+      if (!inline || typeof inline.data !== "string" || inline.data.length < 40000 || inline.data.length > MAX_SINGLE_IMAGE_B64_CHARS) continue;
+      const mimeKey = inline.mime_type !== undefined ? "mime_type" : "mimeType";
+      const mime = String(inline[mimeKey] || "").toLowerCase();
+      if (!ALLOWED_DOWNSCALE_MIMES.has(mime)) continue;
+      mediaRefs.push({ inline, mimeKey, b64Len: inline.data.length });
+    }
+  }
+  if (mediaRefs.length === 0) return false;
+
+  mediaRefs.sort((a, b) => b.b64Len - a.b64Len);
+  let currentBytes = Buffer.byteLength(JSON.stringify(transformedBody));
+  const deadline = Date.now() + FFMPEG_TOTAL_BUDGET_MS;
+  let mutated = false;
+  let processed = 0;
+
+  for (const ref of mediaRefs) {
+    if (signal?.aborted || processed >= MAX_DOWNSCALE_IMAGES_PER_REQUEST || currentBytes <= targetBytes) break;
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 300) break;
+    const rawBuf = Buffer.from(ref.inline.data, "base64");
+    if (rawBuf.length === 0 || rawBuf.length > MAX_SINGLE_IMAGE_DECODE_BYTES) continue;
+    const header = inspectImageHeader(rawBuf);
+    if (!header || !FFMPEG_INPUT_DEMUXER[header.format]) continue;
+    if (header.width > MAX_IMAGE_DIMENSION || header.height > MAX_IMAGE_DIMENSION || header.width * header.height > MAX_IMAGE_PIXELS) continue;
+    const releaseSlot = await acquireFfmpegSlot(signal);
+    if (!releaseSlot) break;
+    processed += 1;
+    let shrunk = null;
+    try {
+      const stepTimeout = Math.min(FFMPEG_DOWNSCALE_TIMEOUT_MS, Math.max(500, deadline - Date.now()));
+      shrunk = await downscaleImageBufferWithFfmpeg(rawBuf, header.format, { timeoutMs: stepTimeout, signal });
+    } finally {
+      releaseSlot();
+    }
+    if (!shrunk) continue;
+    const nextB64 = shrunk.toString("base64");
+    if (nextB64.length < ref.inline.data.length) {
+      currentBytes -= ref.inline.data.length - nextB64.length;
+      ref.inline.data = nextB64;
+      ref.inline[ref.mimeKey] = "image/webp";
+      mutated = true;
+    }
+  }
+
+  return mutated;
 }
 
 export function compactAntigravityBodyToLimit(transformedBody, maxBytes) {
@@ -49,8 +229,47 @@ export function compactAntigravityBodyToLimit(transformedBody, maxBytes) {
   }
 
   while (contents.length > 2 && Buffer.byteLength(JSON.stringify(transformedBody)) > maxBytes) {
+    const first = contents[1];
+    const second = contents[2];
+    const pairedToolTurn = hasFunctionCallPart(first) && hasFunctionResponsePart(second);
+    const alternatingPair =
+      contents.length >= 4 &&
+      first?.role &&
+      second?.role &&
+      first.role !== second.role &&
+      !hasFunctionCallPart(second);
+    if (pairedToolTurn || alternatingPair) {
+      if (contents.length - 2 < 2) break;
+      contents.splice(1, 2);
+      mutated = true;
+      continue;
+    }
+    if (hasFunctionCallPart(first)) break;
+    if (contents[0]?.role && second?.role && contents[0].role === second.role) break;
     contents.splice(1, 1);
     mutated = true;
+  }
+
+  if (Buffer.byteLength(JSON.stringify(transformedBody)) <= maxBytes) {
+    return mutated;
+  }
+
+  for (let i = Math.max(0, contents.length - 2); i < contents.length; i++) {
+    const parts = contents[i]?.parts;
+    if (!Array.isArray(parts)) continue;
+    for (const part of parts) {
+      if (!part?.functionResponse?.response) continue;
+      if (typeof part.functionResponse.response === "string" && part.functionResponse.response.length > 8000) {
+        part.functionResponse.response = truncatePartString(part.functionResponse.response, 8000, 5000, 2000);
+        mutated = true;
+      } else if (typeof part.functionResponse.response === "object") {
+        const serialized = JSON.stringify(part.functionResponse.response);
+        if (serialized.length > 8000) {
+          part.functionResponse.response = { result: truncatePartString(serialized, 8000, 5000, 2000) };
+          mutated = true;
+        }
+      }
+    }
   }
 
   return mutated;
@@ -190,26 +409,43 @@ export class BaseExecutor {
       if (!retryAttemptsByUrl[urlIndex]) retryAttemptsByUrl[urlIndex] = 0;
 
       const connectCtrl = new AbortController();
-      const defaultTimeoutMs = Math.max(FETCH_CONNECT_TIMEOUT_MS, resolveUpstreamConnectTimeoutMs() + 5000);
-      const timeoutMs = this.config?.timeoutMs || (stream === false ? Math.max(defaultTimeoutMs, 120000) : defaultTimeoutMs);
-      const connectTimer = setTimeout(() => connectCtrl.abort(new Error("fetch connect timeout")), timeoutMs);
+      const defaultTimeoutMs = Math.max(resolveUpstreamHeadersTimeoutMs(), resolveUpstreamConnectTimeoutMs() + 5000);
+      const timeoutMs = this.config?.timeoutMs || defaultTimeoutMs;
+      let connectTimer = null;
       const mergedSignal = signal ? AbortSignal.any([signal, connectCtrl.signal]) : connectCtrl.signal;
 
       try {
         let bodyStr = JSON.stringify(transformedBody);
         const parsedMaxBytes = Number.parseInt(process.env.ANTIGRAVITY_MAX_REQUEST_BYTES || "", 10);
-        const maxAntigravityBytes = Number.isFinite(parsedMaxBytes) && parsedMaxBytes > 0 ? parsedMaxBytes : 4194304;
-        if ((this.provider === "antigravity" || this.provider === "agy") && transformedBody?.requestType !== "image_gen" && Buffer.byteLength(bodyStr) > maxAntigravityBytes) {
-          compactAntigravityBodyToLimit(transformedBody, maxAntigravityBytes);
+        const maxAntigravityBytes = Number.isFinite(parsedMaxBytes) && parsedMaxBytes > 0 ? parsedMaxBytes : DEFAULT_ANTIGRAVITY_MAX_BYTES;
+        const compactTriggerBytes = Math.min(DEFAULT_ANTIGRAVITY_COMPACT_BYTES, maxAntigravityBytes);
+        if ((this.provider === "antigravity" || this.provider === "agy") && transformedBody?.requestType !== "image_gen" && Buffer.byteLength(bodyStr) > compactTriggerBytes) {
+          compactAntigravityBodyToLimit(transformedBody, compactTriggerBytes);
           bodyStr = JSON.stringify(transformedBody);
-          if (Buffer.byteLength(bodyStr) > maxAntigravityBytes) {
-            clearTimeout(connectTimer);
+          if (Buffer.byteLength(bodyStr) > compactTriggerBytes) {
+            const mediaShrunk = await downscaleAntigravityInlineMedia(transformedBody, compactTriggerBytes, signal);
+            if (mediaShrunk) bodyStr = JSON.stringify(transformedBody);
+          }
+          signal?.throwIfAborted();
+          const finalBytes = Buffer.byteLength(bodyStr);
+          if (finalBytes > maxAntigravityBytes) {
             return {
-              response: Response.json({ error: { type: "request_too_large", message: `Antigravity request exceeds the local ${maxAntigravityBytes}-byte limit. Reduce tools or history explicitly.` } }, { status: 413 }),
+              response: Response.json({
+                error: {
+                  type: "request_too_large",
+                  message: `Antigravity request (${finalBytes} bytes) exceeds the local ${maxAntigravityBytes}-byte limit. Reduce attachments, tools, or history.`,
+                },
+              }, { status: 413 }),
+              localPreflight413: true,
               url, headers, transformedBody,
             };
           }
         }
+        connectTimer = setTimeout(() => {
+          const err = new Error("fetch headers timeout");
+          err.code = "FETCH_HEADERS_TIMEOUT";
+          connectCtrl.abort(err);
+        }, timeoutMs);
         const fetchT0 = Date.now();
         const fetchPerfT0 = performance.now();
         dbg("FETCH", `${this.provider.toUpperCase()} → ${url} | body=${bodyStr.length}B | connectTimeout=${timeoutMs}ms`);
@@ -256,22 +492,19 @@ export class BaseExecutor {
         clearTimeout(connectTimer);
         signal?.throwIfAborted();
         lastError = error;
-        const isConnectTimeout = connectCtrl.signal.aborted && !signal?.aborted;
-        dbg("FETCH", `${this.provider.toUpperCase()} ✖ ${error.name}: ${error.message}${isConnectTimeout ? " (connect timeout)" : ""}`);
-        // Connect timeout is internal — convert to retryable network error, don't propagate AbortError
-        if (error.name === "AbortError" && !isConnectTimeout) throw error;
+        const isHeadersTimeout = connectCtrl.signal.aborted && !signal?.aborted;
+        dbg("FETCH", `${this.provider.toUpperCase()} ✖ ${error.name}: ${error.message}${isHeadersTimeout ? " (headers timeout)" : ""}`);
+        if (error.name === "AbortError" && !isHeadersTimeout) throw error;
 
-        if (isConnectTimeout) {
-          if (!forceFreshSocketByUrl[urlIndex]) {
-            forceFreshSocketByUrl[urlIndex] = true;
-            urlIndex--;
-            continue;
-          }
+        if (isHeadersTimeout) {
           if (urlIndex + 1 < fallbackCount) {
-            log?.debug?.("RETRY", `Connect timeout on ${url}, trying fallback ${urlIndex + 1}`);
+            log?.debug?.("RETRY", `Headers timeout on ${url}, trying fallback ${urlIndex + 1}`);
             continue;
           }
-          throw error;
+          const timeoutErr = connectCtrl.signal.reason instanceof Error
+            ? connectCtrl.signal.reason
+            : Object.assign(new Error("fetch headers timeout"), { code: "FETCH_HEADERS_TIMEOUT", cause: error });
+          throw timeoutErr;
         }
 
         if (await tryRetry(urlIndex, HTTP_STATUS.BAD_GATEWAY, `network "${error.message}"`)) {
