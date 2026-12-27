@@ -1,0 +1,1283 @@
+#!/usr/bin/env python3
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import select
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from contextlib import closing
+from pathlib import Path
+
+
+ROUTER_BASE = "http://127.0.0.1:20128"
+BRIDGE_HEALTH = "http://127.0.0.1:14445/health"
+CONTEXTFORGE_HEALTH = "http://127.0.0.1:14444/health"
+HUB_CLIENT = os.path.expanduser("~/.local/bin/9router-mcp-hub")
+HOOKS_CLI = os.path.expanduser("~/.local/bin/9router-hooks")
+
+PRESETS = {
+    "all": None,
+    "code": {
+        "agy-fast",
+        "context7",
+        "filesystem-projects",
+        "git",
+        "github",
+        "grep-app",
+        "memory",
+        "repomix",
+        "sequential-thinking",
+        "time",
+    },
+    "hardware": {
+        "kicad",
+        "rea",
+        "blender",
+        "context7",
+        "filesystem-projects",
+        "memory",
+        "time",
+    },
+    "research": {
+        "arxiv",
+        "deepwiki",
+        "exa",
+        "fetch",
+        "gemini-notebook-mcp",
+        "markitdown",
+        "obsidian",
+        "tavily",
+        "wikipedia",
+        "youtube-transcript",
+        "time",
+    },
+    "web": {
+        "canva",
+        "chrome-devtools",
+        "gmail",
+        "google-drive",
+        "mcp-server-linkedin",
+        "obscura",
+        "tavily",
+        "fetch",
+    },
+    "minimal": {
+        "context7",
+        "git",
+        "memory",
+        "sequential-thinking",
+        "time",
+    },
+}
+
+SENSITIVE_SPECS = [
+    (".9router", 0o700),
+    (".9router/auth", 0o700),
+    (".9router/auth/cli-secret", 0o600),
+    (".9router/db", 0o700),
+    (".9router/jwt-secret", 0o600),
+    (".9router/machine-id", 0o600),
+    (".9router/db/data.sqlite", 0o600),
+    (".9router/db/data.sqlite-wal", 0o600),
+    (".9router/db/data.sqlite-shm", 0o600),
+    (".9router/prompt-history.sqlite", 0o600),
+    (".9router/prompt-spool.jsonl", 0o600),
+    (".9router/mcp-servers.json", 0o600),
+    (".9router/disabled-hooks.json", 0o600),
+    (".claude/settings.json", 0o600),
+    (".gemini/settings.json", 0o600),
+    (".gemini/config/hooks.json", 0o600),
+    (".hermes/config.yaml", 0o600),
+    (".local/share/router-companions/mcp-stdio-bridge/bridge.env", 0o600),
+    (".local/share/router-companions/contextforge/gateway.env", 0o600),
+    (".local/share/router-companions/contextforge/9router-native-mcp.env", 0o600),
+    (".local/share/router-companions/contextforge/ide-mcp-client.env", 0o600),
+]
+
+
+def http_json(url, method="GET", body=None, headers=None, timeout=15):
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    t0 = time.monotonic()
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        ms = round((time.monotonic() - t0) * 1000)
+        parsed = json.loads(raw) if raw.strip() else {}
+        return resp.status, parsed, ms
+
+
+def http_healthy(url, check_ok=False):
+    try:
+        code, body, _ = http_json(url, timeout=5)
+        if code != 200:
+            return False
+        return bool(body.get("ok")) if check_ok else True
+    except Exception:
+        return False
+
+
+def systemd_is_active(unit):
+    res = subprocess.run(
+        ["systemctl", "--user", "is-active", unit],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.returncode == 0 and res.stdout.strip() == "active"
+
+
+def probe_hub_stdio():
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        [HUB_CLIENT],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    def send(obj):
+        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.flush()
+
+    def recv(expected_id, timeout=20):
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            ready, _, _ = select.select([proc.stdout], [], [], max(0.05, rem))
+            if not ready:
+                continue
+            line = proc.stdout.readline()
+            if not line:
+                raise RuntimeError("hub stdout closed")
+            msg = json.loads(line)
+            if msg.get("id") == expected_id:
+                return msg
+        raise TimeoutError(f"timeout waiting for id={expected_id}")
+
+    try:
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "9router-ops", "version": "1.0"},
+                },
+            }
+        )
+        recv(1)
+        send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        r2 = recv(2)
+        tools = r2.get("result", {}).get("tools", [])
+        tool_names = {t.get("name") for t in tools if isinstance(t, dict)}
+        call_ok = True
+        if "time-get-current-time" in tool_names:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "time-get-current-time",
+                        "arguments": {"timezone": "Asia/Ho_Chi_Minh"},
+                    },
+                }
+            )
+            r3 = recv(3)
+            call_ok = not r3.get("result", {}).get("isError", False)
+        ms = round((time.monotonic() - t0) * 1000)
+        return len(tools), call_ok, ms
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def cmd_doctor(args):
+    checks = []
+
+    def add(name, level, detail):
+        checks.append({"name": name, "level": level, "detail": detail})
+
+    try:
+        active = systemd_is_active("9router.service")
+        code, body, ms = http_json(f"{ROUTER_BASE}/api/health", timeout=5)
+        if active and code == 200 and body.get("ok"):
+            add("9router", "OK", f"active, /api/health 200 ({ms}ms)")
+        else:
+            add("9router", "FAIL", f"active={active} status={code}")
+    except Exception as exc:
+        add("9router", "FAIL", str(exc))
+
+    try:
+        active = systemd_is_active("mcp-stdio-bridge.service")
+        code, body, ms = http_json(BRIDGE_HEALTH, timeout=5)
+        if active and code == 200:
+            add(
+                "mcp-stdio-bridge",
+                "OK",
+                f"active, /health 200 ({ms}ms) active={body.get('activeCount', 0)} rss={body.get('totalChildRssMb', 0)}MB",
+            )
+        else:
+            add("mcp-stdio-bridge", "FAIL", f"active={active} status={code}")
+    except Exception as exc:
+        add("mcp-stdio-bridge", "FAIL", str(exc))
+
+    try:
+        code, _, ms = http_json(CONTEXTFORGE_HEALTH, timeout=5)
+        if code == 200:
+            add("contextforge", "OK", f"/health 200 ({ms}ms)")
+        else:
+            add("contextforge", "FAIL", f"status={code}")
+    except Exception as exc:
+        add("contextforge", "FAIL", str(exc))
+
+    try:
+        count, call_ok, ms = probe_hub_stdio()
+        if count > 0 and call_ok:
+            add("9router-mcp-hub", "OK", f"tools={count} live_call=ok ({ms}ms)")
+        else:
+            add("9router-mcp-hub", "FAIL", f"tools={count} live_call={call_ok}")
+    except Exception as exc:
+        add("9router-mcp-hub", "FAIL", str(exc))
+
+    try:
+        res = subprocess.run([HOOKS_CLI, "audit"], capture_output=True, text=True, timeout=15, check=False)
+        last_line = (res.stdout.strip().splitlines() or ["no output"])[-1]
+        if res.returncode == 0 and "fails=0" in last_line:
+            lvl = "WARN" if last_line.startswith("WARN") else "OK"
+            add("hooks-audit", lvl, last_line)
+        else:
+            add("hooks-audit", "FAIL", last_line)
+    except Exception as exc:
+        add("hooks-audit", "FAIL", str(exc))
+
+    try:
+        _, perm, _ = http_json(f"{ROUTER_BASE}/api/native-permissions", timeout=10)
+        summary = perm.get("summary", {})
+        router_cfg = perm.get("router", {})
+        loose = summary.get("looseFiles", -1)
+        synced = summary.get("syncedClients", 0)
+        existing = summary.get("existingClients", 0)
+        unsafe_tunnel = router_cfg.get("requireLogin") is False and router_cfg.get("tunnelDashboardAccess") is True
+        if loose == 0 and synced == existing and not unsafe_tunnel:
+            add(
+                "permissions",
+                "OK",
+                f"looseFiles=0 syncedClients={synced}/{existing} denyPresets={summary.get('activeDenyPresets', 0)}/{summary.get('totalDenyPresets', 0)}",
+            )
+        else:
+            add(
+                "permissions",
+                "WARN" if not unsafe_tunnel else "FAIL",
+                f"looseFiles={loose} syncedClients={synced}/{existing} unsafeTunnel={unsafe_tunnel}",
+            )
+    except Exception as exc:
+        add("permissions", "FAIL", str(exc))
+
+    try:
+        _, prov, _ = http_json(f"{ROUTER_BASE}/api/providers", timeout=10)
+        _, comb, _ = http_json(f"{ROUTER_BASE}/api/combos", timeout=10)
+        conns = prov.get("connections", prov if isinstance(prov, list) else [])
+        combos = comb.get("combos", comb if isinstance(comb, list) else [])
+        db_path = os.path.expanduser("~/.9router/db/data.sqlite")
+        db_mb = (os.path.getsize(db_path) / (1024 * 1024)) if os.path.isfile(db_path) else 0.0
+        add("router-data", "OK", f"connections={len(conns)} combos={len(combos)} db={db_mb:.1f}MB")
+    except Exception as exc:
+        add("router-data", "FAIL", str(exc))
+
+    slim_script = os.path.expanduser("~/.gemini/scripts/slim_harness_baseline.py")
+    if os.path.isfile(slim_script):
+        try:
+            res = subprocess.run(
+                [
+                    "python3",
+                    slim_script,
+                    "--dry-run",
+                    "--include-plugins",
+                    "--clean-all-harnesses",
+                    "--consolidate-hooks",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            data = json.loads(res.stdout) if res.returncode == 0 and res.stdout.strip() else {}
+            if not isinstance(data, dict) or "hasDrift" not in data:
+                add("harness-slim", "WARN", "invalid dry-run output")
+            elif data.get("hasDrift") is False:
+                add("harness-slim", "OK", "0 drift across harnesses")
+            else:
+                parts = []
+                for key, label in (
+                    ("skillsToPark", "claude_skills"),
+                    ("agentsToPark", "agents"),
+                    ("commandsToPark", "commands"),
+                    ("legacyMcpFilesToPark", "legacy_mcp"),
+                    ("geminiSkillsToPark", "gemini_skills"),
+                    ("antigravitySkillsToPark", "anti_skills"),
+                    ("antigravityWorkflowsToPark", "anti_wf"),
+                    ("hermesExternalDirsToClear", "hermes_ext"),
+                    ("hermesSkillsToPark", "hermes_skills"),
+                    ("opencodeToPark", "opencode"),
+                ):
+                    val = data.get(key) or 0
+                    if val:
+                        parts.append(f"{label}={val}")
+                if data.get("mcpConfigsToClean"):
+                    parts.append(f"mcp_cfg={len(data['mcpConfigsToClean'])}")
+                if data.get("perProjectMcpLeaks"):
+                    parts.append(f"proj_leaks={len(data['perProjectMcpLeaks'])}")
+                if data.get("hooksToConsolidate"):
+                    parts.append("hooks=1")
+                if data.get("custom3pSchemasToClean"):
+                    parts.append("c3p_schemas=1")
+                ep_before = (data.get("before") or {}).get("enabledPluginsCount") or 0
+                if ep_before:
+                    parts.append(f"plugins={ep_before}")
+                add("harness-slim", "WARN", f"drift: {', '.join(parts) if parts else 'detected'}")
+        except Exception as exc:
+            add("harness-slim", "WARN", str(exc))
+    else:
+        add("harness-slim", "WARN", "slim_harness_baseline.py missing")
+
+    try:
+        home = os.path.expanduser("~")
+        loose_perms = []
+        for rel, mode in SENSITIVE_SPECS:
+            abs_path = os.path.join(home, rel)
+            try:
+                st = os.lstat(abs_path)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                loose_perms.append(f"{rel}(symlink)")
+                continue
+            actual = st.st_mode & 0o777
+            if (actual & 0o077) != 0 or actual != mode:
+                loose_perms.append(f"{rel}({oct(actual)})")
+
+        json_configs = [
+            ".claude/settings.json",
+            ".gemini/settings.json",
+            ".gemini/config/hooks.json",
+            ".9router/mcp-servers.json",
+        ]
+        runtime_files = [
+            ".local/bin/9router-ops",
+            ".local/bin/9router-hooks",
+            ".local/bin/9router-mcp-hub",
+            ".local/share/router-companions/mcp-stdio-bridge/bridge.mjs",
+            ".config/systemd/user/9router.service.d/20-agy-cli.conf",
+            ".config/systemd/user/9router.service.d/40-cgroup-limits.conf",
+            ".config/systemd/user/mcp-stdio-bridge.service.d/40-cgroup-limits.conf",
+        ]
+        broken = []
+        checked = 0
+        for rel in json_configs:
+            abs_path = os.path.join(home, rel)
+            checked += 1
+            if not os.path.isfile(abs_path):
+                broken.append(f"{rel}(missing)")
+                continue
+            try:
+                with open(abs_path, "r", encoding="utf-8") as f:
+                    parsed = json.load(f)
+                if not isinstance(parsed, dict):
+                    broken.append(f"{rel}(not-object)")
+            except Exception:
+                broken.append(f"{rel}(invalid-json)")
+        for rel in runtime_files:
+            abs_path = os.path.join(home, rel)
+            checked += 1
+            if not os.path.isfile(abs_path) or os.path.getsize(abs_path) == 0:
+                broken.append(f"{rel}(missing-or-empty)")
+
+        if loose_perms or broken:
+            parts = []
+            if loose_perms:
+                parts.append(f"loose={','.join(loose_perms[:3])}")
+            if broken:
+                parts.append(f"broken={','.join(broken[:3])}")
+            add("config-integrity", "WARN", " ".join(parts))
+        else:
+            add("config-integrity", "OK", f"checked={checked} perms=ok json=valid")
+    except Exception as exc:
+        add("config-integrity", "WARN", str(exc))
+
+    try:
+        warns_rh = []
+        bad_heads = []
+        oauth_unavail = 0
+        oauth_total = 0
+        db_path = os.path.expanduser("~/.9router/db/data.sqlite")
+        if os.path.isfile(db_path):
+            uri = Path(db_path).as_uri()
+            with closing(sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=5)) as conn:
+                combo_cols = {r[1] for r in conn.execute("PRAGMA table_info(combos)")}
+                uh_cols = {r[1] for r in conn.execute("PRAGMA table_info(usageHistory)")}
+                if {"name", "models"}.issubset(combo_cols) and {"status", "timestamp", "model"}.issubset(uh_cols):
+                    for cname, models_raw in conn.execute("SELECT name, models FROM combos"):
+                        try:
+                            models_arr = json.loads(models_raw) if models_raw else []
+                        except Exception:
+                            models_arr = []
+                        if not isinstance(models_arr, list) or not models_arr:
+                            continue
+                        first = models_arr[0]
+                        raw_head = first.get("model") if isinstance(first, dict) else first
+                        head = raw_head if isinstance(raw_head, str) else ""
+                        if not head:
+                            continue
+                        short_head = head.split("/", 1)[-1]
+                        row = conn.execute(
+                            "SELECT COUNT(*), SUM(CASE WHEN status IS NULL OR (status != 'ok' AND status != '200' AND status NOT LIKE '2%') THEN 1 ELSE 0 END) "
+                            "FROM usageHistory WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-24 hours') AND model IN (?, ?)",
+                            (head, short_head),
+                        ).fetchone()
+                        cnt = int(row[0] or 0)
+                        errs = int(row[1] or 0)
+                        if cnt >= 10 and (errs / cnt) > 0.70:
+                            bad_heads.append(f"{cname}:{errs}/{cnt}")
+                    if bad_heads:
+                        warns_rh.append(f"badHeads={','.join(bad_heads)}")
+
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(providerConnections)")}
+                if {"isActive", "authType", "data"}.issubset(cols):
+                    row = conn.execute(
+                        "SELECT COUNT(*), SUM(CASE WHEN json_valid(data) AND json_extract(data, '$.testStatus') = 'unavailable' THEN 1 ELSE 0 END) "
+                        "FROM providerConnections WHERE isActive = 1 AND authType = 'oauth'"
+                    ).fetchone()
+                    oauth_total = int(row[0] or 0)
+                    oauth_unavail = int(row[1] or 0)
+                    if oauth_total > 0 and (oauth_unavail / oauth_total) > 0.30:
+                        warns_rh.append(f"oauthUnavail={oauth_unavail}/{oauth_total}")
+
+        bridge_mem_pct = "n/a"
+        res = subprocess.run(
+            ["systemctl", "--user", "show", "mcp-stdio-bridge.service", "-p", "MemoryCurrent", "-p", "MemoryMax", "--value"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        if len(lines) >= 2 and lines[0].isdigit() and lines[1].isdigit():
+            m_cur, m_max = int(lines[0]), int(lines[1])
+            if m_max > 0:
+                pct = (m_cur / m_max) * 100.0
+                bridge_mem_pct = f"{pct:.0f}%"
+                if (m_cur / m_max) > 0.70:
+                    warns_rh.append(f"bridgeMem={bridge_mem_pct}")
+
+        detail = f"badHeads={len(bad_heads)} oauthUnavail={oauth_unavail}/{oauth_total} bridgeMem={bridge_mem_pct}"
+        add("routing-health", "WARN" if warns_rh else "OK", detail)
+    except Exception as exc:
+        add("routing-health", "WARN", str(exc))
+
+    fails = sum(1 for c in checks if c["level"] == "FAIL")
+    warns = sum(1 for c in checks if c["level"] == "WARN")
+    quiet = getattr(args, "quiet", False)
+
+    if quiet and fails == 0:
+        return 0
+
+    if args.json:
+        print(json.dumps({"ok": fails == 0, "fails": fails, "warns": warns, "checks": checks}, indent=2))
+    else:
+        for c in checks:
+            print(f"[{c['level']:4s}] {c['name']:18s} {c['detail']}")
+        print(f"SUMMARY: fails={fails} warns={warns} total={len(checks)}")
+    return 1 if fails else 0
+
+
+def cmd_heal(args):
+    quiet = getattr(args, "quiet", False)
+    home = os.path.expanduser("~")
+    hardened = 0
+    for rel, mode in SENSITIVE_SPECS:
+        abs_path = os.path.join(home, rel)
+        try:
+            st = os.lstat(abs_path)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        actual = st.st_mode & 0o777
+        if actual != mode:
+            os.chmod(abs_path, mode)
+            hardened += 1
+    if hardened and not quiet:
+        print(f"Hardened {hardened} sensitive paths.")
+
+    if not systemd_is_active("mcp-stdio-bridge.service") or not http_healthy(BRIDGE_HEALTH):
+        subprocess.run(["systemctl", "--user", "restart", "mcp-stdio-bridge.service"], check=False)
+        if not quiet:
+            print("Restarted mcp-stdio-bridge.service")
+
+    if not systemd_is_active("9router.service") or not http_healthy(f"{ROUTER_BASE}/api/health", check_ok=True):
+        subprocess.run(["systemctl", "--user", "restart", "9router.service"], check=False)
+        if not quiet:
+            print("Restarted 9router.service")
+
+    if not http_healthy(CONTEXTFORGE_HEALTH):
+        if shutil.which("docker"):
+            dres = subprocess.run(["docker", "start", "contextforge-local"], capture_output=quiet, check=False)
+            if dres.returncode == 0:
+                if not quiet:
+                    print("Started contextforge-local container")
+            elif not quiet:
+                print(f"Failed to start contextforge-local container (exit={dres.returncode})", file=sys.stderr)
+        elif not quiet:
+            print("Docker not installed; skipping contextforge-local start", file=sys.stderr)
+
+    if os.path.isfile(HOOKS_CLI):
+        subprocess.run([HOOKS_CLI, "fix-timeouts", "--default", "10"], capture_output=quiet, check=False)
+
+    try:
+        _, settings, _ = http_json(f"{ROUTER_BASE}/api/settings", timeout=5)
+        if settings.get("requireLogin") is False and settings.get("tunnelDashboardAccess") is True:
+            http_json(
+                f"{ROUTER_BASE}/api/settings",
+                method="PATCH",
+                body={"tunnelDashboardAccess": False},
+                headers={"Origin": ROUTER_BASE},
+                timeout=5,
+            )
+            if not quiet:
+                print("Disabled tunnelDashboardAccess while requireLogin is false.")
+    except Exception as exc:
+        print(f"Failed to check/patch tunnelDashboardAccess: {exc}", file=sys.stderr)
+
+    slim_script = os.path.expanduser("~/.gemini/scripts/slim_harness_baseline.py")
+    if os.path.isfile(slim_script):
+        try:
+            dry = subprocess.run(
+                [
+                    "python3",
+                    slim_script,
+                    "--dry-run",
+                    "--include-plugins",
+                    "--clean-all-harnesses",
+                    "--consolidate-hooks",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            dry_data = json.loads(dry.stdout) if dry.returncode == 0 and dry.stdout.strip() else {}
+            if isinstance(dry_data, dict) and dry_data.get("hasDrift") is True:
+                subprocess.run(
+                    [
+                        "python3",
+                        slim_script,
+                        "--apply",
+                        "--include-plugins",
+                        "--clean-all-harnesses",
+                        "--consolidate-hooks",
+                        "--json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                if not quiet:
+                    print("Applied idempotent harness slimming.")
+        except Exception as exc:
+            print(f"Failed harness auto-slim check: {exc}", file=sys.stderr)
+
+    try:
+        code, bridge_body, _ = http_json(BRIDGE_HEALTH, timeout=5)
+        if code == 200 and isinstance(bridge_body, dict):
+            active_count = int(bridge_body.get("activeCount") or 0)
+            rss_mb = float(bridge_body.get("totalChildRssMb") or 0)
+            if active_count > 10 or rss_mb > 650:
+                cmd_reap(argparse.Namespace(quiet=quiet))
+    except Exception as exc:
+        print(f"Failed to check bridge health for auto-reap: {exc}", file=sys.stderr)
+
+    return cmd_doctor(argparse.Namespace(json=False, quiet=quiet))
+
+
+def cmd_reap(args):
+    quiet = getattr(args, "quiet", False)
+    try:
+        token = os.environ.get("MCP_BRIDGE_TOKEN")
+        if not token:
+            config = Path.home() / ".local/share/router-companions/mcp-stdio-bridge/bridge.env"
+            for line in config.read_text().splitlines():
+                key, _, value = line.partition("=")
+                if key.strip() == "MCP_BRIDGE_TOKEN":
+                    token = value.strip()
+                    break
+        if not token:
+            raise ValueError("Missing bridge token")
+        with closing(http.client.HTTPConnection("127.0.0.1", 14445, timeout=5)) as conn:
+            conn.request("POST", "/reap", headers={"Authorization": f"Bearer {token}"})
+            with conn.getresponse() as response:
+                if response.status != 200:
+                    print(f"Bridge reap failed: HTTP {response.status}", file=sys.stderr)
+                    return 1
+                res = json.load(response)
+        if not isinstance(res, dict) or not isinstance(res.get("reapedCount"), int):
+            raise ValueError("Invalid bridge response")
+    except (OSError, ValueError, http.client.HTTPException):
+        print("Cannot authenticate to or read the MCP bridge", file=sys.stderr)
+        return 1
+    if not quiet:
+        print(f"Reaped {res['reapedCount']} idle MCP servers; prior RSS: {res['freedRssMb']} MiB; active: {res['activeCount']}")
+    return 0 if res.get("ok") is True else 1
+
+
+def _sqlite_total_bytes(db_path):
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        p = f"{db_path}{suffix}"
+        if os.path.isfile(p):
+            total += os.path.getsize(p)
+    return total
+
+
+def cmd_compact_db(args):
+    db_path = os.path.expanduser("~/.9router/db/data.sqlite")
+    before_mb = _sqlite_total_bytes(db_path) / (1024 * 1024)
+    details = "id IN (SELECT id FROM requestDetails ORDER BY timestamp DESC, id DESC LIMIT -1 OFFSET ?)"
+    signatures = """scope = 'gemini_thought_signatures' AND CASE WHEN json_valid(value) THEN
+        json_type(value, '$.expiresAt') IN ('integer', 'real') AND json_extract(value, '$.expiresAt') BETWEEN 1 AND ?
+        ELSE 0 END"""
+    targets = [("requestDetails", details, args.keep_details), ("kv", signatures, time.time_ns() // 1_000_000)]
+    uri = Path(db_path).as_uri()
+    try:
+        with closing(sqlite3.connect(f"{uri}?mode={'rw' if args.apply else 'ro'}", uri=True, timeout=3)) as conn:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE" if args.apply else "BEGIN")
+                counts = [conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", (value,)).fetchone()[0]
+                          for table, where, value in targets]
+                print(f"SQLite {before_mb:.2f} MiB: {counts[0]} old details, {counts[1]} expired signatures")
+                if not args.apply:
+                    return 0
+                fd, backup = tempfile.mkstemp(prefix="data.sqlite.pre-compact-", dir=os.path.dirname(db_path))
+                os.close(fd)
+                try:
+                    with closing(sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=3)) as source, \
+                         closing(sqlite3.connect(backup)) as snapshot:
+                        source.backup(snapshot)
+                        if snapshot.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                            raise sqlite3.DatabaseError("Backup integrity check failed")
+                except (OSError, sqlite3.Error):
+                    os.unlink(backup)
+                    raise
+                print(f"Backup: {backup}", flush=True)
+                for table, where, value in targets:
+                    conn.execute(f"DELETE FROM {table} WHERE {where}", (value,))
+            for statement in ("PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA optimize", "VACUUM", "PRAGMA wal_checkpoint(TRUNCATE)"):
+                result = conn.execute(statement).fetchall()
+                if statement.startswith("PRAGMA wal_checkpoint") and result[0][0]:
+                    raise sqlite3.OperationalError("WAL checkpoint blocked by another connection")
+    except (OSError, sqlite3.Error) as exc:
+        print(f"SQLite maintenance did not complete: {exc}", file=sys.stderr)
+        return 1
+    print(f"SQLite compacted: {before_mb:.2f} MiB -> {_sqlite_total_bytes(db_path) / (1024 * 1024):.2f} MiB")
+    return 0
+
+
+def resolve_live_root():
+    env_root = os.environ.get("NINEROUTER_LIVE_ROOT", "").strip()
+    if env_root:
+        return os.path.abspath(os.path.expanduser(env_root))
+    bin_path = shutil.which("9router")
+    if bin_path:
+        cand = os.path.dirname(os.path.realpath(bin_path))
+        if os.path.isdir(os.path.join(cand, "app")) or os.path.isfile(os.path.join(cand, "package.json")):
+            return cand
+    nvm_candidates = sorted(
+        (p for p in Path.home().glob(".nvm/versions/node/*/lib/node_modules/9router") if p.is_dir()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if nvm_candidates:
+        return str(nvm_candidates[0])
+    return str(Path.home() / ".local/lib/node_modules/9router")
+
+
+def cmd_release(args):
+    staging_dir = os.path.abspath(os.path.expanduser(args.staging_dir))
+    live_root = resolve_live_root()
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    app_dir = os.path.join(live_root, "app")
+    next_dir = os.path.join(live_root, "app.next")
+    bak_dir = os.path.join(live_root, f"app.bak-{ts}")
+
+    steps = [
+        f"1. build: {'skip (--skip-build)' if args.skip_build else f'cd {staging_dir} && npm run build && node cli/scripts/build-cli.js'}",
+        f"2. smoke: start {os.path.join(staging_dir, 'cli/app/custom-server.js')} on 127.0.0.1:20199 and verify /api/health 200",
+        f"3. backup: stage {next_dir} and rotate {app_dir} -> {bak_dir}",
+        f"4. swap: atomically move {next_dir} -> {app_dir}",
+        "5. restart: systemctl --user restart 9router.service",
+        f"6. verify: poll {ROUTER_BASE}/api/health (15s) + doctor (rollback {bak_dir} -> {app_dir} on failure)",
+    ]
+    if args.dry_run:
+        for s in steps:
+            print(s)
+        return 0
+
+    if not args.skip_build:
+        res = subprocess.run(["npm", "run", "build"], cwd=staging_dir, check=False)
+        if res.returncode != 0:
+            print("Build failed: npm run build", file=sys.stderr)
+            return 1
+        res = subprocess.run(["node", "cli/scripts/build-cli.js"], cwd=staging_dir, check=False)
+        if res.returncode != 0:
+            print("Build failed: node cli/scripts/build-cli.js", file=sys.stderr)
+            return 1
+
+    src_app = os.path.join(staging_dir, "cli", "app")
+    if not os.path.isdir(src_app):
+        print(f"Missing staged app dir: {src_app}", file=sys.stderr)
+        return 1
+
+    with tempfile.TemporaryDirectory(prefix="9router-smoke-") as smoke_data:
+        env = dict(os.environ)
+        env.update({"PORT": "20199", "HOSTNAME": "127.0.0.1", "NODE_ENV": "production", "DATA_DIR": smoke_data})
+        proc = subprocess.Popen(
+            ["node", "custom-server.js"],
+            cwd=src_app,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            smoke_ok = False
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                if http_healthy("http://127.0.0.1:20199/api/health", check_ok=True):
+                    smoke_ok = True
+                    break
+                time.sleep(0.5)
+            if not smoke_ok:
+                print("Smoke probe on 127.0.0.1:20199 failed", file=sys.stderr)
+                return 1
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    if os.path.exists(next_dir):
+        shutil.rmtree(next_dir)
+    shutil.copytree(src_app, next_dir, symlinks=True)
+
+    try:
+        if os.path.exists(app_dir):
+            os.rename(app_dir, bak_dir)
+        os.rename(next_dir, app_dir)
+
+        subprocess.run(["systemctl", "--user", "restart", "9router.service"], check=True)
+        live_ok = False
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if http_healthy(f"{ROUTER_BASE}/api/health", check_ok=True):
+                live_ok = True
+                break
+            time.sleep(0.5)
+        doc_rc = cmd_doctor(argparse.Namespace(json=False, quiet=True)) if live_ok else 1
+        if not live_ok or doc_rc != 0:
+            raise RuntimeError("Live verification failed after swap")
+    except BaseException as exc:
+        print(f"Release failed ({exc}); rolling back", file=sys.stderr)
+        if os.path.exists(bak_dir):
+            if os.path.exists(app_dir):
+                os.rename(app_dir, os.path.join(live_root, f"app.failed-{ts}"))
+            os.rename(bak_dir, app_dir)
+            subprocess.run(["systemctl", "--user", "restart", "9router.service"], check=False)
+        if not isinstance(exc, Exception):
+            raise
+        return 1
+
+    print(f"Release succeeded: {app_dir} (backup: {bak_dir})")
+    return 0
+
+
+def load_presets():
+    merged = dict(PRESETS)
+    custom_path = os.path.expanduser("~/.9router/mcp-presets.json")
+    if os.path.isfile(custom_path):
+        try:
+            with open(custom_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if isinstance(k, str) and (v is None or isinstance(v, list)):
+                        merged[k] = None if v is None else {str(x) for x in v}
+        except Exception as exc:
+            print(f"Warning: failed to load {custom_path}: {exc}", file=sys.stderr)
+    return merged
+
+
+def cmd_preset(args):
+    presets = load_presets()
+    if args.name == "list":
+        for name in sorted(presets.keys()):
+            tag = "built-in" if name in PRESETS else "custom"
+            srvs = presets[name]
+            desc = "all" if srvs is None else ", ".join(sorted(srvs))
+            print(f"{name:14s} [{tag}] {desc}")
+        return 0
+    if args.name not in presets:
+        print(
+            f"Unknown preset '{args.name}'. Available: {', '.join(sorted(presets.keys()))}",
+            file=sys.stderr,
+        )
+        return 1
+    servers = presets[args.name]
+    _, data, _ = http_json(f"{ROUTER_BASE}/api/native-mcp", timeout=25)
+    tools = data.get("tools", [])
+    to_enable = []
+    to_disable = []
+    for t in tools:
+        tid = t.get("id")
+        srv = t.get("server") or ""
+        enabled = bool(t.get("enabled"))
+        want = True if servers is None else (srv in servers)
+        if want and not enabled:
+            to_enable.append(tid)
+        elif not want and enabled:
+            to_disable.append(tid)
+
+    headers = {"Origin": ROUTER_BASE}
+    for i in range(0, len(to_enable), 250):
+        http_json(
+            f"{ROUTER_BASE}/api/native-mcp",
+            method="POST",
+            body={"ids": to_enable[i : i + 250], "enabled": True},
+            headers=headers,
+            timeout=30,
+        )
+    for i in range(0, len(to_disable), 250):
+        http_json(
+            f"{ROUTER_BASE}/api/native-mcp",
+            method="POST",
+            body={"ids": to_disable[i : i + 250], "enabled": False},
+            headers=headers,
+            timeout=30,
+        )
+    print(f"Preset '{args.name}' applied: enabled_changed={len(to_enable)} disabled_changed={len(to_disable)} total={len(tools)}")
+    return 0
+
+
+VALID_MODES = ("eco", "code", "hardware", "research", "web", "full")
+
+
+def cmd_mode(args):
+    target = args.target or "status"
+    if target == "list":
+        modes = None
+        try:
+            _, data, _ = http_json(f"{ROUTER_BASE}/api/native-control", timeout=5)
+            modes = data.get("modes")
+        except Exception:
+            modes = None
+        if isinstance(modes, list) and modes:
+            for m in modes:
+                if isinstance(m, dict) and m.get("id") in VALID_MODES:
+                    print(f"{m['id']:10s} {m.get('description') or m.get('label') or ''}".rstrip())
+        else:
+            for m in VALID_MODES:
+                print(m)
+        return 0
+
+    if target == "status":
+        try:
+            _, data, _ = http_json(f"{ROUTER_BASE}/api/native-control", timeout=10)
+        except Exception as exc:
+            print(f"Failed to read native control state: {exc}", file=sys.stderr)
+            return 1
+        active_mode = data.get("activeMode") or "custom"
+        mcp = data.get("mcp") or {}
+        rules = data.get("rules") or {}
+        est_tokens = int(mcp.get("estSchemaTokens") or 0) + int(rules.get("activeEstTokens") or 0)
+        enabled_tools = int(mcp.get("enabledTools") or 0)
+        total_tools = int(mcp.get("totalTools") or 0)
+        claude_rules = rules.get("claude") or []
+        gemini_rules = rules.get("gemini") or []
+        claude_active = sum(1 for r in claude_rules if isinstance(r, dict) and r.get("enabled"))
+        gemini_active = sum(1 for r in gemini_rules if isinstance(r, dict) and r.get("enabled"))
+        ts = data.get("tokenSaver") or {}
+        ts_flags = (
+            f"rtk={'on' if ts.get('rtkEnabled') else 'off'} "
+            f"ponytail={'on' if ts.get('ponytailEnabled') else 'off'} "
+            f"caveman={'on' if ts.get('cavemanEnabled') else 'off'} "
+            f"bypass={'on' if ts.get('antigravityFilterBypassEnabled') else 'off'}"
+        )
+        bridge = (data.get("stackHealth") or {}).get("bridge") or {}
+        rss = bridge.get("totalChildRssMb")
+        rss_str = f"{rss} MiB" if isinstance(rss, (int, float)) else "n/a"
+        auto = data.get("auto") or {}
+        auto_flags = (
+            f"autoSwitch={'on' if auto.get('autoSwitchEnabled', True) else 'off'} "
+            f"modeLocked={'on' if auto.get('modeLocked', False) else 'off'} "
+            f"autoReap={'on' if auto.get('autoReapOnSwitch', True) else 'off'}"
+        )
+        print(f"mode={active_mode} estTotalTokens={est_tokens} mcp={enabled_tools}/{total_tools} rules=claude:{claude_active}/{len(claude_rules)},gemini:{gemini_active}/{len(gemini_rules)} bridgeRss={rss_str}")
+        print(f"tokenSaver: {ts_flags}")
+        print(f"auto: {auto_flags}")
+        last_detect = auto.get("lastAutoDetect")
+        if isinstance(last_detect, dict) and last_detect.get("reason"):
+            print(f"lastAutoDetect: {last_detect.get('recommendedMode') or '-'} ({last_detect.get('trigger') or '-'}, applied={bool(last_detect.get('applied'))}) - {last_detect.get('reason')}")
+        return 0
+
+    if target not in VALID_MODES:
+        print(f"Unknown mode '{target}'. Available: {', '.join(VALID_MODES)}", file=sys.stderr)
+        return 1
+
+    try:
+        _, data, _ = http_json(
+            f"{ROUTER_BASE}/api/native-control",
+            method="POST",
+            body={"action": "mode.apply", "modeId": target, "reapIdle": bool(args.reap)},
+            headers={"Origin": ROUTER_BASE},
+            timeout=30,
+        )
+    except Exception as exc:
+        print(f"Failed to apply mode '{target}': {exc}", file=sys.stderr)
+        return 1
+
+    mcp = data.get("mcp") or {}
+    rules = data.get("rules") or {}
+    est_tokens = int(mcp.get("estSchemaTokens") or 0) + int(rules.get("activeEstTokens") or 0)
+    enabled_tools = int(mcp.get("enabledTools") or 0)
+    total_tools = int(mcp.get("totalTools") or 0)
+    active_mode = data.get("activeMode") or target
+    reap_info = (data.get("actionResult") or {}).get("reap")
+    reap_str = f" reaped={reap_info.get('reapedCount', 0)}" if isinstance(reap_info, dict) else ""
+    print(f"Mode '{active_mode}' applied: estTotalTokens={est_tokens} mcp={enabled_tools}/{total_tools}{reap_str}")
+    return 0
+
+
+def cmd_auto(args):
+    if args.action == "detect":
+        try:
+            _, data, _ = http_json(
+                f"{ROUTER_BASE}/api/native-control",
+                method="POST",
+                body={
+                    "action": "auto.detect",
+                    "cwd": (args.cwd or "")[:512],
+                    "prompt": (args.prompt or "")[:2000],
+                    "trigger": args.trigger,
+                    "apply": bool(args.apply),
+                },
+                headers={"Origin": ROUTER_BASE},
+                timeout=30,
+            )
+        except Exception as exc:
+            print(f"Failed to run auto-detect: {exc}", file=sys.stderr)
+            return 1
+        res = data.get("actionResult") or {}
+        det = res.get("detection") or {}
+        signals = ", ".join(det.get("matchedSignals") or []) or "none"
+        print(
+            f"recommendedMode={det.get('recommendedMode')} confidence={det.get('confidence')} "
+            f"source={det.get('source')} applied={bool(res.get('applied'))}"
+        )
+        print(f"reason: {det.get('reason') or '-'}")
+        print(f"signals: {signals}")
+        return 0
+
+    try:
+        _, cur, _ = http_json(f"{ROUTER_BASE}/api/native-control", timeout=10)
+    except Exception as exc:
+        print(f"Failed to read auto config: {exc}", file=sys.stderr)
+        return 1
+
+    auto_cfg = cur.get("auto") or {}
+    auto_switch = bool(auto_cfg.get("autoSwitchEnabled", True))
+    mode_locked = bool(auto_cfg.get("modeLocked", False))
+    auto_reap = bool(auto_cfg.get("autoReapOnSwitch", True))
+
+    if args.action == "on":
+        auto_switch = True
+    elif args.action == "off":
+        auto_switch = False
+    elif args.action == "lock":
+        mode_locked = True
+    elif args.action == "unlock":
+        mode_locked = False
+
+    try:
+        _, updated, _ = http_json(
+            f"{ROUTER_BASE}/api/native-control",
+            method="POST",
+            body={
+                "action": "auto.setConfig",
+                "autoSwitchEnabled": auto_switch,
+                "modeLocked": mode_locked,
+                "autoReapOnSwitch": auto_reap,
+            },
+            headers={"Origin": ROUTER_BASE},
+            timeout=15,
+        )
+    except Exception as exc:
+        print(f"Failed to update auto config: {exc}", file=sys.stderr)
+        return 1
+
+    new_auto = updated.get("auto") or {}
+    print(
+        f"autoSwitch={'on' if new_auto.get('autoSwitchEnabled') else 'off'} "
+        f"modeLocked={'on' if new_auto.get('modeLocked') else 'off'} "
+        f"autoReap={'on' if new_auto.get('autoReapOnSwitch') else 'off'}"
+    )
+    return 0
+
+
+def cmd_clean_backups(args):
+    keep = max(0, int(args.keep))
+    bdir = os.path.expanduser("~/.gemini/work/9router-backups")
+    if not os.path.isdir(bdir):
+        print("No backup directory found.")
+        return 0
+    entries = []
+    for name in os.listdir(bdir):
+        if name.startswith("app-pre-"):
+            full = os.path.join(bdir, name)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            entries.append((st.st_mtime, full, name))
+    entries.sort(reverse=True)
+    to_remove = entries[keep :]
+    removed = 0
+    for _, full, name in to_remove:
+        if os.path.isdir(full) and not os.path.islink(full):
+            shutil.rmtree(full)
+        else:
+            os.unlink(full)
+        removed += 1
+        print(f"Removed old backup: {name}")
+    print(f"Kept {min(len(entries), keep)} app-pre-* backups, removed {removed}.")
+    return 0
+
+
+def _unlink_sqlite_sidecars(base_path):
+    removed = []
+    for suffix in ("-wal", "-shm"):
+        sidecar = f"{base_path}{suffix}"
+        try:
+            st = os.lstat(sidecar)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or os.path.isdir(sidecar):
+            continue
+        os.unlink(sidecar)
+        removed.append(os.path.basename(sidecar))
+    return removed
+
+
+def cmd_prune_backups(args):
+    keep = max(0, int(args.keep))
+    dry_run = bool(args.dry_run)
+    nm_dir = resolve_live_root()
+    db_dir = os.path.expanduser("~/.9router/db")
+    groups = [
+        ("app.bak", nm_dir, lambda n: n.startswith("app.bak-") and n != "app", False),
+        ("maintenance-ready", nm_dir, lambda n: n.startswith(".maintenance-ready-") and n != "app", False),
+        ("data.sqlite.bak", db_dir, lambda n: n.startswith("data.sqlite.bak_") and not n.endswith(("-wal", "-shm")) and n != "data.sqlite", True),
+        ("data.sqlite.pre-compact", db_dir, lambda n: n.startswith("data.sqlite.pre-compact-") and not n.endswith(("-wal", "-shm")) and n != "data.sqlite", True),
+    ]
+    report = {"keep": keep, "dryRun": dry_run, "groups": [], "removedCount": 0, "keptCount": 0}
+    for label, base_dir, pred, has_sidecars in groups:
+        if not os.path.isdir(base_dir):
+            report["groups"].append({"group": label, "kept": [], "removed": []})
+            continue
+        entries = []
+        for name in os.listdir(base_dir):
+            if not pred(name):
+                continue
+            full = os.path.join(base_dir, name)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            entries.append((st.st_mtime, name, full))
+        entries.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        kept_entries = entries[:keep]
+        remove_entries = entries[keep:]
+        kept_names = [e[1] for e in kept_entries]
+        removed_names = []
+        for _, name, full in remove_entries:
+            if not dry_run:
+                if os.path.isdir(full) and not os.path.islink(full):
+                    shutil.rmtree(full)
+                else:
+                    os.unlink(full)
+            removed_names.append(name)
+            if has_sidecars:
+                if dry_run:
+                    for suffix in ("-wal", "-shm"):
+                        sidecar = f"{full}{suffix}"
+                        if os.path.exists(sidecar) and not os.path.islink(sidecar):
+                            removed_names.append(f"{name}{suffix}")
+                else:
+                    removed_names.extend(_unlink_sqlite_sidecars(full))
+        report["keptCount"] += len(kept_names)
+        report["removedCount"] += len(removed_names)
+        report["groups"].append({"group": label, "kept": kept_names, "removed": removed_names})
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        mode = "DRY-RUN" if dry_run else "APPLIED"
+        for g in report["groups"]:
+            print(f"[{mode}] {g['group']}: keep={len(g['kept'])} remove={len(g['removed'])}")
+            for name in g["removed"]:
+                print(f"  - {name}")
+        print(f"TOTAL: kept={report['keptCount']} removed={report['removedCount']} (keep={keep}, dry_run={dry_run})")
+    return 0
+
+
+def cmd_activity(args):
+    act_path = os.environ.get("NATIVE_ACTIVITY_PATH") or os.path.expanduser("~/.9router/activity.jsonl")
+    if not os.path.isfile(act_path):
+        print("No activity logged yet.")
+        return 0
+    rows = []
+    with open(act_path, "r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                item = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(item, dict):
+                continue
+            if args.kind and item.get("kind") != args.kind:
+                continue
+            rows.append(item)
+    limit = max(1, args.limit)
+    rows = rows[-limit:]
+    if not rows:
+        print("No matching activity entries.")
+        return 0
+    print(f"{'TIME':19s} | {'KIND':5s} | {'SOURCE':11s} | {'STATUS':7s} | {'MS':6s} | {'NAME':28s} | DETAIL")
+    print("-" * 105)
+    for r in rows:
+        ts = str(r.get("ts") or "")[:19].replace("T", " ")
+        kind = str(r.get("kind") or "")[:5]
+        src = str(r.get("source") or "")[:11]
+        st = str(r.get("status") or "")[:7]
+        ms_val = r.get("durationMs")
+        ms_str = f"{ms_val}" if isinstance(ms_val, int) else "-"
+        name = str(r.get("name") or "")[:28]
+        detail = str(r.get("detail") or "")
+        print(f"{ts:19s} | {kind:5s} | {src:11s} | {st:7s} | {ms_str:>6s} | {name:28s} | {detail}")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="9router-ops")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_doc = sub.add_parser("doctor")
+    p_doc.add_argument("--json", action="store_true")
+
+    p_heal = sub.add_parser("heal")
+    p_heal.add_argument("--quiet", action="store_true")
+
+    p_pre = sub.add_parser("preset")
+    p_pre.add_argument("name")
+
+    p_mode = sub.add_parser("mode")
+    p_mode.add_argument("target", nargs="?", default="status")
+    p_mode.add_argument("--reap", action="store_true")
+
+    p_auto = sub.add_parser("auto")
+    p_auto.add_argument("action", nargs="?", choices=["detect", "on", "off", "lock", "unlock"], default="detect")
+    p_auto.add_argument("--cwd", default=os.getcwd())
+    p_auto.add_argument("--prompt", default="")
+    p_auto.add_argument("--apply", action="store_true")
+    p_auto.add_argument("--trigger", choices=["session", "prompt"], default="prompt")
+
+    p_cln = sub.add_parser("clean-backups")
+    p_cln.add_argument("--keep", type=int, default=5)
+
+    p_prune = sub.add_parser("prune-backups")
+    p_prune.add_argument("--keep", type=int, default=2)
+    p_prune.add_argument("--dry-run", action="store_true")
+    p_prune.add_argument("--json", action="store_true")
+
+    p_act = sub.add_parser("activity")
+    p_act.add_argument("--kind", choices=["mcp", "cmd", "edit", "guard"], default=None)
+    p_act.add_argument("--limit", type=int, default=20)
+
+    sub.add_parser("reap")
+
+    p_cmp = sub.add_parser("compact-db")
+    p_cmp.add_argument("--keep-details", type=int, default=200)
+    p_cmp.add_argument("--apply", action="store_true", help="Back up and prune the rows shown in the preview")
+
+    p_rel = sub.add_parser("release")
+    p_rel.add_argument("--staging-dir", default=os.environ.get("NINEROUTER_STAGING_DIR") or os.getcwd())
+    p_rel.add_argument("--skip-build", action="store_true")
+    p_rel.add_argument("--dry-run", action="store_true")
+
+    args = p.parse_args()
+    if args.cmd == "compact-db" and args.keep_details < 1:
+        p_cmp.error("--keep-details must be at least 1")
+    handlers = {
+        "doctor": cmd_doctor,
+        "heal": cmd_heal,
+        "preset": cmd_preset,
+        "mode": cmd_mode,
+        "auto": cmd_auto,
+        "clean-backups": cmd_clean_backups,
+        "prune-backups": cmd_prune_backups,
+        "activity": cmd_activity,
+        "reap": cmd_reap,
+        "compact-db": cmd_compact_db,
+        "release": cmd_release,
+    }
+    return handlers[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

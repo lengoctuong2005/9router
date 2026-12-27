@@ -23,6 +23,7 @@ import {
   buildAntigravityRefusalReplayResponse,
 } from "open-sse/services/antigravity429Guard.js";
 import { getSettings } from "@/lib/localDb";
+import { getAdapter } from "@/lib/db/driver.js";
 import {
   reserveBudgetSlot,
   renewBudgetReservation,
@@ -43,6 +44,7 @@ import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
 import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
+import { classifyClaudeError } from "open-sse/utils/claudeCloaking.js";
 import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
 import { handleComboChat, handleFusionChat, handleFusionAgenticChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
@@ -51,8 +53,14 @@ import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity, createChronosTraceContext, extractClientSessionId } from "open-sse/utils/sessionManager.js";
 import { extractTextFromSSELine } from "open-sse/services/emptyFailover.js";
-import { pushRingTokens, estimateTokens } from "open-sse/services/runtimeSteering.js";
-import { getRuntimeDriftOverride, probeModelCapabilityDrift } from "@/lib/modelCatalog/driftProbe.js";
+import { pushRingTokens, estimateTokens, computeThrashIndex } from "open-sse/services/runtimeSteering.js";
+import {
+  getRuntimeDriftOverride,
+  probeModelCapabilityDrift,
+  hydrateDriftOverridesFromDb,
+  persistDriftOverride,
+  shouldPenalizeModelForRequest,
+} from "@/lib/modelCatalog/driftProbe.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
@@ -78,6 +86,35 @@ import {
   resolveAccountSlotWaitMs,
   waitForAccountSlot,
 } from "../services/accountConcurrency.js";
+
+let cachedDbAdapter = null;
+let runtimeDbHydratePromise = null;
+
+function ensureRuntimeDbHydrated() {
+  if (runtimeDbHydratePromise) return runtimeDbHydratePromise;
+  try {
+    runtimeDbHydratePromise = Promise.resolve(getAdapter())
+      .then((db) => {
+        cachedDbAdapter = db || null;
+        if (!db) {
+          runtimeDbHydratePromise = null;
+          return null;
+        }
+        try {
+          hydrateDriftOverridesFromDb(db);
+        } catch {}
+        return cachedDbAdapter;
+      })
+      .catch(() => {
+        runtimeDbHydratePromise = null;
+        return null;
+      });
+  } catch {
+    runtimeDbHydratePromise = null;
+    return Promise.resolve(null);
+  }
+  return runtimeDbHydratePromise;
+}
 
 const requestTimings = new WeakMap();
 
@@ -305,6 +342,11 @@ function computeSessionStickyKey(request, body, apiKey) {
  * Format detection and translation handled by translator
  */
 export async function handleChat(request, clientRawRequest = null) {
+  if (!cachedDbAdapter) {
+    try {
+      await ensureRuntimeDbHydrated();
+    } catch {}
+  }
   const reqT0 = performance.now();
   let body;
   try {
@@ -654,6 +696,7 @@ export async function handleChat(request, clientRawRequest = null) {
       sessionId,
       headers: clientRawRequest?.headers,
       gearMarker,
+      gearboxAuto: Boolean(comboCfg?.gearboxAuto || settings?.gearboxAuto),
       hedgedRacing: Boolean(comboCfg.hedgedRacing),
       hedgeDelayMs: Number.isFinite(Number(comboCfg.hedgeDelayMs)) ? Number(comboCfg.hedgeDelayMs) : 450,
       streamStitching: comboCfg.streamStitching !== false,
@@ -663,6 +706,19 @@ export async function handleChat(request, clientRawRequest = null) {
       confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
       enableDedupCache: Boolean(comboCfg.enableDedupCache),
       cacheScope: apiKey || sessionId || "local",
+      slaAware: comboCfg.slaAware !== false,
+      banditRouting: Boolean(comboCfg.banditRouting || settings.banditRouting || activeComboStrategy === "bandit"),
+      banditDb: cachedDbAdapter,
+      driftChecker: (item) => {
+        const s = String(item || "");
+        const idx = s.indexOf("/");
+        return idx > 0
+          ? shouldPenalizeModelForRequest(s.slice(0, idx), s.slice(idx + 1), {
+              requiredCapabilities: [...requiredCapabilities],
+              estimatedTokens: estimateTokens(JSON.stringify(body?.messages || body?.input || body?.contents || "")) + (body?.max_tokens || 0),
+            })
+          : false;
+      },
       resolveSmartChoice: activeComboStrategy === "smart"
         ? (b, m) => resolveSmartChoice({
             body: b,
@@ -705,6 +761,11 @@ export async function handleChat(request, clientRawRequest = null) {
  * Handle single model chat request
  */
 async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, singleOpts = null) {
+  if (!cachedDbAdapter) {
+    try {
+      await ensureRuntimeDbHydrated();
+    } catch {}
+  }
   const modelInfo = await getModelInfo(modelStr);
 
   // If provider is null, this might be a combo name - check and handle
@@ -782,6 +843,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         comboStickyLimit,
         sessionId: nestedSessionId,
         headers: clientRawRequest?.headers,
+        gearboxAuto: Boolean(comboCfg?.gearboxAuto || chatSettings?.gearboxAuto),
         hedgedRacing: Boolean(comboCfg.hedgedRacing),
         hedgeDelayMs: Number.isFinite(Number(comboCfg.hedgeDelayMs)) ? Number(comboCfg.hedgeDelayMs) : 450,
         streamStitching: comboCfg.streamStitching !== false,
@@ -791,6 +853,19 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
         enableDedupCache: Boolean(comboCfg.enableDedupCache),
         cacheScope: apiKey || nestedSessionId || "local",
+        slaAware: comboCfg.slaAware !== false,
+        banditRouting: Boolean(comboCfg.banditRouting || chatSettings.banditRouting || comboStrategy === "bandit"),
+        banditDb: cachedDbAdapter,
+        driftChecker: (item) => {
+          const s = String(item || "");
+          const idx = s.indexOf("/");
+          return idx > 0
+            ? shouldPenalizeModelForRequest(s.slice(0, idx), s.slice(idx + 1), {
+                requiredCapabilities: [...requiredCapabilities],
+                estimatedTokens: estimateTokens(JSON.stringify(body?.messages || body?.input || body?.contents || "")) + (body?.max_tokens || 0),
+              })
+            : false;
+        },
         resolveSmartChoice: comboStrategy === "smart"
           ? (b, m) => resolveSmartChoice({
               body: b,
@@ -1121,6 +1196,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         apiKey,
         ccFilterNaming: !!chatSettings.ccFilterNaming,
         rtkEnabled: !!chatSettings.rtkEnabled,
+        toolPruningEnabled: !!chatSettings.toolPruningEnabled,
+        toolPruningMaxTools: Number(chatSettings.toolPruningMaxTools) || 12,
         headroomEnabled: !!chatSettings.headroomEnabled,
         headroomUrl: chatSettings.headroomUrl || DEFAULT_HEADROOM_URL,
         headroomCompressUserMessages: !!chatSettings.headroomCompressUserMessages,
@@ -1228,11 +1305,27 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         if (drift.detected) {
           const activeOverride = getRuntimeDriftOverride(provider, model);
           log.warn("DRIFT", `${provider}/${model} capability drift: ${JSON.stringify(activeOverride)}`);
+          getAdapter()
+            .then((db) => persistDriftOverride(db, { provider, model, override: drift.override, updatedAt: Date.now() }))
+            .catch(() => {});
         }
       }
       if (result.status >= 500) {
         recordCircuitFailure(circuitKey);
         circuitSettled = true;
+      }
+      if (!result.success && resolvedSessionId) {
+        try {
+          const thrash = computeThrashIndex(resolvedSessionId, {
+            errorSig: `${provider}:${model}:${result.status}`,
+          });
+          if (thrash.thrashing) {
+            log.warn("STEER", thrash.reason);
+          }
+          if (thrash.recommendedAction === "abort" && chatSettings.thrashAbortEnabled === true) {
+            return result.response;
+          }
+        } catch {}
       }
     } catch (err) {
       recordAccountLatencyOutcome(credentials.connectionId, {
@@ -1270,9 +1363,14 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
     }
 
+    const claudeError = provider === "claude"
+      ? classifyClaudeError(result.status, result.error, result.response?.headers)
+      : null;
+    if (claudeError?.requestScoped) return result.response;
+
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;
-    let resetsAtMs = result.resetsAtMs;
+    let resetsAtMs = result.resetsAtMs || claudeError?.resetsAtMs;
     if (isAntigravityFamily && (result.status === 409 || result.status === 429)) {
       quotaResetMs = await handleAntigravityQuotaError(
         credentials.connectionId, result.status, model,

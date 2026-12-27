@@ -191,6 +191,20 @@ const getPageInfo = (pathname) => {
       icon: "timeline",
       breadcrumbs: [],
     };
+  if (pathname.includes("/gen-next"))
+    return {
+      title: "Gen-Next Kernel",
+      description: "Gen 3-7 routing kernel, Gemini 4 crew, bandit arms, DAG replay & formal verification",
+      icon: "memory",
+      breadcrumbs: [],
+    };
+  if (pathname.includes("/security-guard"))
+    return {
+      title: "Security Guard",
+      description: "Session taint tracking, canary honeypots, flow lattice, capabilities & 2FA OOB",
+      icon: "verified_user",
+      breadcrumbs: [],
+    };
   if (pathname.includes("/proxy-pools"))
     return {
       title: "Proxy Pools",

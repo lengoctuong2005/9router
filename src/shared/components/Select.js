@@ -16,6 +16,8 @@ export default function Select({
   selectClassName,
   ...props
 }) {
+  const hasEmptyOption = options.some((option) => option.value === "");
+
   return (
     <div className={cn("flex flex-col gap-1.5", className)}>
       {label && (
@@ -40,9 +42,11 @@ export default function Select({
           )}
           {...props}
         >
-          <option value="" disabled>
-            {placeholder}
-          </option>
+          {!hasEmptyOption && (
+            <option value="" disabled>
+              {placeholder}
+            </option>
+          )}
           {options.map((option) => (
             <option key={option.value} value={option.value}>
               {option.label}

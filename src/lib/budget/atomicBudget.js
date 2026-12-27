@@ -680,6 +680,60 @@ function checkLayerCap({ layer, limit, spent, pending, estimatedCost, isVerify, 
   return null;
 }
 
+export function checkVerificationReserve({
+  dailyBudgetUsd,
+  currentSpendUsd = 0,
+  reservedUsd = 0,
+  estimatedCostUsd = 0,
+  reserveRatio = 0.20,
+  isVerification = false,
+} = {}) {
+  const budget = Number(dailyBudgetUsd);
+  const spent = Number.isFinite(Number(currentSpendUsd)) ? Math.max(0, Number(currentSpendUsd)) : 0;
+  const reserved = Number.isFinite(Number(reservedUsd)) ? Math.max(0, Number(reservedUsd)) : 0;
+  const estimate = Number.isFinite(Number(estimatedCostUsd)) ? Math.max(0, Number(estimatedCostUsd)) : 0;
+  const isVerify = Boolean(isVerification);
+  const currentTotalUsd = spent + reserved;
+  const projectedTotalUsd = currentTotalUsd + estimate;
+
+  if (!Number.isFinite(budget) || budget <= 0) {
+    return {
+      allowed: true,
+      reason: null,
+      dailyBudgetUsd: 0,
+      effectiveCapUsd: Infinity,
+      reserveUsd: 0,
+      currentTotalUsd,
+      projectedTotalUsd,
+      remainingUsd: Infinity,
+      isVerification: isVerify,
+    };
+  }
+
+  const rawRatio = reserveRatio === undefined || reserveRatio === null ? 0.20 : Number(reserveRatio);
+  const safeRatio = Number.isFinite(rawRatio) ? Math.min(1, Math.max(0, rawRatio)) : 0.20;
+  const reserveUsd = budget * safeRatio;
+  const effectiveCapUsd = isVerify ? budget : budget - reserveUsd;
+  const eps = 1e-12;
+  const blocked =
+    currentTotalUsd >= effectiveCapUsd - eps ||
+    (estimate > 0 && projectedTotalUsd > effectiveCapUsd + eps);
+
+  return {
+    allowed: !blocked,
+    reason: blocked
+      ? (isVerify ? "daily_budget_exceeded" : "verification_reserve_protected")
+      : null,
+    dailyBudgetUsd: budget,
+    effectiveCapUsd,
+    reserveUsd,
+    currentTotalUsd,
+    projectedTotalUsd,
+    remainingUsd: Math.max(0, effectiveCapUsd - currentTotalUsd),
+    isVerification: isVerify,
+  };
+}
+
 export async function reserveBudgetSlot({
   settings = {},
   apiKey = null,

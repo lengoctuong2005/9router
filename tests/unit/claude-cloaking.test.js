@@ -7,12 +7,14 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { applyCloaking, cloakClaudeTools, decloakStreamChunk } from "../../open-sse/utils/claudeCloaking.js";
+import { applyCloaking, applyClaudeRequestHeaders, cloakClaudeTools, decloakStreamChunk, needsClaudeIdentity } from "../../open-sse/utils/claudeCloaking.js";
+import { ACCEPT_ENCODING } from "../../open-sse/utils/zstdCompat.js";
+import { DefaultExecutor } from "../../open-sse/executors/default.js";
 import { CLAUDE_TOOL_SUFFIX } from "../../open-sse/config/appConstants.js";
 
 it("advertises a Claude Code version accepted by Fable 5.1", () => {
   const body = applyCloaking({ messages: [] }, "sk-ant-oat-test", "session-id");
-  expect(body.system[0].text).toMatch(/^x-anthropic-billing-header: cc_version=2.1.322\./);
+  expect(body.system[0].text).toMatch(/^x-anthropic-billing-header: cc_version=2\.1\.337\./);
 });
 
 describe("cloakClaudeTools", () => {
@@ -113,6 +115,25 @@ describe("cloakClaudeTools", () => {
     expect(block.name).toBe(`todo_write${CLAUDE_TOOL_SUFFIX}`);
   });
 
+  it("keeps CC native tool names unsuffixed and drops their duplicate decoy", () => {
+    const { body, toolNameMap } = cloakClaudeTools({
+      tools: [
+        { name: "Bash", description: "run shell", input_schema: { type: "object", properties: {} } },
+        { name: "todo_write", input_schema: { type: "object", properties: {} } }
+      ],
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Bash", input: {} }] }
+      ]
+    });
+    const bashTools = body.tools.filter(t => t.name === "Bash");
+    expect(bashTools).toHaveLength(1);
+    expect(bashTools[0].description).toBe("run shell");
+    expect(body.tools.find(t => t.name === `Bash${CLAUDE_TOOL_SUFFIX}`)).toBeUndefined();
+    expect(body.messages[0].content[0].name).toBe("Bash");
+    expect(toolNameMap.has(`Bash${CLAUDE_TOOL_SUFFIX}`)).toBe(false);
+    expect(toolNameMap.get(`todo_write${CLAUDE_TOOL_SUFFIX}`)).toBe("todo_write");
+  });
+
   it("returns the body unchanged when there are no tools", () => {
     const input = { messages: [{ role: "user", content: "hi" }], tool_choice: { type: "tool", name: "x" } };
     const { body, toolNameMap } = cloakClaudeTools(input);
@@ -160,5 +181,54 @@ describe("decloakStreamChunk", () => {
     expect(decloakStreamChunk(toolUseStart("run_code" + CLAUDE_TOOL_SUFFIX), null).content_block.name).toBe("run_code");
     expect(decloakStreamChunk(toolUseStart("run_code" + CLAUDE_TOOL_SUFFIX), new Map()).content_block.name).toBe("run_code");
     expect(decloakStreamChunk(toolUseStart("uncloaked_tool"), null).content_block.name).toBe("uncloaked_tool");
+  });
+});
+
+describe("DefaultExecutor anthropic-compatible effectiveFormat and Accept-Encoding", () => {
+  it("resolves effectiveFormat as claude for anthropic-compatible-* without mutating shared config", () => {
+    const executor = new DefaultExecutor("anthropic-compatible-custom");
+    expect(executor.getEffectiveFormat()).toBe("claude");
+    expect(executor.config.format).toBe("openai");
+  });
+
+  it("strips billing headers on third-party anthropic-compatible-* via finalizeClaudeRequest", () => {
+    const executor = new DefaultExecutor("anthropic-compatible-custom");
+    const out = executor.transformRequest(
+      "claude-sonnet-4-6",
+      {
+        model: "claude-sonnet-4-6",
+        system: [
+          { type: "text", text: "x-anthropic-billing-header: cc_version=2.1.337.abc; cc_entrypoint=cli;" },
+          { type: "text", text: "You are a helpful assistant." }
+        ],
+        messages: [{ role: "user", content: "hi" }]
+      },
+      true,
+      { apiKey: "sk-third-party", providerSpecificData: { baseUrl: "https://myproxy.example.com/v1" } }
+    );
+    expect(out.system).toEqual([{ type: "text", text: "You are a helpful assistant." }]);
+  });
+
+  it("applies Claude cloaking and identity check for official-Anthropic anthropic-compatible-*", () => {
+    const executor = new DefaultExecutor("anthropic-compatible-official");
+    const creds = {
+      accessToken: "sk-ant-oat-test",
+      providerSpecificData: { baseUrl: "https://api.anthropic.com/v1" }
+    };
+    expect(needsClaudeIdentity("anthropic-compatible-official", executor.getEffectiveFormat(), creds)).toBe(true);
+    const out = executor.transformRequest(
+      "claude-sonnet-4-6",
+      { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "hi" }] },
+      true,
+      creds
+    );
+    expect(out.system[0].text).toMatch(/^x-anthropic-billing-header: cc_version=/);
+    expect(out.metadata?.user_id).toBeTruthy();
+  });
+
+  it("sets Accept-Encoding from zstdCompat ACCEPT_ENCODING for official Anthropic hosts", () => {
+    const headers = {};
+    applyClaudeRequestHeaders(headers, "claude", "claude-sonnet-4-6", {}, { accessToken: "sk-ant-oat-test" });
+    expect(headers["Accept-Encoding"]).toBe(ACCEPT_ENCODING);
   });
 });

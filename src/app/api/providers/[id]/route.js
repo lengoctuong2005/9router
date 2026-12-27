@@ -136,6 +136,17 @@ export async function PUT(request, { params }) {
     }
 
     if (
+      providerSpecificData !== undefined &&
+      providerSpecificData !== null &&
+      (typeof providerSpecificData !== "object" || Array.isArray(providerSpecificData))
+    ) {
+      return NextResponse.json(
+        { error: "providerSpecificData must be a plain object" },
+        { status: 400 }
+      );
+    }
+
+    if (
       isManualReenable ||
       shouldMergeProviderSpecificData(
         existing.providerSpecificData,
@@ -149,6 +160,24 @@ export async function PUT(request, { params }) {
       if (isAwsCredential && incomingProviderSpecificData.sessionToken === "") {
         delete incomingProviderSpecificData.sessionToken;
       }
+      if (Object.prototype.hasOwnProperty.call(incomingProviderSpecificData, "note")) {
+        const rawNote = incomingProviderSpecificData.note;
+        if (rawNote !== null && typeof rawNote !== "string") {
+          return NextResponse.json({ error: "Connection note must be a string" }, { status: 400 });
+        }
+        const trimmedNote = typeof rawNote === "string" ? rawNote.trim() : "";
+        if (trimmedNote.length > 500) {
+          return NextResponse.json(
+            { error: "Connection note must be 500 characters or fewer" },
+            { status: 400 }
+          );
+        }
+        if (trimmedNote) {
+          incomingProviderSpecificData.note = trimmedNote;
+        } else {
+          delete incomingProviderSpecificData.note;
+        }
+      }
       updateData.providerSpecificData = {
         ...(existing.providerSpecificData || {}),
         ...incomingProviderSpecificData,
@@ -158,6 +187,12 @@ export async function PUT(request, { params }) {
         delete updateData.providerSpecificData.autoDisabledReason;
         delete updateData.providerSpecificData.autoDisabledCode;
         delete updateData.providerSpecificData.antigravityCapabilities;
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(providerSpecificData || {}, "note") &&
+        !incomingProviderSpecificData.note
+      ) {
+        delete updateData.providerSpecificData.note;
       }
       if (isAwsCredential && incomingProviderSpecificData.sessionToken === null) {
         delete updateData.providerSpecificData.sessionToken;

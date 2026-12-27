@@ -265,6 +265,316 @@ function buildAgenticJudgePrompt(answers, maxDiffChars) {
   ].join("\n");
 }
 
+const FAMILY_PATTERNS = [
+  [/claude|anthropic/, "claude"],
+  [/gpt|openai|(?:^|[/:_.\s-])(?:o1|o3|o4|cx)(?:$|[/:_.\s-])/, "openai"],
+  [/gemini|google|(?:^|[/:_.\s-])agy(?:$|[/:_.\s-])/, "gemini"],
+  [/deepseek/, "deepseek"],
+  [/qwen/, "qwen"],
+  [/llama|(?:^|[/:_.\s-])meta(?:$|[/:_.\s-])/, "llama"],
+  [/mistral/, "mistral"],
+  [/grok|(?:^|[/:_.\s-])xai(?:$|[/:_.\s-])/, "xai"],
+  [/minimax/, "minimax"],
+  [/kimi|moonshot/, "kimi"],
+];
+
+export function extractModelFamily(modelId) {
+  const raw = String(modelId ?? "").trim().toLowerCase();
+  if (!raw) return "";
+  const slashIdx = raw.indexOf("/");
+  const modelPart = slashIdx >= 0 ? raw.slice(slashIdx + 1) : "";
+  for (const [pattern, family] of FAMILY_PATTERNS) {
+    if (modelPart && pattern.test(modelPart)) return family;
+  }
+  for (const [pattern, family] of FAMILY_PATTERNS) {
+    if (pattern.test(raw)) return family;
+  }
+  return raw.split(/[/:_.-]/)[0] || raw;
+}
+
+export function selectCrossFamilyReviewer(candidates, authorModels = []) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  const authorFamilies = new Set(
+    (Array.isArray(authorModels) ? authorModels : [])
+      .map(extractModelFamily)
+      .filter(Boolean)
+  );
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string" || !candidate.trim()) continue;
+    const family = extractModelFamily(candidate);
+    if (family && !authorFamilies.has(family)) return candidate;
+  }
+  return null;
+}
+
+function stripAuthorReasoning(text) {
+  return String(text ?? "")
+    .replace(/<(thinking|thought|reasoning|reflection)>[\s\S]*?<\/\1>/gi, "")
+    .trim();
+}
+
+export function buildCrossFamilyReviewPrompt(diff, context = "") {
+  const cleanDiff = stripAuthorReasoning(diff);
+  const cleanContext = stripAuthorReasoning(context);
+  const parts = [
+    "You are an independent cross-family code reviewer. Inspect ONLY the git diff below for correctness, regressions, edge cases, and security issues.",
+  ];
+  if (cleanContext) {
+    parts.push("", `Task context: ${cleanContext}`);
+  }
+  parts.push("", "```diff", cleanDiff || "(empty diff)", "```");
+  return parts.join("\n");
+}
+
+export function scoreTournamentCandidate({
+  testPassed = false,
+  lintPassed = true,
+  diffLines = 0,
+  diffFiles = 0,
+  ok = true,
+} = {}) {
+  const lines = Math.max(0, Number(diffLines) || 0);
+  const files = Math.max(0, Number(diffFiles) || 0);
+  const score =
+    (testPassed ? 10000 : 0) +
+    (lintPassed ? 1000 : 0) +
+    (ok ? 100 : 0) -
+    lines * 0.1 -
+    files * 2;
+  return Number(score.toFixed(6));
+}
+
+function parseDiffStats(diff) {
+  if (!diff || !String(diff).trim()) return { diffLines: 0, diffFiles: 0 };
+  const lines = String(diff).split("\n");
+  let diffFiles = 0;
+  let diffLines = 0;
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) diffFiles++;
+    else if (
+      (line.startsWith("+") && !line.startsWith("+++")) ||
+      (line.startsWith("-") && !line.startsWith("---"))
+    ) {
+      diffLines++;
+    }
+  }
+  if (diffFiles === 0 && diffLines > 0) diffFiles = 1;
+  return { diffLines, diffFiles };
+}
+
+function splitCommand(command) {
+  if (Array.isArray(command)) {
+    const parts = command.map((v) => String(v)).filter(Boolean);
+    return parts.length > 0 ? { file: parts[0], args: parts.slice(1) } : null;
+  }
+  const str = String(command ?? "").trim();
+  if (!str) return null;
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return tokens.length > 0 ? { file: tokens[0], args: tokens.slice(1) } : null;
+}
+
+async function defaultCommandRunner(command, { cwd }) {
+  const parsed = splitCommand(command);
+  if (!parsed) return { passed: false, error: "empty_command" };
+  try {
+    const { stdout, stderr } = await execFileAsync(parsed.file, parsed.args, {
+      cwd,
+      timeout: 60000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return { passed: true, stdout, stderr };
+  } catch (err) {
+    return {
+      passed: false,
+      stdout: err?.stdout || "",
+      stderr: err?.stderr || "",
+      error: err?.message || String(err),
+    };
+  }
+}
+
+async function runCheck(command, ctx, runner) {
+  if (!command) return null;
+  try {
+    const res = runner
+      ? await runner(command, ctx)
+      : await defaultCommandRunner(command, ctx);
+    if (typeof res === "boolean") return res;
+    if (res && typeof res === "object") {
+      if (typeof res.passed === "boolean") return res.passed;
+      if (typeof res.ok === "boolean") return res.ok;
+      if (typeof res.exitCode === "number") return res.exitCode === 0;
+      if (typeof res.code === "number") return res.code === 0;
+      if (typeof res.status === "number") return res.status === 0;
+      return true;
+    }
+    return Boolean(res);
+  } catch {
+    return false;
+  }
+}
+
+export async function runTournamentArbiter({
+  candidates,
+  verifyCommand,
+  lintCommand,
+  runner,
+  repoRoot,
+  applyWinner = false,
+  gitExec = defaultGitExec,
+  redTeamBounty = null,
+} = {}) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (list.length === 0) {
+    return { winner: null, ranked: [], applied: false, reason: "no_candidates" };
+  }
+
+  const evaluated = [];
+  for (const candidate of list) {
+    const worktreePath = candidate?.worktreePath || candidate?.worktree || null;
+    const cwd = worktreePath || repoRoot || process.cwd();
+    let diff = typeof candidate?.diff === "string" ? candidate.diff : "";
+    if (candidate?.diff === undefined && worktreePath && gitExec) {
+      try {
+        diff = String((await gitExec(["diff"], worktreePath)) || "");
+      } catch {
+        diff = "";
+      }
+    }
+    const stats = parseDiffStats(diff);
+    const diffLines = typeof candidate?.diffLines === "number" ? candidate.diffLines : stats.diffLines;
+    const diffFiles = typeof candidate?.diffFiles === "number" ? candidate.diffFiles : stats.diffFiles;
+    const ok = candidate?.ok !== false;
+    const testPassed = verifyCommand
+      ? await runCheck(verifyCommand, { cwd, candidate, kind: "verify" }, runner)
+      : Boolean(candidate?.testPassed);
+    const lintPassed = lintCommand
+      ? await runCheck(lintCommand, { cwd, candidate, kind: "lint" }, runner)
+      : typeof candidate?.lintPassed === "boolean"
+        ? candidate.lintPassed
+        : true;
+    const score = scoreTournamentCandidate({ testPassed, lintPassed, diffLines, diffFiles, ok });
+    evaluated.push({
+      ...candidate,
+      diff,
+      diffLines,
+      diffFiles,
+      testPassed,
+      lintPassed,
+      ok,
+      score,
+    });
+  }
+
+  const ranked = [...evaluated].sort((a, b) => b.score - a.score);
+  const winner = ranked[0] || null;
+
+  let bountyResult = null;
+  let blockedByRedTeam = false;
+  let bountyError;
+  if (winner && redTeamBounty && redTeamBounty.enabled !== false) {
+    const breakerCwd = winner.worktreePath || winner.worktree || repoRoot || process.cwd();
+    const effectiveRunBreakerFn =
+      typeof redTeamBounty?.runBreakerFn === "function"
+        ? redTeamBounty.runBreakerFn
+        : typeof runner === "function"
+          ? async ({ candidate, test }) => {
+              const res = await runner(test, { cwd: breakerCwd, candidate, kind: "red-team-breaker" });
+              return {
+                reproduced:
+                  res === false ||
+                  res?.passed === false ||
+                  res?.ok === false ||
+                  (typeof res?.exitCode === "number" && res.exitCode !== 0),
+                exitCode: res?.exitCode,
+                output: res?.output || res?.stderr || res?.stdout || "",
+              };
+            }
+          : undefined;
+    try {
+      bountyResult = await runRedTeamBounty({
+        coderPatch: winner.diff || "",
+        breakerCandidates: Array.isArray(redTeamBounty?.breakerCandidates)
+          ? redTeamBounty.breakerCandidates
+          : [],
+        runBreakerFn: effectiveRunBreakerFn,
+        calibrationMap: redTeamBounty?.calibrationMap,
+      });
+      blockedByRedTeam = Boolean(bountyResult.hasConfirmedFailure);
+    } catch (err) {
+      blockedByRedTeam = true;
+      bountyError = err?.message || String(err);
+    }
+  }
+
+  let applied = false;
+  let reason = "apply_disabled";
+  let applyError;
+
+  if (applyWinner) {
+    if (!winner) {
+      reason = "no_winner";
+    } else if (blockedByRedTeam) {
+      applied = false;
+      reason = "blocked_by_red_team";
+    } else if (!winner.testPassed) {
+      reason = "tests_failed";
+    } else if (!winner.diff || !winner.diff.trim()) {
+      reason = "empty_diff";
+    } else if (!repoRoot) {
+      reason = "missing_repo_root";
+    } else {
+      const patchPath = path.join(os.tmpdir(), `9r-arbiter-${crypto.randomUUID().slice(0, 8)}.patch`);
+      const patchContent = winner.diff.endsWith("\n") ? winner.diff : `${winner.diff}\n`;
+      try {
+        fs.writeFileSync(patchPath, patchContent, "utf8");
+        await gitExec(["apply", "--check", patchPath], repoRoot);
+        await gitExec(["apply", patchPath], repoRoot);
+        applied = true;
+        reason = "applied";
+      } catch (err) {
+        applied = false;
+        reason = "apply_failed";
+        applyError = err?.message || String(err);
+      } finally {
+        try {
+          fs.rmSync(patchPath, { force: true });
+        } catch {}
+      }
+    }
+  }
+
+  return {
+    winner,
+    ranked,
+    applied,
+    reason,
+    ...(bountyResult || bountyError ? { blockedByRedTeam } : {}),
+    ...(bountyResult ? { bountyResult } : {}),
+    ...(bountyError ? { bountyError } : {}),
+    ...(applyError ? { error: applyError } : {}),
+  };
+}
+
 async function isValidGitRepo(repoRoot, gitExec) {
   if (typeof repoRoot !== "string" || !repoRoot.trim()) return false;
   try {
@@ -368,7 +678,12 @@ export async function handleFusionAgenticChat({
           }
         }
         if (text || diff) {
-          answers.push({ model, text: text || "(changes produced in workspace)", diff });
+          answers.push({
+            model,
+            text: text || "(changes produced in workspace)",
+            diff,
+            worktreePath: worktrees[i],
+          });
         }
       } catch (err) {
         log?.warn?.("FUSION_AGENTIC", `Panel ${model} unparseable`, { error: err?.message || String(err) });
@@ -394,13 +709,64 @@ export async function handleFusionAgenticChat({
       );
     }
 
-    if (answers.length === 1 && !answers[0].diff) {
+    const arbiterCfg =
+      cfg.arbiter === true
+        ? {}
+        : cfg.arbiter && typeof cfg.arbiter === "object" && cfg.arbiter.enabled !== false
+          ? cfg.arbiter
+          : null;
+
+    let finalAnswers = answers;
+    let selectedJudge = judge;
+    let crossFamilyDiffPrompt = null;
+
+    if (arbiterCfg) {
+      const arbiterResult = await runTournamentArbiter({
+        candidates: answers,
+        verifyCommand: arbiterCfg.verifyCommand,
+        lintCommand: arbiterCfg.lintCommand,
+        runner: arbiterCfg.runner,
+        repoRoot,
+        applyWinner: Boolean(arbiterCfg.applyWinner),
+        gitExec,
+        redTeamBounty: arbiterCfg.redTeamBounty,
+      });
+      log?.info?.(
+        "FUSION_AGENTIC",
+        `Arbiter winner=${arbiterResult.winner?.model || "none"} score=${arbiterResult.winner?.score ?? "n/a"} applied=${arbiterResult.applied} (${arbiterResult.reason})`
+      );
+      if (arbiterResult.bountyResult) {
+        log?.info?.(
+          "FUSION_AGENTIC",
+          `Red-team bounty confirmed=${arbiterResult.bountyResult.confirmedBugs.length}/${arbiterResult.bountyResult.results.length} totalBounty=${arbiterResult.bountyResult.totalBounty} hasConfirmedFailure=${arbiterResult.bountyResult.hasConfirmedFailure} blockedByRedTeam=${Boolean(arbiterResult.blockedByRedTeam)}`
+        );
+      }
+      if (arbiterResult.ranked.length > 0) {
+        finalAnswers = arbiterResult.ranked;
+      }
+      if (arbiterCfg.crossFamilyReview && arbiterResult.winner?.diff) {
+        if (!judgeModel || !judgeModel.trim()) {
+          const picked = selectCrossFamilyReviewer(
+            arbiterCfg.reviewerCandidates || panel,
+            [arbiterResult.winner.model]
+          );
+          if (picked) selectedJudge = picked;
+        }
+        crossFamilyDiffPrompt = buildCrossFamilyReviewPrompt(
+          arbiterResult.winner.diff,
+          arbiterCfg.context || ""
+        );
+      }
+    }
+
+    if (!crossFamilyDiffPrompt && answers.length === 1 && !answers[0].diff) {
       return handleSingleModel(body, answers[0].model);
     }
 
-    const judgeBody = appendUserTurn(body || {}, buildAgenticJudgePrompt(answers, cfg.maxDiffChars));
-    log?.info?.("FUSION_AGENTIC", `Judging ${answers.length} answers with ${judge}`);
-    return await handleSingleModel(judgeBody, judge);
+    const promptText = crossFamilyDiffPrompt || buildAgenticJudgePrompt(finalAnswers, cfg.maxDiffChars);
+    const judgeBody = appendUserTurn(body || {}, promptText);
+    log?.info?.("FUSION_AGENTIC", `Judging ${finalAnswers.length} answers with ${selectedJudge}`);
+    return await handleSingleModel(judgeBody, selectedJudge);
   } finally {
     let needsPrune = false;
     for (const wtDir of createdWorktrees) {
@@ -420,4 +786,126 @@ export async function handleFusionAgenticChat({
       } catch {}
     }
   }
+}
+
+export function computeBrierPenalty(predictedProb, outcome) {
+  const raw = Number(predictedProb);
+  const p = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0.5;
+  const y = outcome ? 1 : 0;
+  return Number(((p - y) * (p - y)).toFixed(8));
+}
+
+export function updateBrierCalibration(calibrationMap, model, predictedProb, outcome) {
+  const store = calibrationMap instanceof Map ? calibrationMap : new Map();
+  const key = String(model ?? "").trim() || "unknown";
+  const raw = Number(predictedProb);
+  const p = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0.5;
+  const y = outcome ? 1 : 0;
+  const penalty = computeBrierPenalty(p, y);
+  const prev = store.get(key) || {
+    model: key,
+    count: 0,
+    brierSum: 0,
+    brierScore: 0,
+    successes: 0,
+  };
+  const count = prev.count + 1;
+  const brierSum = Number((prev.brierSum + penalty).toFixed(8));
+  const brierScore = Number((brierSum / count).toFixed(8));
+  const entry = {
+    model: key,
+    count,
+    brierSum,
+    brierScore,
+    successes: prev.successes + y,
+    lastPenalty: penalty,
+    lastPredictedProb: p,
+    lastOutcome: Boolean(y),
+    calibrationWeight: Number(Math.max(0, 1 - brierScore).toFixed(8)),
+  };
+  store.set(key, entry);
+  return entry;
+}
+
+function interpretBreakerResult(res) {
+  if (typeof res === "boolean") return res;
+  if (res && typeof res === "object") {
+    if (typeof res.reproduced === "boolean") return res.reproduced;
+    if (typeof res.confirmed === "boolean") return res.confirmed;
+    if (typeof res.failed === "boolean") return res.failed;
+    if (typeof res.passed === "boolean") return !res.passed;
+    if (typeof res.exitCode === "number") return res.exitCode !== 0;
+    if (typeof res.code === "number") return res.code !== 0;
+    if (typeof res.status === "number") return res.status !== 0;
+  }
+  return Boolean(res);
+}
+
+export async function runRedTeamBounty({
+  coderPatch,
+  breakerCandidates = [],
+  runBreakerFn,
+  calibrationMap = new Map(),
+} = {}) {
+  const map = calibrationMap instanceof Map ? calibrationMap : new Map();
+  const list = Array.isArray(breakerCandidates) ? breakerCandidates : [];
+  const results = [];
+  let totalBounty = 0;
+
+  for (const candidate of list) {
+    const model = String(candidate?.model ?? "").trim() || "unknown";
+    const test =
+      candidate?.test ??
+      candidate?.reproTest ??
+      candidate?.reproductionTest ??
+      candidate?.testCode ??
+      candidate?.command ??
+      null;
+    const rawProb = Number(candidate?.predictedProb);
+    const predictedProb = Number.isFinite(rawProb) ? Math.min(1, Math.max(0, rawProb)) : 0.5;
+    const rawBase = Number(candidate?.baseBounty);
+    const baseBounty = Number.isFinite(rawBase) && rawBase > 0 ? rawBase : 100;
+    const hasTest = typeof test === "string" ? test.trim().length > 0 : Boolean(test);
+
+    let reproduced = false;
+    let error;
+    if (hasTest && typeof runBreakerFn === "function") {
+      try {
+        const res = await runBreakerFn({ coderPatch, candidate, test, model });
+        reproduced = interpretBreakerResult(res);
+      } catch (err) {
+        reproduced = false;
+        error = err?.message || String(err);
+      }
+    }
+
+    const calibration = updateBrierCalibration(map, model, predictedProb, reproduced);
+    const brierPenalty = calibration.lastPenalty;
+    const bounty = reproduced
+      ? Number((baseBounty * (1 - 0.5 * brierPenalty)).toFixed(6))
+      : 0;
+    totalBounty = Number((totalBounty + bounty).toFixed(6));
+
+    results.push({
+      model,
+      test,
+      predictedProb,
+      reproduced,
+      outcome: reproduced ? 1 : 0,
+      brierPenalty,
+      bounty,
+      calibration,
+      ...(error ? { error } : {}),
+    });
+  }
+
+  const confirmedBugs = results.filter((r) => r.reproduced);
+  return {
+    coderPatch,
+    confirmedBugs,
+    results,
+    totalBounty,
+    hasConfirmedFailure: confirmedBugs.length > 0,
+    calibration: map,
+  };
 }

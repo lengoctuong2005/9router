@@ -53,6 +53,8 @@ const STRATEGY_OPTIONS = [
   { value: "round-robin", label: "Round Robin — rotate" },
   { value: "smart", label: "Smart Router — System One" },
   { value: "fusion", label: "Fusion — panel + judge" },
+  { value: "bandit", label: "Bandit — Thompson Sampling" },
+  { value: "fusion-agentic", label: "Fusion Agentic — Worktree Tournament" },
 ];
 
 function getPolicyBadgeLabel(strategy = {}) {
@@ -234,44 +236,6 @@ export default function CombosPage() {
     }
   };
 
-  const handleCreate = async (data) => {
-    try {
-      const res = await fetch("/api/combos", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
-      });
-      if (res.ok) {
-        await fetchData();
-        setShowCreateModal(false);
-      } else {
-        const err = await res.json();
-        alert(err.error || "Failed to create combo");
-      }
-    } catch (error) {
-      console.log("Error creating combo:", error);
-    }
-  };
-
-  const handleUpdate = async (id, data) => {
-    try {
-      const res = await fetch(`/api/combos/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
-      });
-      if (res.ok) {
-        await fetchData();
-        setEditingCombo(null);
-      } else {
-        const err = await res.json();
-        alert(err.error || "Failed to update combo");
-      }
-    } catch (error) {
-      console.log("Error updating combo:", error);
-    }
-  };
-
   const pruneStrategiesForNames = (names, base = comboStrategies) => {
     const updated = { ...base };
     for (const name of names) delete updated[name];
@@ -285,6 +249,82 @@ export default function CombosPage() {
       body: JSON.stringify({ comboStrategies: updated }),
     });
     setComboStrategies(updated);
+  };
+
+  const buildUpdatedStrategiesWithGearbox = (prevName, savedName, gearboxAuto) => {
+    const updated = { ...comboStrategies };
+    const prevEntry = prevName && updated[prevName] ? { ...updated[prevName] } : {};
+    if (prevName && prevName !== savedName) {
+      delete updated[prevName];
+    }
+    const nextEntry = { ...(updated[savedName] || {}), ...prevEntry };
+    if (gearboxAuto) {
+      nextEntry.gearboxAuto = true;
+    } else {
+      delete nextEntry.gearboxAuto;
+    }
+    const hasNonDefaultStrategy = Boolean(
+      nextEntry.fallbackStrategy && nextEntry.fallbackStrategy !== "fallback"
+    );
+    if (!hasNonDefaultStrategy && !nextEntry.gearboxAuto) {
+      delete updated[savedName];
+    } else {
+      updated[savedName] = nextEntry;
+    }
+    return updated;
+  };
+
+  const handleCreate = async (data) => {
+    const { name, models, gearboxAuto } = data;
+    try {
+      const res = await fetch("/api/combos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, models }),
+      });
+      if (res.ok) {
+        const created = await res.json().catch(() => null);
+        const savedName = created?.name || name;
+        const updatedStrategies = buildUpdatedStrategiesWithGearbox(null, savedName, Boolean(gearboxAuto));
+        if (JSON.stringify(updatedStrategies) !== JSON.stringify(comboStrategies)) {
+          await persistComboStrategies(updatedStrategies);
+        }
+        await fetchData();
+        setShowCreateModal(false);
+      } else {
+        const err = await res.json();
+        alert(err.error || "Failed to create combo");
+      }
+    } catch (error) {
+      console.log("Error creating combo:", error);
+    }
+  };
+
+  const handleUpdate = async (id, data) => {
+    const { name, models, gearboxAuto } = data;
+    const prevName = combos.find((c) => c.id === id)?.name || editingCombo?.name || null;
+    try {
+      const res = await fetch(`/api/combos/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, models }),
+      });
+      if (res.ok) {
+        const saved = await res.json().catch(() => null);
+        const savedName = saved?.name || name;
+        const updatedStrategies = buildUpdatedStrategiesWithGearbox(prevName, savedName, Boolean(gearboxAuto));
+        if (JSON.stringify(updatedStrategies) !== JSON.stringify(comboStrategies)) {
+          await persistComboStrategies(updatedStrategies);
+        }
+        await fetchData();
+        setEditingCombo(null);
+      } else {
+        const err = await res.json();
+        alert(err.error || "Failed to update combo");
+      }
+    } catch (error) {
+      console.log("Error updating combo:", error);
+    }
   };
 
   const handleDelete = async (id) => {
@@ -352,8 +392,10 @@ export default function CombosPage() {
     try {
       const updated = { ...comboStrategies };
       const next = { ...(updated[comboName] || {}), ...patch };
-      // Prune to keep settings clean: default fallback with no extras = no entry.
-      if (!next.fallbackStrategy || next.fallbackStrategy === "fallback") {
+      const hasNonDefaultStrategy = Boolean(
+        next.fallbackStrategy && next.fallbackStrategy !== "fallback"
+      );
+      if (!hasNonDefaultStrategy && !next.gearboxAuto) {
         delete updated[comboName];
       } else {
         updated[comboName] = next;
@@ -371,11 +413,16 @@ export default function CombosPage() {
     try {
       const updated = { ...comboStrategies };
       for (const combo of selectedCombos) {
+        const prev = updated[combo.name] || {};
         if (!strategy || strategy === "fallback") {
-          delete updated[combo.name];
+          if (prev.gearboxAuto) {
+            updated[combo.name] = { gearboxAuto: true };
+          } else {
+            delete updated[combo.name];
+          }
         } else {
           updated[combo.name] = {
-            ...(updated[combo.name] || {}),
+            ...prev,
             fallbackStrategy: strategy,
           };
         }
@@ -411,6 +458,8 @@ export default function CombosPage() {
             <li><span className="font-medium text-text-main">Round Robin</span> — rotates models across requests to spread load</li>
             <li><span className="font-medium text-text-main">Smart Router</span> — queries a System One decision model to pick the optimal model before generation; supports Smart Switch (adaptive hysteresis), Strict Lock (1 task = 1 session, +0ms latency), and Per-Turn modes to maximize prompt-cache retention</li>
             <li><span className="font-medium text-text-main">Fusion</span> — queries all models in parallel, then a judge synthesizes one answer. Best quality, but costs the most: every request bills all panel models + the judge (N+1 calls)</li>
+            <li><span className="font-medium text-text-main">Bandit</span> — Thompson Sampling across models per SLA class, adapting automatically from latency, cost, and verification wins</li>
+            <li><span className="font-medium text-text-main">Fusion Agentic</span> — runs parallel worktree tournament candidates and selects the verified winner via oracle and judge checks</li>
           </ul>
           <p className="hidden text-xs text-text-muted mt-3 max-w-2xl">
             <span className="font-medium text-text-main">Cursor / Claude Default</span> create combos named exactly like those clients&apos; model IDs (e.g. <code className="font-mono">composer-2.5</code>, <code className="font-mono">opus</code>), seeded with the matching <code className="font-mono">cu/…</code> or <code className="font-mono">cc/…</code> route so traffic can hit 9router without the prefix.
@@ -613,6 +662,7 @@ export default function CombosPage() {
           key={editingCombo.id}
           isOpen={!!editingCombo}
           combo={editingCombo}
+          strategy={comboStrategies[editingCombo?.name] || {}}
           onClose={() => setEditingCombo(null)}
           onSave={(data) => handleUpdate(editingCombo.id, data)}
           activeProviders={activeProviders}
@@ -675,8 +725,10 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
   const current = strategy.fallbackStrategy || "fallback";
   const judge = strategy.judgeModel || "";
   const routerModel = strategy.routerModel || "";
-  const isFusion = current === "fusion";
+  const isFusion = current === "fusion" || current === "fusion-agentic";
   const isSmart = current === "smart";
+  const isBandit = current === "bandit";
+  const isFusionAgentic = current === "fusion-agentic";
   // The synced catalog is server-only, so resolving here would fall back to the
   // generic patterns and under-report the limits. getCaps carries the server's
   // answer for /api/models.
@@ -724,7 +776,18 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
             <span className="material-symbols-outlined text-primary text-[18px]">layers</span>
           </div>
           <div className="min-w-0 flex-1">
-            <code className="block truncate font-mono text-sm font-medium">{combo.name}</code>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <code className="block truncate font-mono text-sm font-medium">{combo.name}</code>
+              {Boolean(strategy?.gearboxAuto || combo?.gearboxAuto) && (
+                <Badge variant="info" size="sm" icon="speed">Gearbox L0-L4</Badge>
+              )}
+              {isBandit && (
+                <Badge variant="primary" size="sm" icon="tune">Thompson Sampling</Badge>
+              )}
+              {isFusionAgentic && (
+                <Badge variant="warning" size="sm" icon="account_tree">Worktree Tournament</Badge>
+              )}
+            </div>
             <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1">
               {combo.models.length === 0 ? (
                 <span className="text-xs text-text-muted italic">No models</span>
@@ -1300,10 +1363,10 @@ function ModelItem({ id, index, model, isFirst, isLast, onEdit, onMoveUp, onMove
   );
 }
 
-function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindFilter = null }) {
-  // Initialize state with combo values - key prop on parent handles reset on remount
+function ComboFormModal({ isOpen, combo, strategy = {}, onClose, onSave, activeProviders, kindFilter = null }) {
   const [name, setName] = useState(combo?.name || "");
   const [models, setModels] = useState(combo?.models || []);
+  const [gearboxAuto, setGearboxAuto] = useState(Boolean(strategy?.gearboxAuto ?? combo?.gearboxAuto));
   const [showModelSelect, setShowModelSelect] = useState(false);
   const [saving, setSaving] = useState(false);
   const [nameError, setNameError] = useState("");
@@ -1398,7 +1461,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
   const handleSave = async () => {
     if (!validateName(name)) return;
     setSaving(true);
-    await onSave({ name: name.trim(), models });
+    await onSave({ name: name.trim(), models, gearboxAuto });
     setSaving(false);
   };
 
@@ -1470,6 +1533,16 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
               <span className="material-symbols-outlined text-[16px]">add</span>
               Add Model
             </button>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border-subtle bg-bg px-3 py-2.5">
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-text-main">Gearbox Auto-Gravity (L0-L4)</p>
+              <p className="text-xs text-text-muted">
+                Shift model tier automatically by prompt complexity, phase, and SLA class
+              </p>
+            </div>
+            <Toggle checked={gearboxAuto} onChange={setGearboxAuto} />
           </div>
 
           {/* Actions */}

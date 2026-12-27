@@ -306,6 +306,36 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   responseBody = unwrapClineEnvelope(responseBody, provider);
 
   reqLogger.logProviderResponse(providerResponse.status, providerResponse.statusText, providerResponse.headers, responseBody);
+  if (
+    (provider === "antigravity" || provider === "agy") &&
+    providerResponse.ok &&
+    !stream &&
+    body?.max_tokens !== 0 &&
+    body?.max_completion_tokens !== 0 &&
+    body?.generationConfig?.maxOutputTokens !== 0
+  ) {
+    const reply = responseBody?.response || responseBody;
+    const candidates = reply?.candidates;
+    const usageMeta = reply?.usageMetadata || responseBody?.usageMetadata;
+    const hasOutputTokens = Boolean(usageMeta?.candidatesTokenCount || usageMeta?.thoughtsTokenCount);
+    if (
+      !responseBody?.error &&
+      !responseBody?.promptFeedback &&
+      !reply?.error &&
+      !reply?.promptFeedback &&
+      Array.isArray(candidates) &&
+      !hasOutputTokens &&
+      !candidates.some((c) => {
+        if (!c || typeof c !== "object") return false;
+        if (c.finishReason || (Array.isArray(c.safetyRatings) && c.safetyRatings.length > 0)) return true;
+        const parts = c.content?.parts;
+        return Array.isArray(parts) && parts.length > 0;
+      })
+    ) {
+      appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
+      return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Empty upstream candidate without a finish reason");
+    }
+  }
   if (onRequestSuccess) {
     Promise.resolve()
       .then(onRequestSuccess)

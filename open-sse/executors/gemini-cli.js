@@ -2,6 +2,7 @@ import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { OAUTH_ENDPOINTS, GEMINI_CLI_API_CLIENT, geminiCLIUserAgent } from "../config/appConstants.js";
 import { withCredentialRefreshLock } from "../services/oauthCredentialManager.js";
+import { cloneGemini4Containers, sanitizeGemini4Request } from "../translator/concerns/gemini4Guard.js";
 
 export class GeminiCLIExecutor extends BaseExecutor {
   constructor() {
@@ -24,15 +25,17 @@ export class GeminiCLIExecutor extends BaseExecutor {
   }
 
   transformRequest(model, body, stream, credentials) {
-    // Store model for use in buildHeaders (called by base.execute after transformRequest)
     this._currentModel = model;
-    // Cloud Code Assist wraps the Gemini payload: { project, model, request: <body> }
-    if (body && body.request && body.model) return body;
-    return {
-      project: credentials?.projectId || body?.project,
-      model,
-      request: body
-    };
+    const rawEnvelope = (body && body.request && body.model)
+      ? body
+      : {
+          project: credentials?.projectId || body?.project,
+          model,
+          request: body
+        };
+    const envelope = cloneGemini4Containers(rawEnvelope);
+    sanitizeGemini4Request(envelope, envelope.model || model);
+    return envelope;
   }
 
   // Parse RetryInfo.retryDelay from Google API 429 body to surface upstream retry hint

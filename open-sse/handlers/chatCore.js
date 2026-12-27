@@ -1,5 +1,6 @@
 import { detectFormat, getTargetFormat, resolveTransport } from "../services/provider.js";
 import { translateRequest } from "../translator/index.js";
+import { AntigravityInlineDataError } from "../translator/errors.js";
 import { applyThinking, extractThinking, parseSuffix, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { classifyTaskGravity, gearboxLevelToEffort } from "../services/gearbox.js";
 import { FORMATS } from "../translator/formats.js";
@@ -10,112 +11,12 @@ import { createRequestLogger } from "../utils/requestLogger.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
 import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
-
-function truncateHistoricalText(value, limit = 3000) {
-  if (typeof value !== "string" || value.length <= limit) return value;
-  const head = Math.floor(limit * 0.65);
-  const tail = Math.floor(limit * 0.25);
-  return `${value.slice(0, head)}\n...[truncated]...\n${value.slice(-tail)}`;
-}
-
-export function compactBodyFor413Retry(body) {
-  if (!body || typeof body !== "object") return false;
-  let mutated = false;
-
-  if (Array.isArray(body.messages)) {
-    const keepCutoff = Math.max(0, body.messages.length - 2);
-    for (let i = 0; i < keepCutoff; i++) {
-      const msg = body.messages[i];
-      if (!msg || typeof msg !== "object") continue;
-      if (typeof msg.content === "string") {
-        if (msg.content.length > 3000 && (msg.role === "tool" || msg.content.length > 3000)) {
-          msg.content = truncateHistoricalText(msg.content, 3000);
-          mutated = true;
-        }
-      } else if (Array.isArray(msg.content)) {
-        for (let j = 0; j < msg.content.length; j++) {
-          const block = msg.content[j];
-          if (!block || typeof block !== "object") continue;
-          if (block.type === "image_url" && typeof block.image_url?.url === "string" && block.image_url.url.startsWith("data:")) {
-            msg.content[j] = { type: "text", text: "[omitted historical image]" };
-            mutated = true;
-          } else if ((block.type === "image" || block.type === "document") && block.source?.type === "base64") {
-            msg.content[j] = { type: "text", text: `[omitted historical ${block.type}]` };
-            mutated = true;
-          } else if (block.type === "tool_result") {
-            if (typeof block.content === "string" && block.content.length > 3000) {
-              block.content = truncateHistoricalText(block.content, 3000);
-              mutated = true;
-            } else if (Array.isArray(block.content)) {
-              for (let k = 0; k < block.content.length; k++) {
-                const sub = block.content[k];
-                if (!sub || typeof sub !== "object") continue;
-                if ((sub.type === "image" || sub.type === "document") && sub.source?.type === "base64") {
-                  block.content[k] = { type: "text", text: `[omitted historical ${sub.type}]` };
-                  mutated = true;
-                } else if (sub.type === "text" && typeof sub.text === "string" && sub.text.length > 3000) {
-                  sub.text = truncateHistoricalText(sub.text, 3000);
-                  mutated = true;
-                }
-              }
-            }
-          } else if (block.type === "text" && typeof block.text === "string" && block.text.length > 3000) {
-            block.text = truncateHistoricalText(block.text, 3000);
-            mutated = true;
-          }
-        }
-      }
-    }
-    if (!mutated && body.messages.length > 4) {
-      body.messages.splice(1, body.messages.length - 4);
-      mutated = true;
-    }
-  }
-
-  const contents = Array.isArray(body.contents)
-    ? body.contents
-    : (Array.isArray(body.request?.contents) ? body.request.contents : null);
-  if (contents) {
-    const keepCutoff = Math.max(0, contents.length - 2);
-    for (let i = 0; i < keepCutoff; i++) {
-      const parts = contents[i]?.parts;
-      if (!Array.isArray(parts)) continue;
-      for (let j = 0; j < parts.length; j++) {
-        const part = parts[j];
-        if (!part || typeof part !== "object") continue;
-        if (part.inlineData) {
-          parts[j] = { text: "[omitted historical media]" };
-          mutated = true;
-        } else if (typeof part.text === "string" && part.text.length > 3000) {
-          part.text = truncateHistoricalText(part.text, 3000);
-          mutated = true;
-        } else if (part.functionResponse?.response != null) {
-          if (typeof part.functionResponse.response === "string" && part.functionResponse.response.length > 3000) {
-            part.functionResponse.response = truncateHistoricalText(part.functionResponse.response, 3000);
-            mutated = true;
-          } else if (typeof part.functionResponse.response === "object") {
-            const serialized = JSON.stringify(part.functionResponse.response);
-            if (serialized.length > 3000) {
-              part.functionResponse.response = { result: truncateHistoricalText(serialized, 3000) };
-              mutated = true;
-            }
-          }
-        }
-      }
-    }
-    if (!mutated && contents.length > 4) {
-      contents.splice(1, contents.length - 4);
-      mutated = true;
-    }
-  }
-
-  return mutated;
-}
 import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
 import { getExecutor } from "../executors/index.js";
+import { downscalePayloadInlineMedia } from "../executors/base.js";
 import { supportsGrokCliReasoningEffort } from "../config/grokCli.js";
 import { buildRequestDetail, extractRequestConfig } from "./chatCore/requestDetail.js";
 import { handleForcedSSEToJson } from "./chatCore/sseToJsonHandler.js";
@@ -125,7 +26,9 @@ import { detectClientTool, isNativePassthrough } from "../utils/clientDetector.j
 import { dedupeTools } from "../utils/toolDeduper.js";
 import { takeRenamedToolNames } from "../utils/opencodeFingerprint.js";
 import { injectCaveman } from "../rtk/caveman.js";
+import { CAVEMAN_PROMPTS } from "../rtk/cavemanPrompts.js";
 import { injectPonytail } from "../rtk/ponytail.js";
+import { PONYTAIL_PROMPTS } from "../rtk/ponytailPrompt.js";
 import { injectCustomPrompt } from "../rtk/customPrompt.js";
 import { applyReaAllow } from "../translator/concerns/systemPrompt.js";
 import {
@@ -137,12 +40,15 @@ import {
 } from "../services/antigravityFilterBypass.js";
 import { reconstructStream } from "../services/emptyFailover.js";
 import { compressMessages, formatRtkLog, pruneSupersededFileReads } from "../rtk/index.js";
+import { pruneToolsForTurn } from "../rtk/toolPruner.js";
 import { optimizeVisionPayload } from "../rtk/visionTileOptimizer.js";
 import { injectDejaVuHints } from "../rtk/dejaVuHint.js";
 import { compressWithHeadroom, formatHeadroomLog, formatHeadroomSizeLog, isHeadroomPhantomSavings } from "../rtk/headroom.js";
 import { compressWithPxpipe } from "../rtk/pxpipe.js";
-import { recordStageCompression, recordCacheRoiOutcome, shouldBypassStageForProvider } from "../rtk/cacheRoi.js";
+import { recordStageCompression, recordCacheRoiOutcome, recordStageWindowUsage, shouldBypassStageForProvider } from "../rtk/cacheRoi.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
+import { isGemini4ModelId } from "../translator/concerns/gemini4Guard.js";
+import { getPricingForModel } from "../providers/pricing.js";
 import { detectUnsupportedMediaBlocks, runCrossModalCoprocessor } from "../services/capacityAdapter.js";
 import { compactAtCleanBoundary } from "../services/cleanBoundaryCompact.js";
 import { injectDynamicTailSystemPrompt } from "../rtk/systemInject.js";
@@ -168,6 +74,255 @@ import { resolveSessionId } from "../utils/sessionManager.js";
  * assistant-message field and answer every turn with a literal "400" body
  * (observed with multi-turn Codex sessions via OpenAI-compatible nodes).
  */
+const FALLBACK_INPUT_RATE_USD = 3 / 1e6;
+const FALLBACK_CACHE_CREATION_RATE_USD = 3.75 / 1e6;
+const GEMINI4_STATIC_PREFIX_MIN_TOKENS = 4096;
+
+function parseNonNegativeRatePerToken(value) {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") {
+    return null;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed / 1e6 : null;
+}
+
+function safeGetPricingForModel(provider, model) {
+  try {
+    return getPricingForModel(provider, model) || null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveCachePricingRates(provider, alias, model, upstreamModel) {
+  const pricing =
+    safeGetPricingForModel(provider, model) ||
+    safeGetPricingForModel(alias, upstreamModel) ||
+    safeGetPricingForModel(provider, upstreamModel) ||
+    null;
+  const parsedInput = parseNonNegativeRatePerToken(pricing?.input);
+  const parsedCacheCreation = parseNonNegativeRatePerToken(pricing?.cache_creation);
+  const inputRate = parsedInput ?? FALLBACK_INPUT_RATE_USD;
+  const cacheCreationRate = parsedCacheCreation ?? parsedInput ?? FALLBACK_CACHE_CREATION_RATE_USD;
+  return { inputRate, cacheCreationRate };
+}
+
+function estimateGeminiStaticPrefixTokens(body) {
+  const target = body?.request && typeof body.request === "object" ? body.request : body;
+  const sys = target?.systemInstruction ?? target?.system_instruction;
+  let chars = 0;
+  if (typeof sys === "string") {
+    chars += sys.length;
+  } else if (Array.isArray(sys?.parts)) {
+    for (const part of sys.parts) {
+      if (typeof part?.text === "string") chars += part.text.length;
+    }
+  }
+  const tools = target?.tools;
+  if (Array.isArray(tools) && tools.length > 0) {
+    try {
+      chars += JSON.stringify(tools).length;
+    } catch {}
+  }
+  return Math.ceil(chars / 4);
+}
+
+const DEFAULT_PROACTIVE_MEDIA_COMPACT_BYTES = 20 * 1024 * 1024;
+const DEFAULT_PROACTIVE_STRIP_BYTES = 24 * 1024 * 1024;
+
+function truncateCompactText(value, limit = 3000, head = 1800, tail = 800) {
+  if (typeof value !== "string" || value.length <= limit) return value;
+  return `${value.slice(0, head)}\n...[truncated]...\n${value.slice(-tail)}`;
+}
+
+function isMediaUrlOversized(url) {
+  return typeof url === "string" && url.startsWith("data:") && url.length > 4096;
+}
+
+function stripBlockIfMedia(block, textType = "text") {
+  if (!block || typeof block !== "object") return null;
+  if (block.type === "image_url" && isMediaUrlOversized(block.image_url?.url)) {
+    return { type: textType, text: "[omitted historical image]" };
+  }
+  if ((block.type === "image" || block.type === "document") && block.source?.type === "base64") {
+    return { type: textType, text: `[omitted historical ${block.type}]` };
+  }
+  if (block.type === "input_audio") {
+    return { type: textType, text: "[omitted historical audio]" };
+  }
+  if (block.type === "file" && block.file?.file_data) {
+    return { type: textType, text: "[omitted historical file]" };
+  }
+  if (block.type === "input_image" && (isMediaUrlOversized(block.image_url) || block.source?.type === "base64")) {
+    return { type: textType, text: "[omitted historical image]" };
+  }
+  if (block.type === "input_file" && block.file_data) {
+    return { type: textType, text: "[omitted historical file]" };
+  }
+  if (block.inlineData && typeof block.inlineData.data === "string") {
+    const mime = block.inlineData.mime_type || block.inlineData.mimeType || "media";
+    return { text: `[omitted historical ${mime}]` };
+  }
+  return null;
+}
+
+function compactArrayContainer(items, { aggressive = false, textLimit = 3000, isGemini = false, isResponses = false } = {}) {
+  if (!Array.isArray(items) || items.length === 0) return false;
+  let mutated = false;
+  const keepCutoff = aggressive ? Math.max(0, items.length - 1) : Math.max(0, items.length - 2);
+  const textType = isResponses ? "input_text" : "text";
+
+  for (let i = 0; i < keepCutoff; i++) {
+    const item = items[i];
+    if (!item || typeof item !== "object") continue;
+
+    if (isGemini && Array.isArray(item.parts)) {
+      for (let j = 0; j < item.parts.length; j++) {
+        const part = item.parts[j];
+        const stripped = stripBlockIfMedia(part, textType);
+        if (stripped) {
+          item.parts[j] = stripped;
+          mutated = true;
+        } else if (typeof part?.text === "string" && part.text.length > textLimit) {
+          part.text = truncateCompactText(part.text, textLimit);
+          mutated = true;
+        } else if (part?.functionResponse?.response != null) {
+          if (typeof part.functionResponse.response === "string" && part.functionResponse.response.length > textLimit) {
+            part.functionResponse.response = truncateCompactText(part.functionResponse.response, textLimit);
+            mutated = true;
+          } else if (typeof part.functionResponse.response === "object") {
+            const serialized = JSON.stringify(part.functionResponse.response);
+            if (serialized.length > textLimit) {
+              part.functionResponse.response = { result: truncateCompactText(serialized, textLimit) };
+              mutated = true;
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (isResponses && item.type === "function_call_output" && typeof item.output === "string" && item.output.length > textLimit) {
+      item.output = truncateCompactText(item.output, textLimit);
+      mutated = true;
+      continue;
+    }
+
+    if (typeof item.content === "string") {
+      if (item.content.length > textLimit) {
+        item.content = truncateCompactText(item.content, textLimit);
+        mutated = true;
+      }
+    } else if (Array.isArray(item.content)) {
+      for (let j = 0; j < item.content.length; j++) {
+        const block = item.content[j];
+        if (!block || typeof block !== "object") continue;
+        const stripped = stripBlockIfMedia(block, textType);
+        if (stripped) {
+          item.content[j] = stripped;
+          mutated = true;
+        } else if ((block.type === "text" || block.type === "input_text" || block.type === "output_text") && typeof block.text === "string" && block.text.length > textLimit) {
+          block.text = truncateCompactText(block.text, textLimit);
+          mutated = true;
+        } else if (block.type === "tool_result") {
+          if (typeof block.content === "string" && block.content.length > textLimit) {
+            block.content = truncateCompactText(block.content, textLimit);
+            mutated = true;
+          } else if (Array.isArray(block.content)) {
+            for (let k = 0; k < block.content.length; k++) {
+              const sub = block.content[k];
+              const subStripped = stripBlockIfMedia(sub, "text");
+              if (subStripped) {
+                block.content[k] = subStripped;
+                mutated = true;
+              } else if (sub?.type === "text" && typeof sub.text === "string" && sub.text.length > textLimit) {
+                sub.text = truncateCompactText(sub.text, textLimit);
+                mutated = true;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (aggressive) {
+    for (let i = keepCutoff; i < items.length; i++) {
+      const item = items[i];
+      if (!item || typeof item !== "object") continue;
+      if (isGemini && Array.isArray(item.parts)) {
+        for (const part of item.parts) {
+          if (part?.functionResponse?.response != null) {
+            if (typeof part.functionResponse.response === "string" && part.functionResponse.response.length > 4000) {
+              part.functionResponse.response = truncateCompactText(part.functionResponse.response, 4000, 2400, 1000);
+              mutated = true;
+            } else if (typeof part.functionResponse.response === "object") {
+              const serialized = JSON.stringify(part.functionResponse.response);
+              if (serialized.length > 4000) {
+                part.functionResponse.response = { result: truncateCompactText(serialized, 4000, 2400, 1000) };
+                mutated = true;
+              }
+            }
+          }
+        }
+      } else if (Array.isArray(item.content)) {
+        for (const block of item.content) {
+          if (block?.type === "tool_result" && typeof block.content === "string" && block.content.length > 4000) {
+            block.content = truncateCompactText(block.content, 4000, 2400, 1000);
+            mutated = true;
+          }
+        }
+      }
+    }
+
+    if (!mutated) {
+      const isSys = (m) => m?.role === "system" || m?.role === "developer";
+      let startIdx = 0;
+      while (startIdx < items.length && isSys(items[startIdx])) startIdx++;
+      const minKeepTail = 2;
+      const removable = items.length - startIdx - minKeepTail;
+      if (removable > 0) {
+        const half = Math.max(1, Math.floor(removable / 2));
+        let cutEnd = startIdx + half;
+        while (cutEnd < items.length - minKeepTail) {
+          const prev = items[cutEnd - 1];
+          const curr = items[cutEnd];
+          const prevIsToolCall = (Array.isArray(prev?.tool_calls) && prev.tool_calls.length > 0)
+            || (Array.isArray(prev?.content) && prev.content.some((b) => b?.type === "tool_use"))
+            || (Array.isArray(prev?.parts) && prev.parts.some((p) => p?.functionCall))
+            || prev?.type === "function_call";
+          const currIsToolResp = curr?.role === "tool"
+            || (Array.isArray(curr?.content) && curr.content.some((b) => b?.type === "tool_result"))
+            || (Array.isArray(curr?.parts) && curr.parts.some((p) => p?.functionResponse))
+            || curr?.type === "function_call_output";
+          if (prevIsToolCall || currIsToolResp) {
+            cutEnd++;
+          } else {
+            break;
+          }
+        }
+        if (cutEnd > startIdx && cutEnd <= items.length - minKeepTail) {
+          items.splice(startIdx, cutEnd - startIdx);
+          mutated = true;
+        }
+      }
+    }
+  }
+
+  return mutated;
+}
+
+export function compactBodyFor413Retry(body, { aggressive = false } = {}) {
+  if (!body || typeof body !== "object") return false;
+  const textLimit = aggressive ? 2000 : 3000;
+  let mutated = false;
+  if (compactArrayContainer(body.messages, { aggressive, textLimit })) mutated = true;
+  if (compactArrayContainer(body.contents, { aggressive, textLimit, isGemini: true })) mutated = true;
+  if (compactArrayContainer(body.request?.contents, { aggressive, textLimit, isGemini: true })) mutated = true;
+  if (compactArrayContainer(body.input, { aggressive, textLimit, isResponses: true })) mutated = true;
+  return mutated;
+}
+
 export function stripContinuityFields(body) {
   if (!body || !Array.isArray(body.messages)) return body;
   for (const msg of body.messages) {
@@ -179,7 +334,7 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, onBeforeRetry, clientRawRequest, sessionId, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, antigravityFilterBypassEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, settings = {}, signal: externalSignal }) {
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, onBeforeRetry, clientRawRequest, sessionId, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, toolPruningEnabled, toolPruningMaxTools, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, antigravityFilterBypassEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, settings = {}, signal: externalSignal }) {
   const { provider, model } = modelInfo;
   if (provider === "agy-cli") {
     const peerIp = clientRawRequest?.headers?.["x-9r-real-ip"];
@@ -390,9 +545,14 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       }
     }
     // Normalize newer Cowork/CC beta shapes (adaptive thinking, mid-conversation system) the API rejects
-    if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model);
+    if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model, provider);
   } else {
-    translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool);
+    try {
+      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool);
+    } catch (error) {
+      if (error instanceof AntigravityInlineDataError) return createErrorResult(HTTP_STATUS.BAD_REQUEST, error.message);
+      throw error;
+    }
     if (!translatedBody) {
       trackPendingRequest(model, provider, connectionId, false, true);
       return createErrorResult(HTTP_STATUS.BAD_REQUEST, `Failed to translate request for ${sourceFormat} → ${targetFormat}`);
@@ -475,28 +635,44 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   }
 
   const activeRoiStages = [];
+  const { inputRate, cacheCreationRate } = resolveCachePricingRates(provider, alias, model, upstreamModel);
+  const trackStageCompression = (stage, tokensSaved) => {
+    recordStageCompression({ provider, stage, tokensSaved });
+    activeRoiStages.push({ name: stage, tokensSaved });
+    try {
+      recordStageWindowUsage({
+        stage,
+        invocations: 1,
+        savedUsd: Math.max(0, Number(tokensSaved) || 0) * inputRate,
+      });
+    } catch {}
+  };
 
   if (pruneStats?.prunedCount > 0 && pruneStats.bytesSaved > 0) {
     const pruneTokensSaved = Math.round(pruneStats.bytesSaved / 4);
-    recordStageCompression({ provider, stage: "surgical-prune", tokensSaved: pruneTokensSaved });
-    activeRoiStages.push({ name: "surgical-prune", tokensSaved: pruneTokensSaved });
+    trackStageCompression("surgical-prune", pruneTokensSaved);
   }
 
-  // RTK: compress tool_result content. Skipped when already done pre-translate.
+  const toolPruneBypassed = shouldBypassStageForProvider(provider, "tool-pruner");
+  const toolPruneStats = pruneToolsForTurn(translatedBody, {
+    enabled: Boolean(tokenSaverEnabled && (toolPruningEnabled ?? settings?.toolPruningEnabled) && !toolPruneBypassed),
+    maxTools: toolPruningMaxTools ?? settings?.toolPruningMaxTools ?? 12,
+  });
+  if (toolPruneStats?.pruned > 0) {
+    trackStageCompression("tool-pruner", Math.round(toolPruneStats.bytesSaved / 4));
+  }
+
   const rtkStats = preTranslateRtk || compressMessages(translatedBody, tokenSaverEnabled && rtkEnabled && !rtkBypassed);
   if (rtkStats?.hits?.length) {
     const rtkTokensSaved = Math.round(Math.max(0, rtkStats.bytesBefore - rtkStats.bytesAfter) / 4);
-    recordStageCompression({ provider, stage: "rtk", tokensSaved: rtkTokensSaved });
-    activeRoiStages.push({ name: "rtk", tokensSaved: rtkTokensSaved });
+    trackStageCompression("rtk", rtkTokensSaved);
   }
 
-  // Headroom: optional external proxy compression; fail open if proxy is absent.
   const headroomBypassed = shouldBypassStageForProvider(provider, "headroom");
   const headroomDiagnostics = {};
   const headroomStats = await compressWithHeadroom(translatedBody, { enabled: tokenSaverEnabled && headroomEnabled && !headroomBypassed, url: headroomUrl, model: upstreamModel, format: finalFormat, compressUserMessages: headroomCompressUserMessages, timeoutMs: headroomTimeoutMs, diagnostics: headroomDiagnostics });
   if (headroomStats?.tokens_saved > 0) {
-    recordStageCompression({ provider, stage: "headroom", tokensSaved: headroomStats.tokens_saved });
-    activeRoiStages.push({ name: "headroom", tokensSaved: headroomStats.tokens_saved });
+    trackStageCompression("headroom", headroomStats.tokens_saved);
   }
   const headroomLine = formatHeadroomLog(headroomStats);
   const headroomSizeLine = formatHeadroomSizeLog(headroomDiagnostics);
@@ -507,35 +683,47 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
   } else if (tokenSaverEnabled && headroomEnabled && !headroomBypassed) log?.warn?.("HEADROOM", `skipped: ${headroomDiagnostics.reason || "compression unavailable"}${headroomDiagnostics.endpoint ? ` (${headroomDiagnostics.endpoint})` : ""}`);
 
-  // Token-saver flags accumulator for the single "⚙" log line below.
   const xf = [];
 
   if (pruneStats?.prunedCount > 0) xf.push(`PRUNE:${pruneStats.prunedCount}`);
+  if (toolPruneStats?.pruned > 0) xf.push(`TOOLS:${toolPruneStats.before}->${toolPruneStats.after}`);
   if (rtkStats?.hits?.length) xf.push(`RTK:${rtkStats.hits.length}`);
 
-  // REA allow: strip built-in security-policy paragraphs, then inject REA guidance for every client.
+  const preserveGemini4StaticPrefix =
+    (isGemini4ModelId(model) || isGemini4ModelId(upstreamModel)) &&
+    estimateGeminiStaticPrefixTokens(translatedBody) >= GEMINI4_STATIC_PREFIX_MIN_TOKENS;
+
   if (reaAllowEnabled && applyReaAllow(translatedBody, finalFormat)) {
     xf.push("REAALLOW");
   }
 
-  // Caveman: inject terse-style system prompt
   if (tokenSaverEnabled && cavemanEnabled && cavemanLevel) {
-    injectCaveman(translatedBody, finalFormat, cavemanLevel);
+    if (preserveGemini4StaticPrefix) {
+      injectDynamicTailSystemPrompt(translatedBody, finalFormat, CAVEMAN_PROMPTS[cavemanLevel]);
+    } else {
+      injectCaveman(translatedBody, finalFormat, cavemanLevel);
+    }
     xf.push(`CAVEMAN:${cavemanLevel}`);
   }
 
-  // Ponytail: inject lazy-senior-dev system prompt
   if (tokenSaverEnabled && ponytailEnabled && ponytailLevel) {
-    injectPonytail(translatedBody, finalFormat, ponytailLevel);
+    if (preserveGemini4StaticPrefix) {
+      injectDynamicTailSystemPrompt(translatedBody, finalFormat, PONYTAIL_PROMPTS[ponytailLevel]);
+    } else {
+      injectPonytail(translatedBody, finalFormat, ponytailLevel);
+    }
     xf.push(`PONYTAIL:${ponytailLevel}`);
   }
 
-  // Custom prompt: user-authored instruction, independent of the savers above
-  if (customPromptEnabled && injectCustomPrompt(translatedBody, finalFormat, customPrompt)) {
-    xf.push(`CUSTOMPROMPT:${customPrompt.trim().length}c`);
+  if (customPromptEnabled && typeof customPrompt === "string" && customPrompt.trim()) {
+    if (preserveGemini4StaticPrefix) {
+      injectDynamicTailSystemPrompt(translatedBody, finalFormat, customPrompt);
+      xf.push(`CUSTOMPROMPT:${customPrompt.trim().length}c`);
+    } else if (injectCustomPrompt(translatedBody, finalFormat, customPrompt)) {
+      xf.push(`CUSTOMPROMPT:${customPrompt.trim().length}c`);
+    }
   }
 
-  // PXPIPE: image bulky context (Claude-format bodies only), last saver before dispatch
   let pxpipeSummary = null;
   const pxpipeBypassed = shouldBypassStageForProvider(provider, "pxpipe");
   if (pxpipeEnabled && !pxpipeBypassed) {
@@ -548,11 +736,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     if (pxpipeSummary?.applied) {
       xf.push(`PXPIPE:${pxpipeSummary.imageCount}img`);
       if (pxpipeSummary.tokensSavedEst > 0) {
-        recordStageCompression({ provider, stage: "pxpipe", tokensSaved: pxpipeSummary.tokensSavedEst });
-        activeRoiStages.push({ name: "pxpipe", tokensSaved: pxpipeSummary.tokensSavedEst });
+        trackStageCompression("pxpipe", pxpipeSummary.tokensSavedEst);
       }
     }
-    try { onPxpipeEvent?.({ provider, model, ...pxpipeSummary }); } catch { /* stats must not break requests */ }
+    try { onPxpipeEvent?.({ provider, model, ...pxpipeSummary }); } catch {}
   }
 
   if (tokenSaverEnabled && settings?.dejaVuHintsEnabled !== false && settings?.dejaVuHintEnabled !== false) {
@@ -599,6 +786,41 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       injectDynamicTailSystemPrompt(translatedBody, finalFormat, steeringBlock);
       xf.push(`STEER:${pendingSteering.length}`);
     }
+  }
+
+  if (provider !== "antigravity" && provider !== "agy") {
+    const parsedProactive = Number.parseInt(process.env.NINEROUTER_PROACTIVE_MEDIA_COMPACT_BYTES || "", 10);
+    const proactiveTriggerBytes = Number.isFinite(parsedProactive) && parsedProactive > 0
+      ? parsedProactive
+      : DEFAULT_PROACTIVE_MEDIA_COMPACT_BYTES;
+    try {
+      let currentBytes = Buffer.byteLength(JSON.stringify(translatedBody));
+      if (currentBytes > proactiveTriggerBytes) {
+        let mediaCompacted = false;
+        const targetDownscaleBytes = Math.min(18 * 1024 * 1024, proactiveTriggerBytes);
+        if (await downscalePayloadInlineMedia(translatedBody, targetDownscaleBytes, externalSignal)) {
+          mediaCompacted = true;
+          currentBytes = Buffer.byteLength(JSON.stringify(translatedBody));
+        }
+        if (currentBytes > DEFAULT_PROACTIVE_STRIP_BYTES && compactBodyFor413Retry(translatedBody, { aggressive: false })) {
+          mediaCompacted = true;
+          currentBytes = Buffer.byteLength(JSON.stringify(translatedBody));
+        }
+        if (currentBytes > 28 * 1024 * 1024) {
+          if (await downscalePayloadInlineMedia(translatedBody, 18 * 1024 * 1024, externalSignal, { maxEdge: 640, quality: 40 })) {
+            mediaCompacted = true;
+            currentBytes = Buffer.byteLength(JSON.stringify(translatedBody));
+          }
+          if (currentBytes > 28 * 1024 * 1024 && compactBodyFor413Retry(translatedBody, { aggressive: true })) {
+            mediaCompacted = true;
+          }
+        }
+        if (mediaCompacted) {
+          xf.push("MEDIACOMPACT");
+          if (finalFormat === FORMATS.CLAUDE) anchorClaudeCache(translatedBody);
+        }
+      }
+    } catch {}
   }
 
   if (xf.length && log?.line) log.line(reqTag, "⚙", xf.join(" · "));
@@ -744,32 +966,39 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     return createErrorResult(failureStatus, errMsg);
   }
 
-  if (providerResponse?.status === 413 && !localPreflight413 && translatedBody && typeof translatedBody === "object") {
-    if (compactBodyFor413Retry(translatedBody)) {
-      await providerResponse.body?.cancel?.().catch(() => {});
-      try {
-        const retryResult = await executor.execute({
-          model,
-          body: translatedBody,
-          stream,
-          credentials,
-          providerSessionId: sessionSeed,
-          clientTool,
-          signal: streamController.signal,
-          log,
-          proxyOptions,
-          providerOverrides,
-        });
-        providerResponse = retryResult.response;
-        providerUrl = retryResult.url;
-        providerHeaders = retryResult.headers;
-        finalBody = retryResult.transformedBody;
-        providerResponseFormat = retryResult.responseFormat || targetFormat;
-        if (Number.isFinite(retryResult.upstreamTtfbMs)) upstreamTtfbMs = retryResult.upstreamTtfbMs;
-        reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
-      } catch (retryError) {
-        log?.warn?.("413_RETRY", `${provider.toUpperCase()} | retry after compaction failed: ${retryError.message}`);
-      }
+  for (let retry413 = 0; retry413 < 2; retry413++) {
+    if (providerResponse?.status !== 413 || localPreflight413 || !translatedBody || typeof translatedBody !== "object") {
+      break;
+    }
+    if (!compactBodyFor413Retry(translatedBody, { aggressive: retry413 > 0 })) {
+      break;
+    }
+    if (finalFormat === FORMATS.CLAUDE) anchorClaudeCache(translatedBody);
+    await providerResponse.body?.cancel?.().catch(() => {});
+    try {
+      const retryResult = await executor.execute({
+        model,
+        body: translatedBody,
+        stream,
+        credentials,
+        providerSessionId: sessionSeed,
+        clientTool,
+        signal: streamController.signal,
+        log,
+        proxyOptions,
+        providerOverrides,
+      });
+      providerResponse = retryResult.response;
+      providerUrl = retryResult.url;
+      providerHeaders = retryResult.headers;
+      finalBody = retryResult.transformedBody;
+      providerResponseFormat = retryResult.responseFormat || targetFormat;
+      localPreflight413 = Boolean(retryResult.localPreflight413);
+      if (Number.isFinite(retryResult.upstreamTtfbMs)) upstreamTtfbMs = retryResult.upstreamTtfbMs;
+      reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
+    } catch (retryError) {
+      log?.warn?.("413_RETRY", `${provider.toUpperCase()} | retry after compaction failed: ${retryError.message}`);
+      break;
     }
   }
 
@@ -944,15 +1173,26 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   const recordRoiFromUsage = (usage) => {
     if (!usage || activeRoiStages.length === 0) return;
     const cacheCreation = usage.cache_creation_input_tokens || 0;
-    const cacheMissPenaltyUsd = cacheCreation > 0 && hasPriorAssistantTurn ? cacheCreation * 0.00000375 : 0;
+    const cacheRead = usage.cached_tokens ?? usage.cache_read_input_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? 0;
+    const cacheMissPenaltyUsd = cacheCreation > 0 && cacheRead === 0 && hasPriorAssistantTurn ? cacheCreation * cacheCreationRate : 0;
     for (const stage of activeRoiStages) {
       recordCacheRoiOutcome({
         provider,
         stage: stage.name,
         tokensSaved: stage.tokensSaved,
+        tokenPriceUsd: inputRate,
         cacheMissPenaltyUsd,
         log,
       });
+      if (cacheMissPenaltyUsd > 0) {
+        try {
+          recordStageWindowUsage({
+            stage: stage.name,
+            invocations: 0,
+            savedUsd: -cacheMissPenaltyUsd,
+          });
+        } catch {}
+      }
     }
   };
   const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest: effectiveClientRawRequest, sessionId: resolvedSessionId, onRequestSuccess, onUsageRecorded: recordRoiFromUsage, pxpipe: pxpipeSummary, reqTag, log };

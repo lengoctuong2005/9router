@@ -9,6 +9,7 @@ import {
   getAntigravityModelQuota,
   isAntigravityModelUnsupportedBySnapshot,
 } from "./antigravityQuota.js";
+import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
 import * as log from "../utils/logger.js";
 import { startOauthSweeper } from "./oauthSweeper.js";
 import { selectAccountsBinPacked } from "@/shared/services/quotaBinPacking.js";
@@ -100,6 +101,15 @@ function githubMonthlyResetMs(status, errorText, provider) {
  * @param {string|null} model - Model name for per-model rate limit filtering
  */
 export async function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
+  const credentials = await selectProviderCredentials(provider, excludeConnectionIds, model, options);
+  const providerId = resolveProviderId(provider);
+  if (options?.readOnly === true || !credentials?.allRateLimited || providerId !== "codex") return credentials;
+
+  if (!await recoverCodexRateLimitLocks(providerId, model)) return credentials;
+  return selectProviderCredentials(provider, excludeConnectionIds, model, options);
+}
+
+async function selectProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
   const readOnly = options?.readOnly === true;
   if (!readOnly && !process.env.VITEST && process.env.NODE_ENV !== "test") {
     startOauthSweeper();
@@ -353,6 +363,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         strictProxy: resolvedProxy.strictProxy === true,
       },
       connectionId: connection.id,
+      availableAccountCount: availableConnections.length,
       // Include current status for optimization check
       testStatus: connection.testStatus,
       lastError: connection.lastError,
@@ -394,7 +405,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   } else if (resetsAtMs && resetsAtMs > Date.now()) {
     shouldFallback = true;
     const resolvedProviderId = resolveProviderId(provider);
-    cooldownMs = (resolvedProviderId === "antigravity" || resolvedProviderId === "agy")
+    cooldownMs = (resolvedProviderId === "antigravity" || resolvedProviderId === "agy" || resolvedProviderId === "claude")
       ? resetsAtMs - Date.now()
       : Math.min(resetsAtMs - Date.now(), MAX_RATE_LIMIT_COOLDOWN_MS);
     newBackoffLevel = 0;

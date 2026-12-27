@@ -21,6 +21,7 @@ import {
 import { deriveSessionId, toNumericSessionId } from "../../utils/sessionManager.js";
 import { ROLE, GEMINI_ROLE, OPENAI_BLOCK, CLAUDE_BLOCK } from "../schema/index.js";
 import { isGemini4Model } from "../../providers/capabilities.js";
+import { sanitizeGemini4Request } from "../concerns/gemini4Guard.js";
 
 // Sanitize function names for Gemini API.
 // Gemini requires: starts with [a-zA-Z_], followed by [a-zA-Z0-9_.:\-], max 64 chars.
@@ -145,12 +146,22 @@ function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG
       const role = msg.role;
       const content = msg.content;
 
-      if (role === ROLE.SYSTEM && body.messages.length > 1) {
-        result.systemInstruction = {
-          role: GEMINI_ROLE.USER,
-          parts: [{ text: typeof content === "string" ? content : extractTextContent(content) }]
-        };
-      } else if (role === ROLE.USER || (role === ROLE.SYSTEM && body.messages.length === 1)) {
+      const isSystemRole = role === ROLE.SYSTEM || role === ROLE.DEVELOPER;
+      if (isSystemRole && body.messages.length > 1) {
+        const text = typeof content === "string" ? content : extractTextContent(content);
+        if (!result.systemInstruction) {
+          result.systemInstruction = {
+            role: GEMINI_ROLE.USER,
+            parts: [{ text }]
+          };
+        } else if (text) {
+          if (result.systemInstruction.parts.length === 1 && result.systemInstruction.parts[0].text === "") {
+            result.systemInstruction.parts[0].text = text;
+          } else {
+            result.systemInstruction.parts.push({ text });
+          }
+        }
+      } else if (role === ROLE.USER || (isSystemRole && body.messages.length === 1)) {
         const parts = convertOpenAIContentToParts(content);
         if (parts.length > 0) {
           result.contents.push({ role: GEMINI_ROLE.USER, parts });
@@ -307,6 +318,7 @@ function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG
   }
 
   result.contents = normalizeGeminiContents(result.contents, model);
+  sanitizeGemini4Request(result, model);
   return result;
 }
 
@@ -341,7 +353,7 @@ export function openaiToGeminiCLIRequest(model, body, stream, credentials = null
 
 // Wrap Gemini CLI format in Cloud Code wrapper
 function wrapInCloudCodeEnvelope(model, geminiCLI, credentials = null, isAntigravity = false) {
-  const projectId = credentials?.projectId || generateProjectId();
+  const projectId = credentials?.projectId || (isAntigravity ? "" : generateProjectId());
 
   const envelope = {
     project: projectId,
@@ -372,12 +384,13 @@ function wrapInCloudCodeEnvelope(model, geminiCLI, credentials = null, isAntigra
     };
   }
 
+  sanitizeGemini4Request(envelope, model);
   return envelope;
 }
 
 // Wrap Claude format in Cloud Code envelope for Antigravity
 function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = null, signature = DEFAULT_THINKING_AG_SIGNATURE) {
-  const projectId = credentials?.projectId || generateProjectId();
+  const projectId = credentials?.projectId || "";
 
   const envelope = {
     project: projectId,

@@ -35,7 +35,7 @@ const PASTE_TOKEN_PROVIDERS = {
  * - Localhost: Auto callback via popup message
  * - Remote: Manual paste callback URL
  */
-export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, onClose, oauthMeta, idcConfig }) {
+export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, onClose, oauthMeta, idcConfig, reconnectConnectionId }) {
   const [step, setStep] = useState("waiting"); // waiting | input | success | error
   const [authData, setAuthData] = useState(null);
   const [callbackUrl, setCallbackUrl] = useState("");
@@ -98,6 +98,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
           // connection keeps the id sent to zed.dev (see register-session).
           ...(authData.systemId ? { systemId: authData.systemId } : {}),
           ...(oauthMeta ? { meta: oauthMeta } : {}),
+          ...(reconnectConnectionId ? { reconnectConnectionId } : {}),
         }),
       });
 
@@ -110,7 +111,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       setError(err.message);
       setStep("error");
     }
-  }, [authData, provider, oauthMeta]);
+  }, [authData, provider, oauthMeta, reconnectConnectionId]);
 
   const completeXaiManualCode = useCallback(async (code) => {
     if (!authData?.state) return;
@@ -162,10 +163,13 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
         const res = await fetch(`/api/oauth/${provider}/poll`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ deviceCode, codeVerifier, extraData }),
+          body: JSON.stringify({ deviceCode, codeVerifier, extraData, ...(reconnectConnectionId ? { reconnectConnectionId } : {}) }),
         });
 
         const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data?.errorDescription || data?.error || `HTTP ${res.status}`);
+        }
 
         if (data.success) {
           pollingAbortRef.current = true; // Stop polling immediately
@@ -193,7 +197,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
     setError("Authorization timeout");
     setStep("error");
     setPolling(false);
-  }, [provider]);
+  }, [provider, reconnectConnectionId]);
 
   // Stop the proxy owned by THIS modal session, at most once. Re-renders,
   // repeated closes, and post-completion calls are all no-ops by construction.
@@ -271,6 +275,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
     if (!provider) return;
     try {
       setError(null);
+      try { localStorage.removeItem("oauth_callback"); } catch {}
 
       // Trae/Windsurf: proxy OAuth (browser mode) — handled by dedicated flow.
       // Paste-token mode is handled by handleManualSubmit (no /authorize call).
@@ -370,9 +375,11 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
         redirectUri = `http://localhost:${appPort}/callback`;
       }
 
-      // Build authorize URL first to get codeVerifier/state for codex server-side mode
       const authorizeUrl = new URL(`/api/oauth/${provider}/authorize`, window.location.origin);
       authorizeUrl.searchParams.set("redirect_uri", redirectUri);
+      if (reconnectConnectionId) {
+        authorizeUrl.searchParams.set("reconnect_connection_id", reconnectConnectionId);
+      }
       if (oauthMeta) {
         Object.entries(oauthMeta).forEach(([k, v]) => { if (v) authorizeUrl.searchParams.set(k, v); });
       }
@@ -578,9 +585,9 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
     if (!authData) return;
     callbackProcessedRef.current = false; // Reset when authData changes
 
-    // Handler for callback data - only process once
     const handleCallback = async (data) => {
-      if (callbackProcessedRef.current) return; // Already processed
+      if (callbackProcessedRef.current) return;
+      if (!authData?.state || !data?.state || data.state !== authData.state) return;
 
       const { code, token, state, error: callbackError, errorDescription } = data;
 
@@ -597,20 +604,20 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       }
     };
 
-    // Method 1: postMessage from popup
     const handleMessage = (event) => {
-      // Allow messages from same origin or localhost (any port)
-      const isLocalhost = event.origin.includes("localhost") || event.origin.includes("127.0.0.1");
-      const isSameOrigin = event.origin === window.location.origin;
-      if (!isLocalhost && !isSameOrigin) return;
-      
+      let isLoopback = false;
+      try {
+        const u = new URL(event.origin);
+        isLoopback = (u.protocol === "http:" || u.protocol === "https:") && (u.hostname === "localhost" || u.hostname === "127.0.0.1");
+      } catch {}
+      if (event.origin !== window.location.origin && !isLoopback) return;
+
       if (event.data?.type === "oauth_callback") {
         handleCallback(event.data.data);
       }
     };
     window.addEventListener("message", handleMessage);
 
-    // Method 2: BroadcastChannel
     let channel;
     try {
       channel = new BroadcastChannel("oauth_callback");
@@ -619,11 +626,11 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       console.log("BroadcastChannel not supported");
     }
 
-    // Method 3: localStorage event
     const handleStorage = (event) => {
       if (event.key === "oauth_callback" && event.newValue) {
         try {
           const data = JSON.parse(event.newValue);
+          if (!authData?.state || !data?.state || data.state !== authData.state) return;
           handleCallback(data);
           localStorage.removeItem("oauth_callback");
         } catch (e) {
@@ -633,19 +640,18 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
     };
     window.addEventListener("storage", handleStorage);
 
-    // Also check localStorage on mount (in case callback already happened)
     try {
       const stored = localStorage.getItem("oauth_callback");
       if (stored) {
         const data = JSON.parse(stored);
-        if (data.timestamp && Date.now() - data.timestamp < 30000) {
+        if (data.timestamp && Date.now() - data.timestamp < 30000 && authData?.state && data?.state && data.state === authData.state) {
           handleCallback(data);
+          localStorage.removeItem("oauth_callback");
+        } else if (!data.timestamp || Date.now() - data.timestamp >= 30000) {
+          localStorage.removeItem("oauth_callback");
         }
-        localStorage.removeItem("oauth_callback");
       }
-    } catch {
-      // localStorage may be unavailable or data may be malformed - ignore silently
-    }
+    } catch {}
 
     return () => {
       window.removeEventListener("message", handleMessage);
@@ -711,7 +717,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       }
 
       if (provider === "kimchi" && input && !input.includes("://") && !input.includes("?")) {
-        await exchangeTokens(input, null);
+        await exchangeTokens(input, authData?.state || null);
         return;
       }
 
@@ -754,7 +760,9 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
   const isXaiProvider = provider === "xai";
   const isKimchiProvider = provider === "kimchi";
   const deviceLoginUrl = deviceData?.verification_uri_complete || deviceData?.verification_uri || "";
-  const modalTitle = isXaiProvider ? "Connect Grok Build OAuth" : `Connect ${providerInfo.name}`;
+  const modalTitle = reconnectConnectionId
+    ? `Reconnect ${providerInfo.name}`
+    : isXaiProvider ? "Connect Grok Build OAuth" : `Connect ${providerInfo.name}`;
   const manualPlaceholder = isXaiProvider
     ? "http://127.0.0.1:56121/callback?code=... or copied code"
     : isKimchiProvider
@@ -1010,4 +1018,5 @@ OAuthModal.propTypes = {
     startUrl: PropTypes.string,
     region: PropTypes.string,
   }),
+  reconnectConnectionId: PropTypes.string,
 };

@@ -135,26 +135,86 @@ function downscaleImageBufferWithFfmpeg(inputBuffer, inputFormat, { maxEdge = 12
   });
 }
 
-export async function downscaleAntigravityInlineMedia(transformedBody, targetBytes = DEFAULT_ANTIGRAVITY_COMPACT_BYTES, signal = null) {
-  const contents = transformedBody?.request?.contents;
-  if (!Array.isArray(contents) || contents.length === 0 || signal?.aborted) return false;
+function collectMediaRefsFromPart(part, refs) {
+  if (!part || typeof part !== "object") return;
+  const inline = part.inlineData;
+  if (inline && typeof inline.data === "string" && inline.data.length >= 40000 && inline.data.length <= MAX_SINGLE_IMAGE_B64_CHARS) {
+    const mimeKey = inline.mime_type !== undefined ? "mime_type" : "mimeType";
+    const mime = String(inline[mimeKey] || "").toLowerCase();
+    if (ALLOWED_DOWNSCALE_MIMES.has(mime)) {
+      refs.push({
+        b64Len: inline.data.length,
+        getB64: () => inline.data,
+        applyWebp: (nextB64) => {
+          inline.data = nextB64;
+          inline[mimeKey] = "image/webp";
+        },
+      });
+    }
+    return;
+  }
+  if ((part.type === "image" || part.type === "input_image") && part.source?.type === "base64" && typeof part.source.data === "string" && part.source.data.length >= 40000 && part.source.data.length <= MAX_SINGLE_IMAGE_B64_CHARS) {
+    const mime = String(part.source.media_type || "").toLowerCase();
+    if (ALLOWED_DOWNSCALE_MIMES.has(mime)) {
+      refs.push({
+        b64Len: part.source.data.length,
+        getB64: () => part.source.data,
+        applyWebp: (nextB64) => {
+          part.source.data = nextB64;
+          part.source.media_type = "image/webp";
+        },
+      });
+    }
+    return;
+  }
+  const urlVal = part.type === "image_url" ? part.image_url?.url : (part.type === "input_image" ? part.image_url : null);
+  if (typeof urlVal === "string" && urlVal.length >= 40000 && urlVal.length <= MAX_SINGLE_IMAGE_B64_CHARS + 64) {
+    const match = urlVal.match(/^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/=\s]+)$/i);
+    if (match && ALLOWED_DOWNSCALE_MIMES.has(match[1].toLowerCase())) {
+      refs.push({
+        b64Len: match[2].length,
+        getB64: () => match[2],
+        applyWebp: (nextB64) => {
+          const nextUrl = `data:image/webp;base64,${nextB64}`;
+          if (part.type === "image_url") part.image_url.url = nextUrl;
+          else part.image_url = nextUrl;
+        },
+      });
+    }
+  }
+}
+
+export async function downscalePayloadInlineMedia(body, targetBytes = DEFAULT_ANTIGRAVITY_COMPACT_BYTES, signal = null, options = {}) {
+  if (!body || typeof body !== "object" || signal?.aborted) return false;
+  const maxEdge = Number.isFinite(options.maxEdge) && options.maxEdge > 0 ? options.maxEdge : 1280;
+  const quality = Number.isFinite(options.quality) && options.quality > 0 ? options.quality : 65;
 
   const mediaRefs = [];
-  for (const turn of contents) {
-    if (!Array.isArray(turn?.parts)) continue;
-    for (const part of turn.parts) {
-      const inline = part?.inlineData;
-      if (!inline || typeof inline.data !== "string" || inline.data.length < 40000 || inline.data.length > MAX_SINGLE_IMAGE_B64_CHARS) continue;
-      const mimeKey = inline.mime_type !== undefined ? "mime_type" : "mimeType";
-      const mime = String(inline[mimeKey] || "").toLowerCase();
-      if (!ALLOWED_DOWNSCALE_MIMES.has(mime)) continue;
-      mediaRefs.push({ inline, mimeKey, b64Len: inline.data.length });
+  const geminiLists = [body.request?.contents, body.contents];
+  for (const contents of geminiLists) {
+    if (!Array.isArray(contents)) continue;
+    for (const turn of contents) {
+      if (!Array.isArray(turn?.parts)) continue;
+      for (const part of turn.parts) collectMediaRefsFromPart(part, mediaRefs);
+    }
+  }
+  const msgLists = [body.messages, body.input];
+  for (const msgs of msgLists) {
+    if (!Array.isArray(msgs)) continue;
+    for (const msg of msgs) {
+      if (!Array.isArray(msg?.content)) continue;
+      for (const block of msg.content) {
+        collectMediaRefsFromPart(block, mediaRefs);
+        if (block?.type === "tool_result" && Array.isArray(block.content)) {
+          for (const sub of block.content) collectMediaRefsFromPart(sub, mediaRefs);
+        }
+      }
     }
   }
   if (mediaRefs.length === 0) return false;
 
   mediaRefs.sort((a, b) => b.b64Len - a.b64Len);
-  let currentBytes = Buffer.byteLength(JSON.stringify(transformedBody));
+  let currentBytes = Buffer.byteLength(JSON.stringify(body));
   const deadline = Date.now() + FFMPEG_TOTAL_BUDGET_MS;
   let mutated = false;
   let processed = 0;
@@ -163,7 +223,8 @@ export async function downscaleAntigravityInlineMedia(transformedBody, targetByt
     if (signal?.aborted || processed >= MAX_DOWNSCALE_IMAGES_PER_REQUEST || currentBytes <= targetBytes) break;
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 300) break;
-    const rawBuf = Buffer.from(ref.inline.data, "base64");
+    const b64Str = ref.getB64();
+    const rawBuf = Buffer.from(b64Str, "base64");
     if (rawBuf.length === 0 || rawBuf.length > MAX_SINGLE_IMAGE_DECODE_BYTES) continue;
     const header = inspectImageHeader(rawBuf);
     if (!header || !FFMPEG_INPUT_DEMUXER[header.format]) continue;
@@ -174,16 +235,15 @@ export async function downscaleAntigravityInlineMedia(transformedBody, targetByt
     let shrunk = null;
     try {
       const stepTimeout = Math.min(FFMPEG_DOWNSCALE_TIMEOUT_MS, Math.max(500, deadline - Date.now()));
-      shrunk = await downscaleImageBufferWithFfmpeg(rawBuf, header.format, { timeoutMs: stepTimeout, signal });
+      shrunk = await downscaleImageBufferWithFfmpeg(rawBuf, header.format, { maxEdge, quality, timeoutMs: stepTimeout, signal });
     } finally {
       releaseSlot();
     }
     if (!shrunk) continue;
     const nextB64 = shrunk.toString("base64");
-    if (nextB64.length < ref.inline.data.length) {
-      currentBytes -= ref.inline.data.length - nextB64.length;
-      ref.inline.data = nextB64;
-      ref.inline[ref.mimeKey] = "image/webp";
+    if (nextB64.length < b64Str.length) {
+      currentBytes -= b64Str.length - nextB64.length;
+      ref.applyWebp(nextB64);
       mutated = true;
     }
   }
@@ -191,7 +251,11 @@ export async function downscaleAntigravityInlineMedia(transformedBody, targetByt
   return mutated;
 }
 
-export function compactAntigravityBodyToLimit(transformedBody, maxBytes) {
+export async function downscaleAntigravityInlineMedia(transformedBody, targetBytes = DEFAULT_ANTIGRAVITY_COMPACT_BYTES, signal = null, options = {}) {
+  return downscalePayloadInlineMedia(transformedBody, targetBytes, signal, options);
+}
+
+export function compactAntigravityBodyToLimit(transformedBody, maxBytes, { includeRecentMedia = false } = {}) {
   const contents = transformedBody?.request?.contents;
   if (!Array.isArray(contents) || contents.length === 0) return false;
 
@@ -204,7 +268,8 @@ export function compactAntigravityBodyToLimit(transformedBody, maxBytes) {
       const part = parts[j];
       if (!part || typeof part !== "object") continue;
       if (part.inlineData) {
-        parts[j] = { text: "[omitted historical media]" };
+        const mime = part.inlineData.mime_type || part.inlineData.mimeType || "media";
+        parts[j] = { text: `[omitted historical ${mime}]` };
         mutated = true;
       } else if (typeof part.text === "string" && part.text.length > 4000) {
         part.text = truncatePartString(part.text);
@@ -257,8 +322,17 @@ export function compactAntigravityBodyToLimit(transformedBody, maxBytes) {
   for (let i = Math.max(0, contents.length - 2); i < contents.length; i++) {
     const parts = contents[i]?.parts;
     if (!Array.isArray(parts)) continue;
-    for (const part of parts) {
-      if (!part?.functionResponse?.response) continue;
+    for (let j = 0; j < parts.length; j++) {
+      const part = parts[j];
+      if (!part || typeof part !== "object") continue;
+      if (includeRecentMedia && part.inlineData && (i < contents.length - 1 || parts.length > 1)) {
+        const mime = part.inlineData.mime_type || part.inlineData.mimeType || "media";
+        parts[j] = { text: `[omitted oversized ${mime}]` };
+        mutated = true;
+        if (Buffer.byteLength(JSON.stringify(transformedBody)) <= maxBytes) return mutated;
+        continue;
+      }
+      if (!part.functionResponse?.response) continue;
       if (typeof part.functionResponse.response === "string" && part.functionResponse.response.length > 8000) {
         part.functionResponse.response = truncatePartString(part.functionResponse.response, 8000, 5000, 2000);
         mutated = true;
@@ -408,6 +482,11 @@ export class BaseExecutor {
 
       if (!retryAttemptsByUrl[urlIndex]) retryAttemptsByUrl[urlIndex] = 0;
 
+      if (this.beforeUpstreamFetch) {
+        const local = await this.beforeUpstreamFetch(transformedBody, { model, body, stream, credentials, url });
+        if (local) return { response: local, url, headers, transformedBody };
+      }
+
       const connectCtrl = new AbortController();
       const defaultTimeoutMs = Math.max(resolveUpstreamHeadersTimeoutMs(), resolveUpstreamConnectTimeoutMs() + 5000);
       const timeoutMs = this.config?.timeoutMs || defaultTimeoutMs;
@@ -420,11 +499,19 @@ export class BaseExecutor {
         const maxAntigravityBytes = Number.isFinite(parsedMaxBytes) && parsedMaxBytes > 0 ? parsedMaxBytes : DEFAULT_ANTIGRAVITY_MAX_BYTES;
         const compactTriggerBytes = Math.min(DEFAULT_ANTIGRAVITY_COMPACT_BYTES, maxAntigravityBytes);
         if ((this.provider === "antigravity" || this.provider === "agy") && transformedBody?.requestType !== "image_gen" && Buffer.byteLength(bodyStr) > compactTriggerBytes) {
-          compactAntigravityBodyToLimit(transformedBody, compactTriggerBytes);
-          bodyStr = JSON.stringify(transformedBody);
+          const mediaShrunk = await downscaleAntigravityInlineMedia(transformedBody, compactTriggerBytes, signal);
+          if (mediaShrunk) bodyStr = JSON.stringify(transformedBody);
           if (Buffer.byteLength(bodyStr) > compactTriggerBytes) {
-            const mediaShrunk = await downscaleAntigravityInlineMedia(transformedBody, compactTriggerBytes, signal);
-            if (mediaShrunk) bodyStr = JSON.stringify(transformedBody);
+            if (compactAntigravityBodyToLimit(transformedBody, compactTriggerBytes)) {
+              bodyStr = JSON.stringify(transformedBody);
+            }
+          }
+          if (Buffer.byteLength(bodyStr) > maxAntigravityBytes) {
+            const aggressiveShrunk = await downscaleAntigravityInlineMedia(transformedBody, compactTriggerBytes, signal, { maxEdge: 640, quality: 40 });
+            if (aggressiveShrunk) bodyStr = JSON.stringify(transformedBody);
+            if (Buffer.byteLength(bodyStr) > maxAntigravityBytes && compactAntigravityBodyToLimit(transformedBody, maxAntigravityBytes, { includeRecentMedia: true })) {
+              bodyStr = JSON.stringify(transformedBody);
+            }
           }
           signal?.throwIfAborted();
           const finalBytes = Buffer.byteLength(bodyStr);
@@ -473,14 +560,18 @@ export class BaseExecutor {
           return { response, url, headers, transformedBody, upstreamTtfbMs };
         }
 
-        if (await tryRetry(urlIndex, response.status, `status ${response.status}`, response)) {
+        const retryAllowed = this.beforeUpstreamRetry
+          ? await this.beforeUpstreamRetry(response, { model, body, credentials, urlIndex, transformedBody })
+          : true;
+
+        if (retryAllowed && await tryRetry(urlIndex, response.status, `status ${response.status}`, response)) {
           // A 502 from an edge is typically a poisoned keep-alive socket — retry fresh.
           if (response.status === HTTP_STATUS.BAD_GATEWAY) forceFreshSocketByUrl[urlIndex] = true;
           urlIndex--;
           continue;
         }
 
-        if (this.shouldRetry(response.status, urlIndex)) {
+        if (retryAllowed && this.shouldRetry(response.status, urlIndex)) {
           log?.debug?.("RETRY", `${response.status} on ${url}, trying fallback ${urlIndex + 1}`);
           lastStatus = response.status;
           await response.body?.cancel?.().catch(() => {});

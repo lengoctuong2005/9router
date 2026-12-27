@@ -580,6 +580,8 @@ export const PATTERN_CAPABILITIES = [
   { pattern: "*gemini-4-hydrogen*", caps: { vision: true, pdf: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536, longDecode: true } },
   // Gemini 4 (Carbon/Argon): no "minimal" tier (400) and no thinkingBudget — LOW/MEDIUM/HIGH only, cannot disable.
   { pattern: "*gemini-4*",      caps: { vision: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536 } },
+  { pattern: "*gemini-pro-orchestrator*", caps: { vision: true, pdf: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536 } },
+  { pattern: "*gemini-decision-1*", caps: { vision: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536 } },
   { pattern: "*gemini-3.8*",    caps: { vision: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536 } },
   { pattern: "*gemini-3.7*",    caps: { vision: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536 } },
   { pattern: "*gemini-3*pro*",  caps: { vision: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65535 } },
@@ -942,5 +944,6 @@ export function getCapabilitiesForModel(provider, model) {
 
 // Gemini 4 (Hydrogen/Carbon/Argon/Neon) drops sampling params and requires functionResponse-last merged user turns.
 export function isGemini4Model(model) {
-  return /(?:^|\/)(?:gemini-(?:4|helium)(?:$|[-.])|gemini-pro-orchestrator(?:$|-))/i.test(String(model || ""));
+  const normalized = String(model || "").replace(/\([^()]+\)\s*$/, "");
+  return /(?:^|\/)(?:gemini-(?:4|helium)(?:$|[-.])|gemini-pro-orchestrator(?:$|-)|gemini-decision-1(?:$|[-.]))/i.test(normalized);
 }

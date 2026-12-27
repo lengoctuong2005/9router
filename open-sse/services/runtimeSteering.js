@@ -6,6 +6,11 @@ const MAX_SESSIONS = 1000;
 const MAX_PENDING_DIRECTIVES = 8;
 const MAX_DIRECTIVE_CHARS = 2000;
 const DEFAULT_TTL_MS = 15 * 60_000;
+const MAX_THRASH_WINDOW = 10;
+const THRASH_REPEAT_THRESHOLD = 3;
+const THRASH_ABORT_THRESHOLD = 5;
+const REASONING_SPIN_TOKENS = 4000;
+const REASONING_ABORT_TOKENS = 8000;
 
 function getStore() {
   if (!globalThis._9routerRuntimeSteering) {
@@ -37,7 +42,7 @@ function getOrCreateSession(sessionId) {
       store.delete(oldestKey);
     }
   }
-  entry = { chunks: [], tokens: 0, updatedAt: 0, directives: [] };
+  entry = { chunks: [], tokens: 0, updatedAt: 0, directives: [], thrash: { editTargets: [], errorSigs: [] } };
   store.set(sessionId, entry);
   return entry;
 }
@@ -181,6 +186,83 @@ export function formatOperatorSteeringBlock(directives) {
   }
   if (lines.length === 0) return "";
   return `<operator_steering>\n${lines.join("\n")}\n</operator_steering>`;
+}
+
+export function computeThrashIndex(
+  sessionId,
+  { editTarget = "", errorSig = "", reasoningTokens = 0, toolCallsCount = 0 } = {}
+) {
+  const sid = normalizeSessionId(sessionId);
+  const target = typeof editTarget === "string" ? editTarget.trim() : "";
+  const rawSig = typeof errorSig === "string" ? errorSig.trim() : "";
+  const sig = rawSig ? redactSecretText(rawSig).slice(0, 200) : "";
+  const rTokens = Number.isFinite(Number(reasoningTokens)) ? Math.max(0, Number(reasoningTokens)) : 0;
+  const tCalls = Number.isFinite(Number(toolCallsCount)) ? Math.max(0, Number(toolCallsCount)) : 0;
+
+  let editCount = 0;
+  let errorCount = 0;
+
+  if (sid) {
+    const entry = getOrCreateSession(sid);
+    if (!entry.thrash) {
+      entry.thrash = { editTargets: [], errorSigs: [] };
+    }
+    if (target) {
+      entry.thrash.editTargets.push(target);
+      if (entry.thrash.editTargets.length > MAX_THRASH_WINDOW) {
+        entry.thrash.editTargets.shift();
+      }
+      for (const t of entry.thrash.editTargets) {
+        if (t === target) editCount += 1;
+      }
+    }
+    if (sig) {
+      entry.thrash.errorSigs.push(sig);
+      if (entry.thrash.errorSigs.length > MAX_THRASH_WINDOW) {
+        entry.thrash.errorSigs.shift();
+      }
+      for (const s of entry.thrash.errorSigs) {
+        if (s === sig) errorCount += 1;
+      }
+    }
+  }
+
+  const editThrash = editCount >= THRASH_REPEAT_THRESHOLD;
+  const errorThrash = errorCount >= THRASH_REPEAT_THRESHOLD;
+  const reasoningSpin = rTokens >= REASONING_SPIN_TOKENS && tCalls === 0;
+
+  const editScore = editCount >= 2 ? Math.min(1, 0.35 + (editCount - 2) * 0.35) : 0;
+  const errorScore = errorCount >= 1 ? Math.min(1, 0.2 + (errorCount - 1) * 0.25) : 0;
+  const reasoningScore = tCalls === 0 && rTokens > 0
+    ? (reasoningSpin
+      ? Math.min(1, 0.75 + ((rTokens - REASONING_SPIN_TOKENS) / REASONING_SPIN_TOKENS) * 0.25)
+      : Math.min(0.5, (rTokens / REASONING_SPIN_TOKENS) * 0.5))
+    : 0;
+
+  const score = Math.min(1, Number((editScore + errorScore + reasoningScore).toFixed(4)));
+  const thrashing = editThrash || errorThrash || reasoningSpin;
+
+  if (!thrashing) {
+    return { score, thrashing: false, reason: null, recommendedAction: null };
+  }
+
+  const reasons = [];
+  if (editThrash) reasons.push(`repeated_edit_target:${target}(${editCount})`);
+  if (errorThrash) reasons.push(`repeated_error_sig(${errorCount})`);
+  if (reasoningSpin) reasons.push(`reasoning_spin(${rTokens})`);
+
+  const severe =
+    reasons.length >= 2 ||
+    editCount >= THRASH_ABORT_THRESHOLD ||
+    errorCount >= THRASH_ABORT_THRESHOLD ||
+    (reasoningSpin && rTokens >= REASONING_ABORT_TOKENS);
+
+  return {
+    score,
+    thrashing: true,
+    reason: reasons.join("; "),
+    recommendedAction: severe ? "abort" : "escalate",
+  };
 }
 
 export function clearSteeringSession(sessionId) {

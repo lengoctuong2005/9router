@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import { scanContextFileSecurity } from "@/lib/knowledge/hygieneScanner";
 import { scanPromptHierarchyRisk } from "@/lib/security/taintGuard";
 
@@ -11,18 +12,22 @@ export const ALLOWED_DISPOSITIONS = new Set([
   "excluded-leaked-system-prompts",
 ]);
 
-const DISPOSITIONS_PATH = new URL("./catalog-data/source-dispositions.json", import.meta.url);
-const IMPORTED_PROMPTS_PATH = new URL("./catalog-data/imported-prompts.json", import.meta.url);
-
-function readJsonFile(fileUrl, fallback) {
-  try {
-    return JSON.parse(fs.readFileSync(fileUrl, "utf8"));
-  } catch {
-    return fallback;
+function readCatalogJson(filename, fallback) {
+  const candidates = [
+    new URL(`./catalog-data/${filename}`, import.meta.url),
+    path.join(process.cwd(), "src", "lib", "prompts", "catalog-data", filename),
+    path.join(process.cwd(), "..", "src", "lib", "prompts", "catalog-data", filename),
+  ];
+  for (const candidate of candidates) {
+    try {
+      return JSON.parse(fs.readFileSync(candidate, "utf8"));
+    } catch {
+    }
   }
+  return fallback;
 }
 
-const dispositionDoc = readJsonFile(DISPOSITIONS_PATH, {
+const dispositionDoc = readCatalogJson("source-dispositions.json", {
   schemaVersion: 1,
   corpusComplete: false,
   networkVerified: false,
@@ -113,7 +118,7 @@ export function buildImportedCatalogEntries(rawEntries, existingIds = new Set())
 }
 
 export const IMPORTED_CATALOG_PROMPTS = buildImportedCatalogEntries(
-  readJsonFile(IMPORTED_PROMPTS_PATH, [])
+  readCatalogJson("imported-prompts.json", [])
 );
 
 export function listSourceDispositions({ disposition, reuseAllowed, sourceId } = {}) {

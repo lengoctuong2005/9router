@@ -387,18 +387,43 @@ function injectResponsesTail(body, prompt) {
 
 function injectGeminiTail(body, prompt) {
   try {
+    let hasRequestEnvelope = false;
     let target = body;
     try {
-      if (body.request && typeof body.request === "object") target = body.request;
+      if (body.request && typeof body.request === "object") {
+        hasRequestEnvelope = true;
+        target = body.request;
+      }
     } catch (_) {}
     if (Array.isArray(target.contents)) {
       const already = target.contents.some(
         (c) => Array.isArray(c?.parts) && c.parts.some((p) => p && p.text === prompt)
       );
       if (already) return;
-      try {
-        target.contents.push({ role: "user", parts: [{ text: prompt }] });
-      } catch (_) {}
+      const nextContents = target.contents.slice();
+      const lastIdx = nextContents.length - 1;
+      const last = lastIdx >= 0 ? nextContents[lastIdx] : null;
+      if (last && last.role === "user" && Array.isArray(last.parts)) {
+        const firstFnRespIdx = last.parts.findIndex((p) => p && p.functionResponse);
+        if (firstFnRespIdx >= 0) {
+          const nextParts = last.parts.slice();
+          nextParts.splice(firstFnRespIdx, 0, { text: prompt });
+          nextContents[lastIdx] = { ...last, parts: nextParts };
+        } else {
+          nextContents.push({ role: "user", parts: [{ text: prompt }] });
+        }
+      } else {
+        nextContents.push({ role: "user", parts: [{ text: prompt }] });
+      }
+      if (hasRequestEnvelope) {
+        try {
+          body.request = { ...target, contents: nextContents };
+        } catch (_) {}
+      } else {
+        try {
+          body.contents = nextContents;
+        } catch (_) {}
+      }
       return;
     }
     injectGeminiSystem(body, prompt);

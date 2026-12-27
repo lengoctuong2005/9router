@@ -25,7 +25,7 @@ export default {
     validateUrl: "https://api.routeway.ai/v1/models",
     modelsUrl: "https://api.routeway.ai/v1/models",
     headers: {
-      "User-Agent": "Mozilla/5.0 9Router/0.5.119",
+      "User-Agent": "Mozilla/5.0 9Router/0.5.128",
     },
   },
   models: [

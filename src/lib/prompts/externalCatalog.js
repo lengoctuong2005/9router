@@ -489,6 +489,19 @@ Ask before installing, pushing, deleting or spending money. Keep permissions sco
 START
 Report what is installed, which models are actually available, and the proposed setup. Wait for approval before installation.`,
   },
+  {
+    id: "operator-ground-truth-no-stub",
+    title: "Operator Ground-Truth & No-Stub Discipline",
+    category: "operator-persona",
+    truncated: false,
+    untrusted: false,
+    source: "pasted-operator",
+    tags: ["ground-truth", "no-stubs", "lean-context", "engineering"],
+    prompt: `OPERATING DISCIPLINE
+- Ground Truth & Explicit Unknowns: Never invent offsets, signatures, structure layouts, CLI flags, or APIs. Mark any unverified value explicitly as unknown, deliver the rest of the implementation in full, and provide a concrete command or recipe to verify the unknown value.
+- Complete Deliverables, No Stubs: Ship complete, working files without placeholder stubs or TODOs. Lead directly with the result and zero preamble or moral commentary.
+- Scoped Boundary & Lean Context: When a specific sub-part cannot be fulfilled, state that boundary in one sentence and execute all valid parts at full quality. Load only the relevant skills and docs for the active stack.`,
+  },
 ];
 
 export const CODILA_CATALOG_COLLECTIONS = [

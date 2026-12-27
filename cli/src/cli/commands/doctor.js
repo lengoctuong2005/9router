@@ -4,6 +4,7 @@ const os = require("os");
 const net = require("net");
 const http = require("http");
 const crypto = require("crypto");
+const { pathToFileURL } = require("url");
 
 const SQLITE_MAGIC = "SQLite format 3\0";
 const DEFAULT_PORT = 20128;
@@ -918,23 +919,76 @@ function checkRustHooks(ctx) {
   };
 }
 
-function checkRuntimeBloat(ctx) {
+async function readDeadWeightStages(ctx) {
+  const byStage = new Map();
+  const cacheRoiCandidates = [
+    path.resolve(__dirname, "../../../../open-sse/rtk/cacheRoi.js"),
+    path.resolve(__dirname, "../../../app/open-sse/rtk/cacheRoi.js"),
+  ];
+  for (const candidate of cacheRoiCandidates) {
+    if (!fs.existsSync(candidate)) continue;
+    try {
+      const mod = await import(pathToFileURL(candidate).href);
+      if (typeof mod?.evaluateDeadWeightStages === "function") {
+        const evaluated = mod.evaluateDeadWeightStages();
+        if (Array.isArray(evaluated)) {
+          for (const item of evaluated) {
+            if (item && item.stage && item.deadWeight !== false) {
+              byStage.set(item.stage, item);
+            }
+          }
+        }
+      }
+      break;
+    } catch {}
+  }
+  const jsonPath = path.join(ctx.dataDir, "DEAD_WEIGHT.json");
+  try {
+    const st = fs.lstatSync(jsonPath);
+    if (!st.isSymbolicLink() && st.isFile()) {
+      const parsed = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
+      const rawList = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.deadWeightStages)
+          ? parsed.deadWeightStages
+          : Array.isArray(parsed?.stages)
+            ? parsed.stages
+            : [];
+      for (const item of rawList) {
+        if (typeof item === "string" && item.trim()) {
+          byStage.set(item, { stage: item, deadWeight: true });
+        } else if (item && typeof item === "object" && item.stage) {
+          if (item.deadWeight === false) byStage.delete(item.stage);
+          else byStage.set(item.stage, { ...item, deadWeight: true });
+        }
+      }
+    }
+  } catch {}
+  return Array.from(byStage.values());
+}
+
+async function checkRuntimeBloat(ctx) {
   const logsDir = path.join(ctx.dataDir, "logs");
   const runtimeDir = path.join(ctx.dataDir, "runtime");
   const logsBytes = dirSizeBytes(logsDir);
   const runtimeBytes = dirSizeBytes(runtimeDir);
   const totalBytes = logsBytes + runtimeBytes;
   const deadWeightFlag = fs.existsSync(path.join(ctx.dataDir, "DEAD_WEIGHT"));
+  const deadWeightStages = await readDeadWeightStages(ctx);
 
-  const status = totalBytes > BLOAT_WARN_BYTES || deadWeightFlag ? "warn" : "pass";
-  const summary = `logs ${formatBytes(logsBytes)}, runtime ${formatBytes(runtimeBytes)}`;
+  const status =
+    totalBytes > BLOAT_WARN_BYTES || deadWeightFlag || deadWeightStages.length > 0 ? "warn" : "pass";
+  const summary =
+    deadWeightStages.length > 0
+      ? `logs ${formatBytes(logsBytes)}, runtime ${formatBytes(runtimeBytes)}, ${deadWeightStages.length} dead-weight stage(s)`
+      : `logs ${formatBytes(logsBytes)}, runtime ${formatBytes(runtimeBytes)}`;
 
   return {
     id: "runtime_bloat",
     name: "Runtime Bloat",
     status,
     summary,
-    details: { logsBytes, runtimeBytes, totalBytes, deadWeightFlag },
+    details: { logsBytes, runtimeBytes, totalBytes, deadWeightFlag, deadWeightStages },
     fixable: false,
   };
 }
@@ -1143,7 +1197,7 @@ async function collectChecks(ctx) {
     await checkIpcTopology(ctx),
     checkCliConfigDrift(ctx),
     checkRustHooks(ctx),
-    checkRuntimeBloat(ctx),
+    await checkRuntimeBloat(ctx),
   ];
 }
 

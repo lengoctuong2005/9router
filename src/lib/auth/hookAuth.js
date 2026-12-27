@@ -22,9 +22,16 @@ function isLoopbackIp(rawIp) {
   return LOOPBACK_IPS.has(ip);
 }
 
+function getExpectedServerPort() {
+  const rawPort =
+    process.env.NINEROUTER_ROLE === "control" && process.env.NINEROUTER_PUBLIC_PORT
+      ? process.env.NINEROUTER_PUBLIC_PORT
+      : process.env.PORT;
+  return typeof rawPort === "string" && /^\d+$/.test(rawPort.trim()) ? rawPort.trim() : "20128";
+}
+
 function getAllowedLoopbackOrigins() {
-  const rawPort = process.env.PORT;
-  const port = typeof rawPort === "string" && /^\d+$/.test(rawPort.trim()) ? rawPort.trim() : "20128";
+  const port = getExpectedServerPort();
   return new Set([
     `http://127.0.0.1:${port}`,
     `http://localhost:${port}`,
@@ -39,8 +46,7 @@ export function isDirectLoopbackRequest(request) {
   if (!isLoopbackIp(clientIp)) return false;
 
   const host = (request.headers?.get?.("host") || "").trim().toLowerCase();
-  const rawPort = process.env.PORT;
-  const port = typeof rawPort === "string" && /^\d+$/.test(rawPort.trim()) ? rawPort.trim() : "20128";
+  const port = getExpectedServerPort();
   if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}` && host !== `[::1]:${port}`) {
     return false;
   }

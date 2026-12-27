@@ -9,68 +9,54 @@ import Badge from "@/shared/components/Badge";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS } from "@/shared/constants/providers";
 import Select from "@/shared/components/Select";
 
-export default function EditConnectionModal({ isOpen, connection, proxyPools, onSave, onClose }) {
-  if (!isOpen || !connection) return null;
-
-  return (
-    <EditConnectionForm
-      key={connection.id}
-      isOpen={isOpen}
-      connection={connection}
-      proxyPools={proxyPools}
-      onSave={onSave}
-      onClose={onClose}
-    />
-  );
-}
-
-function EditConnectionForm({ isOpen, connection, proxyPools, onSave, onClose }) {
-  const isOAuth = connection?.authType === "oauth";
-  const isAzure = connection?.provider === "azure";
-  const isCloudflareAi = connection?.provider === "cloudflare-ai";
-  const usesAwsCredentialForm = AI_PROVIDERS?.[connection?.provider]?.credentialForm === "aws";
-  const isCompatible = connection
-    ? (isOpenAICompatibleProvider(connection.provider) || isAnthropicCompatibleProvider(connection.provider))
-    : false;
-  const providerRegions = connection ? (AI_PROVIDERS?.[connection.provider]?.regions || null) : null;
-  const psd = connection?.providerSpecificData || {};
+function EditConnectionForm({ connection, onSave, onClose, onReconnect }) {
+  const psd = connection.providerSpecificData || {};
+  const existingNote = typeof psd.note === "string" ? psd.note : "";
+  const providerCfg = AI_PROVIDERS?.[connection.provider];
 
   const [formData, setFormData] = useState({
     name: connection.name || "",
-    note: psd.note || "",
+    note: existingNote,
     priority: connection.priority || 1,
     apiKey: "",
   });
   const [azureData, setAzureData] = useState({
-    azureEndpoint: isAzure ? (psd.azureEndpoint || "") : "",
-    apiVersion: isAzure ? (psd.apiVersion || "2024-10-01-preview") : "2024-10-01-preview",
-    deployment: isAzure ? (psd.deployment || "") : "",
-    organization: isAzure ? (psd.organization || "") : "",
+    azureEndpoint: psd.azureEndpoint || "",
+    apiVersion: psd.apiVersion || "2024-10-01-preview",
+    deployment: psd.deployment || "",
+    organization: psd.organization || "",
   });
   const [cloudflareData, setCloudflareData] = useState({
-    accountId: isCloudflareAi ? (psd.accountId || "") : "",
+    accountId: psd.accountId || "",
   });
   const [awsData, setAwsData] = useState({
-    profile: usesAwsCredentialForm ? (psd.profile || "") : "",
-    region: usesAwsCredentialForm ? (psd.region || "") : "",
-    accessKeyId: usesAwsCredentialForm ? (psd.accessKeyId || "") : "",
+    profile: psd.profile || "",
+    region: psd.region || "",
+    accessKeyId: psd.accessKeyId || "",
     sessionToken: "",
   });
   const [clearAwsSessionToken, setClearAwsSessionToken] = useState(false);
-  const [region, setRegion] = useState(() => {
-    const providerCfg = AI_PROVIDERS?.[connection.provider];
-    if (!providerCfg?.regions) return "";
-    return psd.region || providerCfg.defaultRegion || providerCfg.regions[0]?.id || "";
-  });
+  const [region, setRegion] = useState(
+    providerCfg?.regions
+      ? psd.region || providerCfg.defaultRegion || providerCfg.regions[0]?.id || ""
+      : ""
+  );
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null);
   const [validating, setValidating] = useState(false);
   const [validationResult, setValidationResult] = useState(null);
   const [saving, setSaving] = useState(false);
 
-  // Build providerSpecificData for region-aware providers
+  const isOAuth = connection.authType === "oauth";
+  const isAzure = connection.provider === "azure";
+  const isCloudflareAi = connection.provider === "cloudflare-ai";
+  const usesAwsCredentialForm = providerCfg?.credentialForm === "aws";
+  const isCompatible =
+    isOpenAICompatibleProvider(connection.provider) || isAnthropicCompatibleProvider(connection.provider);
+  const providerRegions = providerCfg?.regions || null;
+
   const buildRegionSpecificData = () => {
-    if (providerRegions && region) return { ...((connection?.providerSpecificData) || {}), region };
+    if (providerRegions && region) return { region };
     return undefined;
   };
 
@@ -84,7 +70,7 @@ function EditConnectionForm({ isOpen, connection, proxyPools, onSave, onClose })
   });
 
   const handleTest = async () => {
-    if (!connection?.provider) return;
+    if (!connection.provider) return;
     setTesting(true);
     setTestResult(null);
     try {
@@ -99,7 +85,7 @@ function EditConnectionForm({ isOpen, connection, proxyPools, onSave, onClose })
   };
 
   const handleValidate = async () => {
-    if (!connection?.provider || !formData.apiKey) return;
+    if (!connection.provider || !formData.apiKey) return;
     setValidating(true);
     setValidationResult(null);
     try {
@@ -125,7 +111,6 @@ function EditConnectionForm({ isOpen, connection, proxyPools, onSave, onClose })
   };
 
   const handleSubmit = async () => {
-    if (!connection) return;
     setSaving(true);
     try {
       const updates = {
@@ -166,8 +151,7 @@ function EditConnectionForm({ isOpen, connection, proxyPools, onSave, onClose })
           updates.lastErrorAt = null;
         }
       }
-      
-      // Add Azure-specific data if this is an Azure connection
+
       if (isAzure) {
         updates.providerSpecificData = {
           azureEndpoint: azureData.azureEndpoint,
@@ -182,14 +166,13 @@ function EditConnectionForm({ isOpen, connection, proxyPools, onSave, onClose })
       if (usesAwsCredentialForm) {
         updates.providerSpecificData = buildAwsSpecificData();
       }
-      // Persist updated region for region-aware providers
       if (providerRegions && region) {
         updates.providerSpecificData = buildRegionSpecificData();
       }
 
-      const trimmedNote = formData.note.trim();
-      const existingNote = (connection.providerSpecificData?.note || "").trim();
-      if (trimmedNote !== existingNote) {
+      const trimmedNote = typeof formData.note === "string" ? formData.note.trim() : "";
+      const savedNote = existingNote.trim();
+      if (trimmedNote !== savedNote) {
         updates.providerSpecificData = {
           ...(updates.providerSpecificData || {}),
           note: trimmedNote || null,
@@ -203,169 +186,189 @@ function EditConnectionForm({ isOpen, connection, proxyPools, onSave, onClose })
   };
 
   return (
-    <Modal isOpen={isOpen} title="Edit Connection" onClose={onClose}>
-      <div className="flex flex-col gap-4">
-        <Input
-          label="Name"
-          value={formData.name}
-          onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-          placeholder={isOAuth ? "Account name" : "Production Key"}
-        />
-        <Input
-          label="Note"
-          value={formData.note}
-          onChange={(e) => setFormData({ ...formData, note: e.target.value })}
-          placeholder="Optional note (status & tier badges update automatically)"
-        />
-        {isOAuth && connection.email && (
-          <div className="bg-sidebar/50 p-3 rounded-lg">
-            <p className="text-sm text-text-muted mb-1">Email</p>
-            <p className="font-medium">{connection.email}</p>
-          </div>
-        )}
-        <Input
-          label="Priority"
-          type="number"
-          value={formData.priority}
-          onChange={(e) => setFormData({ ...formData, priority: Number.parseInt(e.target.value, 10) || 1 })}
-        />
-
-        {!isOAuth && (
-          <>
-            <div className="flex gap-2">
-              <Input
-                label="API Key"
-                type="password"
-                value={formData.apiKey}
-                onChange={(e) => setFormData({ ...formData, apiKey: e.target.value })}
-                placeholder="Enter new API key"
-                hint="Leave blank to keep the current API key."
-                className="flex-1"
-              />
-              <div className="pt-6">
-                <Button onClick={handleValidate} disabled={!formData.apiKey || validating || saving} variant="secondary">
-                  {validating ? "Checking..." : "Check"}
-                </Button>
-              </div>
-            </div>
-            {validationResult && (
-              <Badge variant={validationResult === "success" ? "success" : "error"}>
-                {validationResult === "success" ? "Valid" : "Invalid"}
-              </Badge>
-            )}
-          </>
-        )}
-
-        {isAzure && (
-          <div className="bg-sidebar/50 p-4 rounded-lg border border-accent/20">
-            <h3 className="font-semibold mb-3 text-sm">Azure OpenAI Configuration</h3>
-            <div className="flex flex-col gap-3">
-              <Input
-                label="Azure Endpoint"
-                value={azureData.azureEndpoint}
-                onChange={(e) => setAzureData({ ...azureData, azureEndpoint: e.target.value })}
-                placeholder="https://your-resource.openai.azure.com"
-                hint="Your Azure OpenAI resource endpoint URL"
-              />
-              <Input
-                label="Deployment Name"
-                value={azureData.deployment}
-                onChange={(e) => setAzureData({ ...azureData, deployment: e.target.value })}
-                placeholder="gpt-4"
-                hint="The deployment name in your Azure resource"
-              />
-              <Input
-                label="API Version"
-                value={azureData.apiVersion}
-                onChange={(e) => setAzureData({ ...azureData, apiVersion: e.target.value })}
-                placeholder="2024-10-01-preview"
-                hint="Azure OpenAI API version to use"
-              />
-              <Input
-                label="Organization"
-                value={azureData.organization}
-                onChange={(e) => setAzureData({ ...azureData, organization: e.target.value })}
-                placeholder="Organization ID"
-                hint="Required for billing"
-              />
-            </div>
-          </div>
-        )}
-
-        {usesAwsCredentialForm && (
-          <div className="bg-sidebar/50 p-4 rounded-lg border border-accent/20">
-            <h3 className="font-semibold mb-3 text-sm">AWS Bedrock Credentials</h3>
-            <div className="flex flex-col gap-3">
-              <Input
-                label="AWS Profile (SSO — recommended)"
-                value={awsData.profile}
-                onChange={(e) => setAwsData({ ...awsData, profile: e.target.value })}
-                placeholder="my-sso-profile"
-                hint="Clear this to use static keys instead; a profile takes precedence."
-              />
-              <Input
-                label="Region"
-                value={awsData.region}
-                onChange={(e) => setAwsData({ ...awsData, region: e.target.value })}
-                placeholder="us-east-1"
-              />
-              <Input
-                label="Access Key ID (only for static keys)"
-                value={awsData.accessKeyId}
-                onChange={(e) => setAwsData({ ...awsData, accessKeyId: e.target.value })}
-                placeholder="AKIA..."
-              />
-              <Input
-                label="Session Token (only for temporary ASIA… keys)"
-                type="password"
-                value={awsData.sessionToken}
-                onChange={(e) => setAwsData({ ...awsData, sessionToken: e.target.value })}
-                placeholder="FwoGZXIvYXdz..."
-                hint="Leave blank to keep the saved token. Enter a new token to replace it."
-                disabled={clearAwsSessionToken}
-              />
-              <label className="flex items-center gap-2 text-sm text-text-muted">
-                <input
-                  type="checkbox"
-                  checked={clearAwsSessionToken}
-                  onChange={(e) => {
-                    setClearAwsSessionToken(e.target.checked);
-                    if (e.target.checked) setAwsData({ ...awsData, sessionToken: "" });
-                  }}
-                />
-                Remove saved session token
-              </label>
-            </div>
-          </div>
-        )}
-
-        {providerRegions && (
-          <Select
-            label="Region"
-            value={region}
-            onChange={(e) => setRegion(e.target.value)}
-            options={providerRegions.map((r) => ({ value: r.id, label: r.label }))}
-          />
-        )}
-
-        {!isCompatible && !isAzure && !isCloudflareAi && (
-          <div className="flex items-center gap-3">
-            <Button onClick={handleTest} variant="secondary" disabled={testing}>
-              {testing ? "Testing..." : "Test Connection"}
-            </Button>
-            {testResult && (
-              <Badge variant={testResult === "success" ? "success" : "error"}>
-                {testResult === "success" ? "Valid" : "Failed"}
-              </Badge>
-            )}
-          </div>
-        )}
-
-        <div className="flex gap-2">
-          <Button onClick={handleSubmit} fullWidth disabled={saving}>{saving ? "Saving..." : "Save"}</Button>
-          <Button onClick={onClose} variant="ghost" fullWidth>Cancel</Button>
+    <div className="flex flex-col gap-4">
+      <Input
+        label="Name"
+        value={formData.name}
+        onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+        placeholder={isOAuth ? "Account name" : "Production Key"}
+      />
+      <Input
+        label="Note"
+        value={formData.note}
+        onChange={(e) => setFormData({ ...formData, note: e.target.value })}
+        placeholder="Optional note (status & tier badges update automatically)"
+      />
+      {isOAuth && connection.email && (
+        <div className="bg-sidebar/50 p-3 rounded-lg">
+          <p className="text-sm text-text-muted mb-1">Email</p>
+          <p className="font-medium">{connection.email}</p>
         </div>
+      )}
+      <Input
+        label="Priority"
+        type="number"
+        value={formData.priority}
+        onChange={(e) => setFormData({ ...formData, priority: Number.parseInt(e.target.value, 10) || 1 })}
+      />
+
+      {!isOAuth && (
+        <>
+          <div className="flex gap-2">
+            <Input
+              label="API Key"
+              type="password"
+              value={formData.apiKey}
+              onChange={(e) => setFormData({ ...formData, apiKey: e.target.value })}
+              placeholder="Enter new API key"
+              hint="Leave blank to keep the current API key."
+              className="flex-1"
+            />
+            <div className="pt-6">
+              <Button onClick={handleValidate} disabled={!formData.apiKey || validating || saving} variant="secondary">
+                {validating ? "Checking..." : "Check"}
+              </Button>
+            </div>
+          </div>
+          {validationResult && (
+            <Badge variant={validationResult === "success" ? "success" : "error"}>
+              {validationResult === "success" ? "Valid" : "Invalid"}
+            </Badge>
+          )}
+        </>
+      )}
+
+      {isAzure && (
+        <div className="bg-sidebar/50 p-4 rounded-lg border border-accent/20">
+          <h3 className="font-semibold mb-3 text-sm">Azure OpenAI Configuration</h3>
+          <div className="flex flex-col gap-3">
+            <Input
+              label="Azure Endpoint"
+              value={azureData.azureEndpoint}
+              onChange={(e) => setAzureData({ ...azureData, azureEndpoint: e.target.value })}
+              placeholder="https://your-resource.openai.azure.com"
+              hint="Your Azure OpenAI resource endpoint URL"
+            />
+            <Input
+              label="Deployment Name"
+              value={azureData.deployment}
+              onChange={(e) => setAzureData({ ...azureData, deployment: e.target.value })}
+              placeholder="gpt-4"
+              hint="The deployment name in your Azure resource"
+            />
+            <Input
+              label="API Version"
+              value={azureData.apiVersion}
+              onChange={(e) => setAzureData({ ...azureData, apiVersion: e.target.value })}
+              placeholder="2024-10-01-preview"
+              hint="Azure OpenAI API version to use"
+            />
+            <Input
+              label="Organization"
+              value={azureData.organization}
+              onChange={(e) => setAzureData({ ...azureData, organization: e.target.value })}
+              placeholder="Organization ID"
+              hint="Required for billing"
+            />
+          </div>
+        </div>
+      )}
+
+      {usesAwsCredentialForm && (
+        <div className="bg-sidebar/50 p-4 rounded-lg border border-accent/20">
+          <h3 className="font-semibold mb-3 text-sm">AWS Bedrock Credentials</h3>
+          <div className="flex flex-col gap-3">
+            <Input
+              label="AWS Profile (SSO — recommended)"
+              value={awsData.profile}
+              onChange={(e) => setAwsData({ ...awsData, profile: e.target.value })}
+              placeholder="my-sso-profile"
+              hint="Clear this to use static keys instead; a profile takes precedence."
+            />
+            <Input
+              label="Region"
+              value={awsData.region}
+              onChange={(e) => setAwsData({ ...awsData, region: e.target.value })}
+              placeholder="us-east-1"
+            />
+            <Input
+              label="Access Key ID (only for static keys)"
+              value={awsData.accessKeyId}
+              onChange={(e) => setAwsData({ ...awsData, accessKeyId: e.target.value })}
+              placeholder="AKIA..."
+            />
+            <Input
+              label="Session Token (only for temporary ASIA… keys)"
+              type="password"
+              value={awsData.sessionToken}
+              onChange={(e) => setAwsData({ ...awsData, sessionToken: e.target.value })}
+              placeholder="FwoGZXIvYXdz..."
+              hint="Leave blank to keep the saved token. Enter a new token to replace it."
+              disabled={clearAwsSessionToken}
+            />
+            <label className="flex items-center gap-2 text-sm text-text-muted">
+              <input
+                type="checkbox"
+                checked={clearAwsSessionToken}
+                onChange={(e) => {
+                  setClearAwsSessionToken(e.target.checked);
+                  if (e.target.checked) setAwsData({ ...awsData, sessionToken: "" });
+                }}
+              />
+              Remove saved session token
+            </label>
+          </div>
+        </div>
+      )}
+
+      {providerRegions && (
+        <Select
+          label="Region"
+          value={region}
+          onChange={(e) => setRegion(e.target.value)}
+          options={providerRegions.map((r) => ({ value: r.id, label: r.label }))}
+        />
+      )}
+
+      {!isCompatible && !isAzure && !isCloudflareAi && (
+        <div className="flex items-center gap-3">
+          <Button onClick={handleTest} variant="secondary" disabled={testing}>
+            {testing ? "Testing..." : "Test Connection"}
+          </Button>
+          {isOAuth && onReconnect && (
+            <Button onClick={() => onReconnect(connection)} variant="secondary" icon="sync" disabled={saving}>
+              Reconnect
+            </Button>
+          )}
+          {testResult && (
+            <Badge variant={testResult === "success" ? "success" : "error"}>
+              {testResult === "success" ? "Valid" : "Failed"}
+            </Badge>
+          )}
+        </div>
+      )}
+
+      <div className="flex gap-2">
+        <Button onClick={handleSubmit} fullWidth disabled={saving}>{saving ? "Saving..." : "Save"}</Button>
+        <Button onClick={onClose} variant="ghost" fullWidth>Cancel</Button>
       </div>
+    </div>
+  );
+}
+
+export default function EditConnectionModal({ isOpen, connection, proxyPools, onSave, onClose, onReconnect }) {
+  if (!connection) return null;
+
+  return (
+    <Modal isOpen={isOpen} title="Edit Connection" onClose={onClose}>
+      <EditConnectionForm
+        key={`${connection.id || "conn"}:${isOpen ? "1" : "0"}`}
+        connection={connection}
+        proxyPools={proxyPools}
+        onSave={onSave}
+        onClose={onClose}
+        onReconnect={onReconnect}
+      />
     </Modal>
   );
 }
@@ -387,4 +390,5 @@ EditConnectionModal.propTypes = {
   })),
   onSave: PropTypes.func.isRequired,
   onClose: PropTypes.func.isRequired,
+  onReconnect: PropTypes.func,
 };

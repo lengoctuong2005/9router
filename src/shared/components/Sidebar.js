@@ -32,6 +32,8 @@ const navItems = [
   { href: "/dashboard/agents", label: "Agent Board", icon: "groups" },
   { href: "/dashboard/prompts", label: "Prompt Vault", icon: "forum" },
   { href: "/dashboard/flight-recorder", label: "Flight Recorder", icon: "timeline" },
+  { href: "/dashboard/gen-next", label: "Gen-Next Kernel", icon: "memory" },
+  { href: "/dashboard/security-guard", label: "Security Guard", icon: "verified_user" },
   { href: "/dashboard/skills", label: "Knowledge Vault", icon: "auto_awesome_mosaic" },
   { href: "/dashboard/native-mcp", label: "MCP Tools", icon: "handyman" },
   { href: "/dashboard/native-hooks", label: "Hooks", icon: "webhook" },

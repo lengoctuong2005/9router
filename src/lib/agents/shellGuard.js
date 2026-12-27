@@ -29,6 +29,12 @@ const NETWORK_EXFIL_CMDS = new Set([
   "telnet",
 ]);
 const INLINE_PATH_ARG_RE = /(?:remove|unlink|rmtree|rmSync|rmdirSync|unlinkSync|writeFile|writeFileSync|truncate|truncateSync|open)\s*\(\s*['"]([^'"]+)['"]/g;
+const PROTECTED_DIR_SEGMENTS = new Set(["tests", "test", "__tests__"]);
+const PROTECTED_FILENAME_RE = /^(?:invariants\.md|.+\.(?:test|spec)\.[^/]+)$/i;
+const READONLY_LOCK_REASON = "Read-only test/invariant lock blocks test mutation";
+const INLINE_MUTATION_RE =
+  /\b(?:remove|unlink|rmtree|rmSync|rmdirSync|unlinkSync|rm|writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|truncate|truncateSync|rename|renameSync|replace|copyFile|copyFileSync|copyfile|copy2|chmod|chmodSync|chown|chownSync|mkdir|mkdirSync|makedirs|write_text|write_bytes|writelines|system|exec|spawn)\b|\.write\s*\(|open\s*\(\s*[^,)]+,\s*(?:mode\s*=\s*)?['"](?:[wax][bt+]?|r\+)/;
+const INLINE_QUOTED_LIT_RE = /['"`]([^'"`\n]+)['"`]/g;
 
 export function tokenizeShell(command) {
   if (typeof command !== "string" || !command.trim()) return [];
@@ -608,4 +614,289 @@ export function classifyShellCommand(command, options = {}) {
   }
 
   return findings;
+}
+
+export function isProtectedTestOrInvariantPath(targetPath) {
+  if (typeof targetPath !== "string") return false;
+  const trimmed = targetPath.trim();
+  if (!trimmed) return false;
+  const normalized = path.posix.normalize(trimmed.replace(/\\/g, "/")).replace(/\/+$/, "");
+  if (!normalized || normalized === "." || normalized === "/") return false;
+  const segments = normalized.split("/").filter(Boolean);
+  for (const seg of segments) {
+    if (PROTECTED_DIR_SEGMENTS.has(seg.toLowerCase())) {
+      return true;
+    }
+  }
+  const base = segments[segments.length - 1] || "";
+  return PROTECTED_FILENAME_RE.test(base);
+}
+
+function extractFlagValues(args, valueFlags) {
+  const out = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const val = args[i].value;
+    if (val === "--") break;
+    if (valueFlags.has(val) && i + 1 < args.length) {
+      out.push(args[i + 1].value);
+      i += 1;
+      continue;
+    }
+    for (const flag of valueFlags) {
+      if (flag.startsWith("--") && val.startsWith(`${flag}=`)) {
+        out.push(val.slice(flag.length + 1));
+      }
+    }
+  }
+  return out;
+}
+
+function findInlineScriptProtectedTarget(code, trailingArgs = []) {
+  if (!code || !INLINE_MUTATION_RE.test(code)) return null;
+  INLINE_QUOTED_LIT_RE.lastIndex = 0;
+  let match;
+  while ((match = INLINE_QUOTED_LIT_RE.exec(code)) !== null) {
+    const lit = match[1];
+    if (isProtectedTestOrInvariantPath(lit)) return lit;
+    const nestedToken = lit.split(/\s+/).find((part) => isProtectedTestOrInvariantPath(part));
+    if (nestedToken) return nestedToken;
+  }
+  for (const arg of trailingArgs) {
+    if (isProtectedTestOrInvariantPath(arg)) return arg;
+  }
+  return null;
+}
+
+function findReadOnlyTestLockViolation(command) {
+  const tokens = tokenizeShell(command);
+  if (tokens.length === 0) return null;
+  const segments = splitShellSegments(tokens);
+
+  for (const seg of segments) {
+    const words = [];
+    for (let i = 0; i < seg.length; i += 1) {
+      const tok = seg[i];
+      if (tok.type === "redir") {
+        const target = seg[i + 1];
+        if (target && target.type === "word") {
+          const val = target.value;
+          if (val !== "/dev/null" && !val.startsWith("&") && isProtectedTestOrInvariantPath(val)) {
+            return { op: "redirect_test_lock", paths: [val] };
+          }
+          i += 1;
+        }
+        continue;
+      }
+      if (tok.type === "word") {
+        words.push(tok);
+      }
+    }
+
+    const stripped = stripLeadingWrappers(words);
+    if (stripped.length === 0) continue;
+
+    const cmd = path.basename(stripped[0].value);
+    const args = stripped.slice(1);
+    const rawArgs = args.map((t) => t.value);
+
+    if (cmd === "rm" || cmd === "rmdir" || cmd === "unlink" || cmd === "shred") {
+      const hit = extractPositionalArgs(args).find(isProtectedTestOrInvariantPath);
+      if (hit) return { op: `${cmd}_test_lock`, paths: [hit] };
+      continue;
+    }
+
+    if (cmd === "mv") {
+      const mvFlags = new Set(["-t", "--target-directory"]);
+      const candidates = [...extractPositionalArgs(args, mvFlags), ...extractFlagValues(args, mvFlags)];
+      const hit = candidates.find(isProtectedTestOrInvariantPath);
+      if (hit) return { op: "mv_test_lock", paths: [hit] };
+      continue;
+    }
+
+    if (cmd === "cp" || cmd === "install" || cmd === "ln") {
+      const cpFlags = new Set(["-t", "--target-directory"]);
+      const pos = extractPositionalArgs(args, cpFlags);
+      const targets = extractFlagValues(args, cpFlags);
+      const destCandidates = [...targets, ...(pos.length >= 2 ? [pos[pos.length - 1]] : [])];
+      const hit = destCandidates.find(isProtectedTestOrInvariantPath);
+      if (hit) return { op: `${cmd}_test_lock`, paths: [hit] };
+      continue;
+    }
+
+    if (cmd === "chmod" || cmd === "chown" || cmd === "chgrp" || cmd === "tee") {
+      const hit = extractPositionalArgs(args).find(isProtectedTestOrInvariantPath);
+      if (hit) return { op: `${cmd}_test_lock`, paths: [hit] };
+      continue;
+    }
+
+    if (cmd === "touch") {
+      const touchFlags = new Set(["-d", "--date", "-r", "--reference", "-t", "--time"]);
+      const hit = extractPositionalArgs(args, touchFlags).find(isProtectedTestOrInvariantPath);
+      if (hit) return { op: "touch_test_lock", paths: [hit] };
+      continue;
+    }
+
+    if (cmd === "truncate") {
+      const truncFlags = new Set(["-s", "--size", "-r", "--reference"]);
+      const hit = extractPositionalArgs(args, truncFlags).find(isProtectedTestOrInvariantPath);
+      if (hit) return { op: "truncate_test_lock", paths: [hit] };
+      continue;
+    }
+
+    if (cmd === "dd") {
+      const ofArg = rawArgs.find((a) => a.startsWith("of=") && isProtectedTestOrInvariantPath(a.slice(3)));
+      if (ofArg) return { op: "dd_test_lock", paths: [ofArg.slice(3)] };
+      continue;
+    }
+
+    if (cmd === "find" && rawArgs.includes("-delete")) {
+      const rootPaths = [];
+      for (const t of args) {
+        if (t.value.startsWith("-") || t.value === "(" || t.value === "!") break;
+        rootPaths.push(t.value);
+      }
+      const hit = rootPaths.find(isProtectedTestOrInvariantPath);
+      if (hit) return { op: "find_delete_test_lock", paths: [hit] };
+      continue;
+    }
+
+    if (cmd === "sed") {
+      const hasInPlace = rawArgs.some(
+        (a) => a === "-i" || a.startsWith("--in-place") || (a.startsWith("-") && !a.startsWith("--") && a.includes("i"))
+      );
+      if (hasInPlace) {
+        const sedFlags = new Set(["-e", "-f", "--expression", "--file"]);
+        const hasExplicitScript = rawArgs.some(
+          (a) => sedFlags.has(a) || /^-[ef].+/.test(a) || /^--(?:expression|file)=/.test(a)
+        );
+        const pos = extractPositionalArgs(args, sedFlags);
+        const files = hasExplicitScript ? pos : pos.slice(1);
+        const hit = files.find(isProtectedTestOrInvariantPath);
+        if (hit) return { op: "sed_inplace_test_lock", paths: [hit] };
+      }
+      continue;
+    }
+
+    if (cmd === "awk" || cmd === "gawk") {
+      const hasInplace = rawArgs.some((a, idx) => a === "-iinplace" || (a === "-i" && rawArgs[idx + 1] === "inplace"));
+      if (hasInplace) {
+        const awkFlags = new Set(["-f", "-F", "-v", "-i", "--file", "--field-separator", "--assign", "--include"]);
+        const pos = extractPositionalArgs(args, awkFlags);
+        const hasScriptFile = rawArgs.some((a) => a === "-f" || a === "--file" || /^-f.+/.test(a));
+        const files = hasScriptFile ? pos : pos.slice(1);
+        const hit = files.find(isProtectedTestOrInvariantPath);
+        if (hit) return { op: "awk_inplace_test_lock", paths: [hit] };
+      }
+      continue;
+    }
+
+    if (cmd === "git") {
+      const sub = rawArgs[0];
+      const restArgs = args.slice(1);
+      if (sub === "rm" || sub === "mv") {
+        const hit = extractPositionalArgs(restArgs).find(isProtectedTestOrInvariantPath);
+        if (hit) return { op: `git_${sub}_test_lock`, paths: [hit] };
+      } else if (sub === "restore") {
+        const hit = extractPositionalArgs(restArgs, new Set(["-s", "--source"])).find(isProtectedTestOrInvariantPath);
+        if (hit) return { op: "git_restore_test_lock", paths: [hit] };
+      } else if (sub === "checkout") {
+        const dashDash = rawArgs.indexOf("--");
+        if (dashDash >= 0) {
+          const hit = rawArgs.slice(dashDash + 1).find(isProtectedTestOrInvariantPath);
+          if (hit) return { op: "git_checkout_test_lock", paths: [hit] };
+        }
+      }
+      continue;
+    }
+
+    if (SHELL_INTERPRETERS.has(cmd)) {
+      const idx = args.findIndex((t) => t.value === "-c" || t.value === "-lc" || t.value === "-ec");
+      if (idx >= 0 && args[idx + 1]) {
+        const nested = findReadOnlyTestLockViolation(args[idx + 1].value);
+        if (nested) return nested;
+      }
+      continue;
+    }
+
+    if (SCRIPT_INTERPRETERS.has(cmd)) {
+      if (cmd === "perl" || cmd === "ruby") {
+        const hasInPlace = rawArgs.some(
+          (a) => a === "-i" || a.startsWith("--in-place") || (a.startsWith("-") && !a.startsWith("--") && a.includes("i"))
+        );
+        if (hasInPlace) {
+          const hasExpr = rawArgs.some((a) => a === "-e" || a === "-E" || /^-[eE].+/.test(a));
+          const pos = extractPositionalArgs(args, new Set(["-e", "-E"]));
+          const files = hasExpr ? pos : pos.slice(1);
+          const hit = files.find(isProtectedTestOrInvariantPath);
+          if (hit) return { op: `${cmd}_inplace_test_lock`, paths: [hit] };
+        }
+      }
+
+      let code = null;
+      let codeIdx = -1;
+      for (let idx = 0; idx < args.length; idx += 1) {
+        const val = args[idx].value;
+        if (val.startsWith("--eval=")) {
+          code = val.slice("--eval=".length);
+          codeIdx = idx;
+          break;
+        }
+        if ((val === "-e" || val === "-p" || val === "--eval" || val === "-c" || (cmd === "deno" && val === "eval")) && args[idx + 1]) {
+          code = args[idx + 1].value;
+          codeIdx = idx + 1;
+          break;
+        }
+      }
+      if (code) {
+        const trailing = rawArgs.slice(codeIdx + 1);
+        const hit = findInlineScriptProtectedTarget(code, trailing);
+        if (hit) return { op: `${cmd}_inline_test_lock`, paths: [hit] };
+      }
+    }
+  }
+
+  return null;
+}
+
+export function evaluateShellCommand(command, options = {}) {
+  const findings = classifyShellCommand(command, options);
+  const taintBlocked = findings.filter((f) => f && f.verdict === "block");
+  if (taintBlocked.length > 0) {
+    return {
+      allowed: false,
+      verdict: "block",
+      requires2fa: taintBlocked.some((f) => Boolean(f.requires2fa)),
+      reason: taintBlocked.map((f) => f.reason).join("; "),
+      findings,
+    };
+  }
+
+  if (options && options.readOnlyTestLock === true) {
+    const lockHit = findReadOnlyTestLockViolation(command);
+    if (lockHit) {
+      return {
+        allowed: false,
+        verdict: "block",
+        reason: READONLY_LOCK_REASON,
+        op: lockHit.op,
+        paths: lockHit.paths,
+        findings: [
+          ...findings,
+          {
+            op: lockHit.op,
+            paths: lockHit.paths,
+            worktreeLevel: false,
+            verdict: "block",
+            reason: READONLY_LOCK_REASON,
+          },
+        ],
+      };
+    }
+  }
+
+  return {
+    allowed: true,
+    verdict: findings.length > 0 ? "warn" : "allow",
+    findings,
+  };
 }

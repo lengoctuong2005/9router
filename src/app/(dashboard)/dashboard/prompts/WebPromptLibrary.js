@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 const favoritesKey = "9router.promptLibrary.favoriteIds";
 
@@ -21,6 +21,7 @@ export default function WebPromptLibrary() {
   const [archiveError, setArchiveError] = useState("");
   const [rows, setRows] = useState(null);
   const [sources, setSources] = useState(null);
+  const sourcesLoadedRef = useRef(false);
   const [coverage, setCoverage] = useState(null);
   const [facets, setFacets] = useState({ categories: [], sources: [], totalPrompts: 0 });
   const [selected, setSelected] = useState("");
@@ -54,7 +55,7 @@ export default function WebPromptLibrary() {
     if (!open) return;
     const controller = new AbortController();
     const params = new URLSearchParams({
-      view: sources === null ? "all" : "prompts",
+      view: sourcesLoadedRef.current ? "prompts" : "all",
       q: query,
       limit: "200",
     });
@@ -71,7 +72,10 @@ export default function WebPromptLibrary() {
         if (!Array.isArray(data.prompts)) throw new Error("Invalid catalog response.");
         if (!controller.signal.aborted) {
           setRows(data.prompts);
-          if (Array.isArray(data.sources)) setSources(data.sources);
+          if (Array.isArray(data.sources)) {
+            sourcesLoadedRef.current = true;
+            setSources(data.sources);
+          }
           if (data.coverage) setCoverage(data.coverage);
           if (data.facets) setFacets(data.facets);
         }
@@ -83,7 +87,7 @@ export default function WebPromptLibrary() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [open, query, sourceFilter, categoryFilter, attempt, sources]);
+  }, [open, query, sourceFilter, categoryFilter, attempt]);
 
   async function loadArchive(event) {
     if (!event.currentTarget.open || archive) return;

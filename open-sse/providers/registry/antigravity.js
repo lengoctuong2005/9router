@@ -39,7 +39,7 @@ export default {
         attempts: 3,
       },
       "504": {
-        attempts: 2,
+        attempts: 0,
       },
     },
     usage: {

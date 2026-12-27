@@ -116,6 +116,8 @@ export const ERROR_RULES = [
   { provider: "agy", text: "requested entity was not found", cooldownMs: 6 * 60 * 60 * 1000, modelScoped: true },
   { provider: "antigravity", text: "resource has been exhausted", cooldownMs: 60 * 1000, modelScoped: true },
   { provider: "agy", text: "resource has been exhausted", cooldownMs: 60 * 1000, modelScoped: true },
+  { provider: "antigravity", text: "missing google projectid", cooldownMs: COOLDOWN.long, accountWide: true },
+  { provider: "agy", text: "missing google projectid", cooldownMs: COOLDOWN.long, accountWide: true },
   { text: "no credentials",           cooldownMs: COOLDOWN.long },
   { text: "request not allowed",      cooldownMs: COOLDOWN.short },
   { text: "improperly formed request", cooldownMs: COOLDOWN.long },

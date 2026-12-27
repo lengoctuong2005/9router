@@ -11,6 +11,8 @@ const SCENARIOS = [
   "sqlite-check",
 ];
 
+const ALL_SCENARIOS = [...SCENARIOS, "dst-replay"];
+
 const PACKAGE_ROOTS = [
   path.resolve(__dirname, "../../../.."),
   path.resolve(__dirname, "../../../app"),
@@ -171,16 +173,96 @@ async function runSqliteCheckScenario() {
   }
 }
 
+async function runDstReplayScenario(options = {}) {
+  const { runDeterministicSimulation } = await importRepoEsm("src/lib/chronos/dstHarness.js");
+  const seed = options.seed !== undefined ? options.seed : "chaos-dst-default";
+
+  const execute = () =>
+    runDeterministicSimulation({
+      seed,
+      scenarioFn: async ({ rng, clock, emit, createVcr }) => {
+        const vcr = createVcr({
+          fixtures: [
+            { id: "chat-429", method: "POST", url: "https://mock.upstream/v1/chat", fault: "429", latencyMs: 25 },
+            { id: "chat-ok", method: "POST", url: "https://mock.upstream/v1/chat", status: 200, body: { ok: true }, latencyMs: 15 },
+            { id: "sse-trunc", method: "POST", url: "https://mock.upstream/v1/stream", fault: "truncated-sse" },
+            { id: "conn-reset", method: "POST", url: "https://mock.upstream/v1/reset", fault: "ECONNRESET" },
+          ],
+        });
+
+        const res429 = await vcr.fetch("https://mock.upstream/v1/chat", { method: "POST" });
+        const jitterMs = rng.int(10, 250);
+        clock.advance(jitterMs);
+        emit("backoff", { status: res429.status, jitterMs });
+
+        const resOk = await vcr.fetch("https://mock.upstream/v1/chat", { method: "POST" });
+        const okJson = await resOk.json();
+
+        const resSse = await vcr.fetch("https://mock.upstream/v1/stream", { method: "POST" });
+        const sseText = await resSse.text();
+
+        let resetCode = null;
+        try {
+          await vcr.fetch("https://mock.upstream/v1/reset", { method: "POST" });
+        } catch (err) {
+          resetCode = err && err.code ? err.code : "ERR";
+          emit("caught-error", { code: resetCode });
+        }
+
+        return {
+          firstStatus: res429.status,
+          retryOk: okJson.ok,
+          truncatedSseHasDone: sseText.includes("[DONE]"),
+          resetCode,
+          sampleRoll: rng.int(1, 100000),
+        };
+      },
+    });
+
+  const runA = await execute();
+  const runB = await execute();
+  const identical =
+    runA.traceDigest === runB.traceDigest &&
+    JSON.stringify(runA.events) === JSON.stringify(runB.events);
+
+  if (
+    !identical ||
+    runA.result.firstStatus !== 429 ||
+    runA.result.retryOk !== true ||
+    runA.result.truncatedSseHasDone !== false ||
+    runA.result.resetCode !== "ECONNRESET"
+  ) {
+    return {
+      id: "dst-replay",
+      status: "FAIL",
+      summary: "Deterministic DST VCR replay check failed",
+      seed: runA.seed,
+      traceDigest: runA.traceDigest,
+    };
+  }
+
+  return {
+    id: "dst-replay",
+    status: "PASS",
+    summary: `Deterministic DST replay verified (seed=${runA.seed}, digest=${runA.traceDigest.slice(0, 12)})`,
+    seed: runA.seed,
+    traceDigest: runA.traceDigest,
+    events: runA.events,
+    result: runA.result,
+  };
+}
+
 const SCENARIO_RUNNERS = {
   "empty-sse": runEmptySseScenario,
   "429-cooldown": run429CooldownScenario,
   "mid-stream-drop": runMidStreamDropScenario,
   "taint-guard": runTaintGuardScenario,
   "sqlite-check": runSqliteCheckScenario,
+  "dst-replay": runDstReplayScenario,
 };
 
 function parseArgs(argv) {
-  const opts = { scenario: "all", json: false, help: false };
+  const opts = { scenario: "all", seed: undefined, json: false, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--json") opts.json = true;
@@ -192,11 +274,18 @@ function parseArgs(argv) {
       const val = a.slice("--scenario=".length);
       if (!val) throw new Error("Option --scenario requires a value");
       opts.scenario = val;
+    } else if (a === "--seed") {
+      if (i + 1 >= argv.length) throw new Error("Option --seed requires a value");
+      opts.seed = argv[++i];
+    } else if (a.startsWith("--seed=")) {
+      const val = a.slice("--seed=".length);
+      if (!val) throw new Error("Option --seed requires a value");
+      opts.seed = val;
     } else {
       throw new Error(`Unknown option: ${a}`);
     }
   }
-  if (opts.scenario !== "all" && !SCENARIOS.includes(opts.scenario)) {
+  if (opts.scenario !== "all" && !ALL_SCENARIOS.includes(opts.scenario)) {
     throw new Error(`Unknown scenario: ${opts.scenario}`);
   }
   return opts;
@@ -214,7 +303,7 @@ async function runChaos(options = {}) {
       continue;
     }
     try {
-      results.push(await runner());
+      results.push(await runner({ seed: options.seed }));
     } catch (err) {
       if (err && err.code === "CHAOS_MODULE_UNAVAILABLE") {
         results.push({ id, status: "SKIP", summary: err.message });
@@ -240,6 +329,7 @@ async function runChaos(options = {}) {
   return {
     ok: failed === 0,
     scenario,
+    ...(options.seed !== undefined ? { seed: options.seed } : {}),
     total: results.length,
     passed,
     failed,
@@ -261,7 +351,7 @@ async function run(argv = []) {
   const opts = parseArgs(argv);
   if (opts.help) {
     console.log(
-      "Usage: 9router chaos [--scenario <all|empty-sse|429-cooldown|mid-stream-drop|taint-guard|sqlite-check>] [--json] [--help]"
+      "Usage: 9router chaos [--scenario <all|empty-sse|429-cooldown|mid-stream-drop|taint-guard|sqlite-check|dst-replay>] [--seed <value>] [--json] [--help]"
     );
     return 0;
   }
@@ -274,4 +364,4 @@ async function run(argv = []) {
   return report.failed === 0 ? 0 : 1;
 }
 
-module.exports = { run, runChaos, parseArgs, SCENARIOS };
+module.exports = { run, runChaos, parseArgs, SCENARIOS, ALL_SCENARIOS };

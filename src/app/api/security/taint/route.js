@@ -3,18 +3,27 @@ import { authorizeAdminRequest, jsonResponse } from "@/lib/auth/nativeAdminGuard
 import {
   VALID_TAINT_FLAGS,
   approveDestructiveChallenge,
+  attenuateCapabilityToken,
+  buildAttestationReceipt as signToolReceipt,
   clearSessionTaint,
   createCanaryToken,
   detectCanaryLeak,
   enforceUntrustedBoundary,
+  evaluateInformationFlow,
   getActiveCanaries,
   getPinnedOobPublicKey,
   getSessionTaint,
+  joinSecurityLabels,
+  mintCapabilityToken,
   recordSessionTaint,
   requestDestructiveApproval,
+  revokeCapabilityToken,
   scanPromptHierarchyRisk,
+  verifyAttestationReceipt as verifyToolReceipt,
+  verifyCapabilityToken,
   verifyDestructiveChallenge,
 } from "@/lib/security/taintGuard";
+import { verifyTurnFstBarrier } from "open-sse/services/localDedupCache.js";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -78,7 +87,64 @@ async function resolveAuthenticatedPrincipal(request, auth) {
 }
 
 function isNonEmptyString(value, maxLen = 256) {
-  return typeof value === "string" && value.trim().length > 0 && value.length <= maxLen;
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    value.length <= maxLen &&
+    !value.includes("\0")
+  );
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isValidSecurityLabelInput(value) {
+  if (!isPlainObject(value)) return false;
+  for (const key of Object.keys(value)) {
+    if (key !== "integrity" && key !== "confidentiality") return false;
+  }
+  const validField = (v) =>
+    v === undefined ||
+    (typeof v === "number" && Number.isInteger(v)) ||
+    isNonEmptyString(v, 64);
+  return validField(value.integrity) && validField(value.confidentiality);
+}
+
+function isValidSinkInput(value) {
+  if (typeof value === "string") return isNonEmptyString(value, 128);
+  if (!isPlainObject(value)) return false;
+  const allowed = new Set(["type", "kind", "name", "minIntegrity", "maxConfidentiality"]);
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) return false;
+  }
+  for (const k of ["type", "kind", "name"]) {
+    if (value[k] !== undefined && !isNonEmptyString(value[k], 128)) return false;
+  }
+  for (const k of ["minIntegrity", "maxConfidentiality"]) {
+    if (
+      value[k] !== undefined &&
+      !(typeof value[k] === "number" && Number.isInteger(value[k])) &&
+      !isNonEmptyString(value[k], 64)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidStringArray(value, maxItems = 100, maxItemLen = 512) {
+  if (!Array.isArray(value) || value.length > maxItems) return false;
+  for (const item of value) {
+    if (!isNonEmptyString(item, maxItemLen)) return false;
+  }
+  return true;
+}
+
+function isValidFstEntry(entry) {
+  if (typeof entry === "string") return isNonEmptyString(entry, 256);
+  if (!isPlainObject(entry)) return false;
+  return true;
 }
 
 function parseTaintPayload(body) {
@@ -165,6 +231,7 @@ function parseTaintPayload(body) {
         code: body.code.trim(),
         approver: body.approver,
         oobSignature: body.oobSignature ? body.oobSignature.trim() : "",
+        oobToken: body.oobToken ? body.oobToken.trim() : "",
       };
     }
     case "2fa.verify": {
@@ -209,6 +276,181 @@ function parseTaintPayload(body) {
         source: body.source,
         sessionId: body.sessionId ? body.sessionId.trim() : undefined,
         wrap: body.wrap === true,
+      };
+    }
+    case "flow.check": {
+      if (!hasAllowedKeys(body, ["action"], ["label", "labels", "sink"])) return null;
+      if (body.label === undefined && body.labels === undefined) return null;
+      if (body.label !== undefined && !isValidSecurityLabelInput(body.label)) return null;
+      if (body.labels !== undefined) {
+        if (!Array.isArray(body.labels) || body.labels.length === 0 || body.labels.length > 32) return null;
+        if (body.labels.some((l) => !isValidSecurityLabelInput(l))) return null;
+      }
+      if (body.sink !== undefined && !isValidSinkInput(body.sink)) return null;
+      return {
+        action: body.action,
+        label: body.label,
+        labels: body.labels,
+        sink: body.sink ?? {},
+      };
+    }
+    case "cap.mint": {
+      if (!hasAllowedKeys(body, ["action", "agentId"], ["allowedPaths", "allowedTools", "maxCalls", "ttlMs"])) {
+        return null;
+      }
+      if (!isNonEmptyString(body.agentId, 128)) return null;
+      if (body.allowedPaths !== undefined && !isValidStringArray(body.allowedPaths, 100, 512)) return null;
+      if (body.allowedTools !== undefined && !isValidStringArray(body.allowedTools, 100, 128)) return null;
+      if (
+        body.maxCalls !== undefined &&
+        (!Number.isInteger(body.maxCalls) || body.maxCalls <= 0 || body.maxCalls > 100_000)
+      ) {
+        return null;
+      }
+      if (
+        body.ttlMs !== undefined &&
+        (typeof body.ttlMs !== "number" || !Number.isFinite(body.ttlMs) || body.ttlMs <= 0 || body.ttlMs > 86_400_000)
+      ) {
+        return null;
+      }
+      return {
+        action: body.action,
+        agentId: body.agentId.trim(),
+        allowedPaths: body.allowedPaths ?? [],
+        allowedTools: body.allowedTools ?? [],
+        maxCalls: body.maxCalls,
+        ttlMs: body.ttlMs,
+      };
+    }
+    case "cap.attenuate": {
+      if (
+        !hasAllowedKeys(
+          body,
+          ["action", "parentToken"],
+          ["allowedPaths", "allowedTools", "maxCalls", "ttlMs"]
+        )
+      ) {
+        return null;
+      }
+      if (!isNonEmptyString(body.parentToken, 16384)) return null;
+      if (body.allowedPaths !== undefined && !isValidStringArray(body.allowedPaths, 100, 512)) return null;
+      if (body.allowedTools !== undefined && !isValidStringArray(body.allowedTools, 100, 128)) return null;
+      if (
+        body.maxCalls !== undefined &&
+        (!Number.isInteger(body.maxCalls) || body.maxCalls <= 0 || body.maxCalls > 100_000)
+      ) {
+        return null;
+      }
+      if (
+        body.ttlMs !== undefined &&
+        (typeof body.ttlMs !== "number" || !Number.isFinite(body.ttlMs) || body.ttlMs <= 0 || body.ttlMs > 86_400_000)
+      ) {
+        return null;
+      }
+      return {
+        action: body.action,
+        parentToken: body.parentToken.trim(),
+        allowedPaths: body.allowedPaths,
+        allowedTools: body.allowedTools,
+        maxCalls: body.maxCalls,
+        ttlMs: body.ttlMs,
+      };
+    }
+    case "cap.verify": {
+      if (!hasAllowedKeys(body, ["action", "token"], ["requestedPath", "requestedTool", "consume"])) {
+        return null;
+      }
+      if (!isNonEmptyString(body.token, 16384)) return null;
+      if (
+        body.requestedPath !== undefined &&
+        body.requestedPath !== null &&
+        (typeof body.requestedPath !== "string" || body.requestedPath.length > 512 || body.requestedPath.includes("\0"))
+      ) {
+        return null;
+      }
+      if (
+        body.requestedTool !== undefined &&
+        body.requestedTool !== null &&
+        (typeof body.requestedTool !== "string" || body.requestedTool.length > 128 || body.requestedTool.includes("\0"))
+      ) {
+        return null;
+      }
+      if (body.consume !== undefined && typeof body.consume !== "boolean") return null;
+      return {
+        action: body.action,
+        token: body.token.trim(),
+        requestedPath: body.requestedPath ?? undefined,
+        requestedTool: body.requestedTool ?? undefined,
+        consume: body.consume !== undefined ? body.consume : true,
+      };
+    }
+    case "cap.revoke": {
+      if (!hasAllowedKeys(body, ["action", "tokenId"], ["reason"])) return null;
+      if (!isNonEmptyString(body.tokenId, 128)) return null;
+      if (
+        body.reason !== undefined &&
+        (typeof body.reason !== "string" || body.reason.length > 240 || body.reason.includes("\0"))
+      ) {
+        return null;
+      }
+      return {
+        action: body.action,
+        tokenId: body.tokenId.trim(),
+        reason: body.reason ?? "",
+      };
+    }
+    case "receipt.sign": {
+      if (
+        !hasAllowedKeys(
+          body,
+          ["action", "requestHash", "modelId"],
+          ["toolLogHash", "testOutcomeHash", "reviewerFamily", "authorFamily"]
+        )
+      ) {
+        return null;
+      }
+      if (!isNonEmptyString(body.requestHash, 256)) return null;
+      if (!isNonEmptyString(body.modelId, 256)) return null;
+      for (const k of ["toolLogHash", "testOutcomeHash", "reviewerFamily", "authorFamily"]) {
+        if (
+          body[k] !== undefined &&
+          (typeof body[k] !== "string" || body[k].length > 256 || body[k].includes("\0"))
+        ) {
+          return null;
+        }
+      }
+      return {
+        action: body.action,
+        requestHash: body.requestHash.trim(),
+        modelId: body.modelId.trim(),
+        toolLogHash: body.toolLogHash ?? "",
+        testOutcomeHash: body.testOutcomeHash ?? "",
+        reviewerFamily: body.reviewerFamily ?? "",
+        authorFamily: body.authorFamily ?? "",
+      };
+    }
+    case "receipt.verify": {
+      if (!hasAllowedKeys(body, ["action", "receipt"], ["requireDistinctFamily"])) return null;
+      if (!isPlainObject(body.receipt)) return null;
+      if (body.requireDistinctFamily !== undefined && typeof body.requireDistinctFamily !== "boolean") {
+        return null;
+      }
+      return {
+        action: body.action,
+        receipt: body.receipt,
+        requireDistinctFamily: body.requireDistinctFamily === true,
+      };
+    }
+    case "fst.verify": {
+      if (!hasAllowedKeys(body, ["action", "toolIntents", "toolReceipts"])) return null;
+      if (!Array.isArray(body.toolIntents) || body.toolIntents.length > 500) return null;
+      if (!Array.isArray(body.toolReceipts) || body.toolReceipts.length > 500) return null;
+      if (body.toolIntents.some((item) => !isValidFstEntry(item))) return null;
+      if (body.toolReceipts.some((item) => !isValidFstEntry(item))) return null;
+      return {
+        action: body.action,
+        toolIntents: body.toolIntents,
+        toolReceipts: body.toolReceipts,
       };
     }
     default:
@@ -332,6 +574,7 @@ export async function POST(request) {
         actorSessionId: verifiedPrincipal.actorSessionId,
         actorAuthType: "dashboard_cookie",
         oobSignature: parsed.oobSignature,
+        oobToken: parsed.oobToken,
         strongMode: true,
       });
       const status = result.approved
@@ -373,10 +616,88 @@ export async function POST(request) {
       const result = scanPromptHierarchyRisk(parsed.text, { source: parsed.source });
       return jsonResponse({ ok: true, ...result }, 200);
     }
+    if (parsed.action === "flow.check") {
+      let effectiveLabel;
+      if (parsed.labels) {
+        effectiveLabel = joinSecurityLabels(parsed.labels[0], parsed.labels[0]);
+        for (let i = 1; i < parsed.labels.length; i += 1) {
+          effectiveLabel = joinSecurityLabels(effectiveLabel, parsed.labels[i]);
+        }
+        if (parsed.label) {
+          effectiveLabel = joinSecurityLabels(effectiveLabel, parsed.label);
+        }
+      } else {
+        effectiveLabel = parsed.label;
+      }
+      const result = evaluateInformationFlow(effectiveLabel, parsed.sink);
+      return jsonResponse({ ok: true, ...result }, 200);
+    }
+    if (parsed.action === "cap.mint") {
+      const cap = mintCapabilityToken({
+        agentId: parsed.agentId,
+        allowedPaths: parsed.allowedPaths,
+        allowedTools: parsed.allowedTools,
+        ...(parsed.maxCalls !== undefined ? { maxCalls: parsed.maxCalls } : {}),
+        ...(parsed.ttlMs !== undefined ? { ttlMs: parsed.ttlMs } : {}),
+      });
+      return jsonResponse({ ok: true, ...cap }, 200);
+    }
+    if (parsed.action === "cap.attenuate") {
+      const cap = attenuateCapabilityToken(parsed.parentToken, {
+        ...(parsed.allowedPaths !== undefined ? { allowedPaths: parsed.allowedPaths } : {}),
+        ...(parsed.allowedTools !== undefined ? { allowedTools: parsed.allowedTools } : {}),
+        ...(parsed.maxCalls !== undefined ? { maxCalls: parsed.maxCalls } : {}),
+        ...(parsed.ttlMs !== undefined ? { ttlMs: parsed.ttlMs } : {}),
+      });
+      return jsonResponse({ ok: true, ...cap }, 200);
+    }
+    if (parsed.action === "cap.verify") {
+      const result = verifyCapabilityToken({
+        token: parsed.token,
+        requestedPath: parsed.requestedPath,
+        requestedTool: parsed.requestedTool,
+        consume: parsed.consume,
+      });
+      return jsonResponse({ ok: true, ...result }, 200);
+    }
+    if (parsed.action === "cap.revoke") {
+      const result = revokeCapabilityToken({
+        tokenId: parsed.tokenId,
+        reason: parsed.reason,
+      });
+      return jsonResponse({ ok: true, ...result }, 200);
+    }
+    if (parsed.action === "receipt.sign") {
+      const receipt = signToolReceipt({
+        requestHash: parsed.requestHash,
+        modelId: parsed.modelId,
+        toolLogHash: parsed.toolLogHash,
+        testOutcomeHash: parsed.testOutcomeHash,
+        reviewerFamily: parsed.reviewerFamily,
+        authorFamily: parsed.authorFamily,
+      });
+      return jsonResponse({ ok: true, receipt }, 200);
+    }
+    if (parsed.action === "receipt.verify") {
+      const result = verifyToolReceipt(parsed.receipt, undefined, {
+        requireDistinctFamily: parsed.requireDistinctFamily,
+      });
+      return jsonResponse({ ok: true, ...result }, 200);
+    }
+    if (parsed.action === "fst.verify") {
+      const result = verifyTurnFstBarrier({
+        toolIntents: parsed.toolIntents,
+        toolReceipts: parsed.toolReceipts,
+      });
+      return jsonResponse({ ok: true, ...result }, 200);
+    }
     return jsonResponse({ error: "Unsupported action" }, 400);
   } catch (err) {
     if (err?.statusCode === 400) {
       return jsonResponse({ error: err.message || "Invalid request" }, 400);
+    }
+    if (err?.statusCode === 403) {
+      return jsonResponse({ error: err.message || "Forbidden" }, 403);
     }
     if (err?.statusCode === 503) {
       return jsonResponse({ error: err.message || "Security store unavailable" }, 503);

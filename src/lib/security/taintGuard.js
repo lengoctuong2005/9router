@@ -22,6 +22,8 @@ export const VALID_TAINT_FLAGS = new Set([
 const sessionTaintStore = new Map();
 const canaryStore = new Map();
 const challengeStore = new Map();
+const revokedCapabilities = new Map();
+const capabilityUsageStore = new Map();
 const dbHandles = new Map();
 const require = createRequire(import.meta.url);
 
@@ -466,10 +468,15 @@ export function resetTaintState() {
   sessionTaintStore.clear();
   canaryStore.clear();
   challengeStore.clear();
+  revokedCapabilities.clear();
+  capabilityUsageStore.clear();
   const db = getDb();
   if (db) {
     try {
       db.exec("DELETE FROM security_taint_kv");
+    } catch {}
+    try {
+      db.exec("DELETE FROM taint_capability_revocations");
     } catch {}
   }
   try {
@@ -1199,5 +1206,607 @@ export function enforceUntrustedBoundary(text, { source = "external", sessionId 
     findings: scan.findings,
     canaryLeak,
     sessionId: sid || null,
+  };
+}
+
+export const INTEGRITY_LEVELS = Object.freeze({
+  UNTRUSTED_WEB: 0,
+  UNTRUSTED_REPO: 1,
+  TOOL_OUTPUT: 2,
+  TRUSTED_USER: 3,
+});
+
+export const CONFIDENTIALITY_LEVELS = Object.freeze({
+  PUBLIC: 0,
+  INTERNAL_CODE: 1,
+  SECRET_VAULT: 2,
+});
+
+function resolveLatticeLevel(value, table, fallback) {
+  if (typeof value === "number" && Number.isInteger(value) && Object.values(table).includes(value)) {
+    return value;
+  }
+  if (typeof value === "string") {
+    const key = value.trim().toUpperCase();
+    if (Object.hasOwn(table, key)) return table[key];
+  }
+  return fallback;
+}
+
+function normalizeSecurityLabel(label) {
+  const src = label && typeof label === "object" ? label : {};
+  return {
+    integrity: resolveLatticeLevel(src.integrity, INTEGRITY_LEVELS, INTEGRITY_LEVELS.UNTRUSTED_WEB),
+    confidentiality: resolveLatticeLevel(
+      src.confidentiality,
+      CONFIDENTIALITY_LEVELS,
+      CONFIDENTIALITY_LEVELS.SECRET_VAULT
+    ),
+  };
+}
+
+export function joinSecurityLabels(a, b) {
+  const la = normalizeSecurityLabel(a);
+  const lb = normalizeSecurityLabel(b);
+  return {
+    integrity: Math.min(la.integrity, lb.integrity),
+    confidentiality: Math.max(la.confidentiality, lb.confidentiality),
+  };
+}
+
+export function evaluateInformationFlow(label, sink = {}) {
+  const normLabel = normalizeSecurityLabel(label);
+  const sinkObj = typeof sink === "string" ? { type: sink } : sink && typeof sink === "object" ? sink : {};
+  const sinkType = String(sinkObj.type || sinkObj.kind || sinkObj.name || "").trim().toLowerCase();
+  const isExternalOrPublic = /(?:external|http|https|fetch|webhook|public|log|telemetry|egress)/i.test(sinkType);
+  const isLogOnly =
+    /(?:^|[_-])log(?:$|[_-])/i.test(sinkType) &&
+    !/(?:external|http|https|fetch|webhook|shell|config)/i.test(sinkType);
+  const defaultMinIntegrity = isLogOnly ? INTEGRITY_LEVELS.UNTRUSTED_WEB : INTEGRITY_LEVELS.TRUSTED_USER;
+  const defaultMaxConf = isExternalOrPublic ? CONFIDENTIALITY_LEVELS.PUBLIC : CONFIDENTIALITY_LEVELS.INTERNAL_CODE;
+  const minIntegrity = resolveLatticeLevel(sinkObj.minIntegrity, INTEGRITY_LEVELS, defaultMinIntegrity);
+  const maxConfidentiality = resolveLatticeLevel(
+    sinkObj.maxConfidentiality,
+    CONFIDENTIALITY_LEVELS,
+    defaultMaxConf
+  );
+
+  const reasons = [];
+  if (normLabel.integrity < minIntegrity) reasons.push("integrity_below_min");
+  if (normLabel.confidentiality > maxConfidentiality) reasons.push("confidentiality_above_max");
+
+  return {
+    allowed: reasons.length === 0,
+    reason: reasons[0] || null,
+    reasons,
+    label: normLabel,
+    policy: { minIntegrity, maxConfidentiality },
+  };
+}
+
+function normalizeCapPath(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().replace(/\\/g, "/");
+  if (!trimmed || trimmed.includes("\0")) return null;
+  const isAbs = trimmed.startsWith("/");
+  const norm = path.posix.normalize(trimmed);
+  if (!norm || norm === ".." || norm.startsWith("../")) return null;
+  if (norm.length > 1 && norm.endsWith("/")) return norm.slice(0, -1);
+  if (!isAbs && norm === ".") return ".";
+  return norm;
+}
+
+function normalizeAllowedPathsList(list) {
+  if (!Array.isArray(list)) {
+    const err = new Error("allowedPaths must be an array");
+    err.statusCode = 400;
+    throw err;
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const norm = normalizeCapPath(item);
+    if (!norm) {
+      const err = new Error("Invalid allowedPaths entry");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+function normalizeAllowedToolsList(list) {
+  if (!Array.isArray(list)) {
+    const err = new Error("allowedTools must be an array");
+    err.statusCode = 400;
+    throw err;
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (typeof item !== "string" || !item.trim()) {
+      const err = new Error("Invalid allowedTools entry");
+      err.statusCode = 400;
+      throw err;
+    }
+    const clean = item.trim();
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+function isPathWithinPrefix(targetPath, prefixPath) {
+  if (!targetPath || !prefixPath) return false;
+  const targetIsAbs = targetPath.startsWith("/");
+  const prefixIsAbs = prefixPath.startsWith("/");
+  if (targetIsAbs !== prefixIsAbs) return false;
+  if (prefixPath === "/") return targetIsAbs;
+  if (prefixPath === ".") return !targetIsAbs;
+  return targetPath === prefixPath || targetPath.startsWith(`${prefixPath}/`);
+}
+
+function resolveHmacKey(secret, throwOnInvalid = true) {
+  if (secret === undefined) return getOutOfBandSecret();
+  if (typeof secret === "string" && secret.trim()) return secret.trim();
+  if (Buffer.isBuffer(secret) && secret.length > 0) return secret;
+  if (throwOnInvalid) {
+    const err = new Error("Invalid HMAC secret");
+    err.statusCode = 400;
+    throw err;
+  }
+  return null;
+}
+
+function signCapabilityPayload(payload, key) {
+  const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = crypto.createHmac("sha256", key).update(body, "utf8").digest("base64url");
+  return `${body}.${sig}`;
+}
+
+function parseAndVerifyCapability(tokenInput, key) {
+  const raw =
+    typeof tokenInput === "string"
+      ? tokenInput.trim()
+      : typeof tokenInput?.token === "string"
+        ? tokenInput.token.trim()
+        : "";
+  if (!raw) return { ok: false, reason: "invalid_token" };
+  const parts = raw.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return { ok: false, reason: "invalid_token_format" };
+  }
+  const [body, sig] = parts;
+  const expectedSig = crypto.createHmac("sha256", key).update(body, "utf8").digest("base64url");
+  if (!constantTimeEquals(sig, expectedSig)) {
+    return { ok: false, reason: "invalid_signature" };
+  }
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+  } catch {
+    return { ok: false, reason: "invalid_payload" };
+  }
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    payload.v !== 1 ||
+    typeof payload.tokenId !== "string" ||
+    !payload.tokenId ||
+    typeof payload.agentId !== "string" ||
+    !payload.agentId ||
+    !Array.isArray(payload.allowedPaths) ||
+    !Array.isArray(payload.allowedTools) ||
+    !Number.isInteger(payload.maxCalls) ||
+    payload.maxCalls <= 0 ||
+    !Number.isFinite(payload.expiresAt)
+  ) {
+    return { ok: false, reason: "invalid_payload" };
+  }
+  return { ok: true, payload };
+}
+
+function ensureRevocationTable(db) {
+  if (!db || typeof db.exec !== "function") return;
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS taint_capability_revocations (token_id TEXT PRIMARY KEY, reason TEXT, revoked_at INTEGER NOT NULL)"
+  );
+}
+
+function dbWriteRevocation(db, tokenId, reason, revokedAt) {
+  if (!db) return;
+  ensureRevocationTable(db);
+  const sql =
+    "INSERT INTO taint_capability_revocations (token_id, reason, revoked_at) VALUES (?, ?, ?) ON CONFLICT(token_id) DO UPDATE SET reason = excluded.reason, revoked_at = excluded.revoked_at";
+  if (typeof db.run === "function") {
+    db.run(sql, [tokenId, reason, revokedAt]);
+  } else if (typeof db.prepare === "function") {
+    db.prepare(sql).run(tokenId, reason, revokedAt);
+  }
+}
+
+function dbReadRevocation(db, tokenId) {
+  if (!db) return null;
+  const sql = "SELECT token_id, reason, revoked_at FROM taint_capability_revocations WHERE token_id = ?";
+  try {
+    if (typeof db.get === "function") return db.get(sql, [tokenId]) || null;
+    if (typeof db.prepare === "function") return db.prepare(sql).get(tokenId) || null;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function checkRevokedChain(payload, db) {
+  const ids = [...(Array.isArray(payload.ancestors) ? payload.ancestors : []), payload.tokenId];
+  const activeDb = db || getDb();
+  for (const id of ids) {
+    if (revokedCapabilities.has(id)) {
+      return revokedCapabilities.get(id);
+    }
+    const row = dbReadRevocation(activeDb, id);
+    if (row) {
+      return { tokenId: row.token_id, reason: row.reason || "", revokedAt: row.revoked_at };
+    }
+  }
+  return null;
+}
+
+export function mintCapabilityToken({
+  agentId,
+  allowedPaths = [],
+  allowedTools = [],
+  maxCalls = 10,
+  ttlMs = 90000,
+  now = Date.now(),
+  secret,
+} = {}) {
+  const aid = typeof agentId === "string" ? agentId.trim() : "";
+  if (!aid) {
+    const err = new Error("Invalid agentId");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (!Number.isInteger(maxCalls) || maxCalls <= 0) {
+    const err = new Error("maxCalls must be a positive integer");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (!Number.isFinite(now) || !Number.isFinite(ttlMs) || ttlMs <= 0) {
+    const err = new Error("ttlMs and now must be positive finite numbers");
+    err.statusCode = 400;
+    throw err;
+  }
+  const key = resolveHmacKey(secret, true);
+  const normPaths = normalizeAllowedPathsList(allowedPaths);
+  const normTools = normalizeAllowedToolsList(allowedTools);
+  const tokenId = `cap_${crypto.randomBytes(12).toString("hex")}`;
+  const expiresAt = now + ttlMs;
+  const payload = {
+    v: 1,
+    tokenId,
+    parentTokenId: null,
+    ancestors: [],
+    agentId: aid,
+    allowedPaths: normPaths,
+    allowedTools: normTools,
+    maxCalls,
+    issuedAt: now,
+    expiresAt,
+  };
+  return {
+    token: signCapabilityPayload(payload, key),
+    tokenId,
+    parentTokenId: null,
+    agentId: aid,
+    allowedPaths: [...normPaths],
+    allowedTools: [...normTools],
+    maxCalls,
+    issuedAt: now,
+    expiresAt,
+  };
+}
+
+export function attenuateCapabilityToken(
+  parentToken,
+  { allowedPaths, allowedTools, maxCalls, ttlMs, now = Date.now(), secret, db } = {}
+) {
+  if (!Number.isFinite(now)) {
+    const err = new Error("now must be a finite number");
+    err.statusCode = 400;
+    throw err;
+  }
+  const key = resolveHmacKey(secret, true);
+  const verified = parseAndVerifyCapability(parentToken, key);
+  if (!verified.ok) {
+    const err = new Error(`Invalid parent capability token: ${verified.reason}`);
+    err.statusCode = 403;
+    throw err;
+  }
+  const parent = verified.payload;
+  if (now >= parent.expiresAt) {
+    const err = new Error("Parent capability token expired");
+    err.statusCode = 403;
+    throw err;
+  }
+  if (checkRevokedChain(parent, db)) {
+    const err = new Error("Parent capability token revoked");
+    err.statusCode = 403;
+    throw err;
+  }
+
+  let nextPaths;
+  if (allowedPaths === undefined) {
+    nextPaths = [...parent.allowedPaths];
+  } else {
+    nextPaths = normalizeAllowedPathsList(allowedPaths);
+    for (const cp of nextPaths) {
+      const covered = parent.allowedPaths.some((pp) => isPathWithinPrefix(cp, pp));
+      if (!covered) {
+        const err = new Error(`Cannot widen allowedPaths beyond parent prefixes: ${cp}`);
+        err.statusCode = 403;
+        throw err;
+      }
+    }
+  }
+
+  let nextTools;
+  if (allowedTools === undefined) {
+    nextTools = [...parent.allowedTools];
+  } else {
+    nextTools = normalizeAllowedToolsList(allowedTools);
+    const parentTools = new Set(parent.allowedTools);
+    for (const tool of nextTools) {
+      if (!parentTools.has(tool)) {
+        const err = new Error(`Cannot add unlisted tool: ${tool}`);
+        err.statusCode = 403;
+        throw err;
+      }
+    }
+  }
+
+  let nextMaxCalls;
+  if (maxCalls === undefined) {
+    nextMaxCalls = parent.maxCalls;
+  } else {
+    if (!Number.isInteger(maxCalls) || maxCalls <= 0) {
+      const err = new Error("maxCalls must be a positive integer");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (maxCalls > parent.maxCalls) {
+      const err = new Error("Cannot increase maxCalls past parent");
+      err.statusCode = 403;
+      throw err;
+    }
+    nextMaxCalls = maxCalls;
+  }
+
+  let nextExpiresAt;
+  if (ttlMs === undefined) {
+    nextExpiresAt = parent.expiresAt;
+  } else {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+      const err = new Error("ttlMs must be positive");
+      err.statusCode = 400;
+      throw err;
+    }
+    nextExpiresAt = now + ttlMs;
+    if (nextExpiresAt > parent.expiresAt) {
+      const err = new Error("Cannot extend expiresAt past parent");
+      err.statusCode = 403;
+      throw err;
+    }
+  }
+
+  const tokenId = `cap_${crypto.randomBytes(12).toString("hex")}`;
+  const ancestors = [...(Array.isArray(parent.ancestors) ? parent.ancestors : []), parent.tokenId];
+  const payload = {
+    v: 1,
+    tokenId,
+    parentTokenId: parent.tokenId,
+    ancestors,
+    agentId: parent.agentId,
+    allowedPaths: nextPaths,
+    allowedTools: nextTools,
+    maxCalls: nextMaxCalls,
+    issuedAt: now,
+    expiresAt: nextExpiresAt,
+  };
+  return {
+    token: signCapabilityPayload(payload, key),
+    tokenId,
+    parentTokenId: parent.tokenId,
+    agentId: parent.agentId,
+    allowedPaths: [...nextPaths],
+    allowedTools: [...nextTools],
+    maxCalls: nextMaxCalls,
+    issuedAt: now,
+    expiresAt: nextExpiresAt,
+  };
+}
+
+export function revokeCapabilityToken({ tokenId, reason = "", db, now = Date.now() } = {}) {
+  const id = typeof tokenId === "string" ? tokenId.trim() : "";
+  if (!id) {
+    const err = new Error("Invalid tokenId");
+    err.statusCode = 400;
+    throw err;
+  }
+  const cleanReason = redactSecretText(String(reason || "")).slice(0, 240);
+  const revokedAt = Number.isFinite(now) ? now : Date.now();
+  revokedCapabilities.set(id, { tokenId: id, reason: cleanReason, revokedAt });
+  const activeDb = db || getDb();
+  if (activeDb) {
+    dbWriteRevocation(activeDb, id, cleanReason, revokedAt);
+  }
+  return { revoked: true, tokenId: id, reason: cleanReason, revokedAt };
+}
+
+export function verifyCapabilityToken({
+  token,
+  requestedPath,
+  requestedTool,
+  db,
+  now = Date.now(),
+  secret,
+  consume = true,
+} = {}) {
+  if (!Number.isFinite(now)) {
+    return { valid: false, reason: "invalid_time" };
+  }
+  const key = resolveHmacKey(secret, false);
+  if (!key) {
+    return { valid: false, reason: "invalid_secret" };
+  }
+  const verified = parseAndVerifyCapability(token, key);
+  if (!verified.ok) {
+    return { valid: false, reason: verified.reason };
+  }
+  const payload = verified.payload;
+  if (now >= payload.expiresAt) {
+    return { valid: false, reason: "expired" };
+  }
+  const revocation = checkRevokedChain(payload, db);
+  if (revocation) {
+    return { valid: false, reason: "revoked", revocation };
+  }
+
+  if (requestedPath !== undefined && requestedPath !== null && String(requestedPath).trim() !== "") {
+    const normReqPath = normalizeCapPath(String(requestedPath));
+    if (!normReqPath || !payload.allowedPaths.some((pp) => isPathWithinPrefix(normReqPath, pp))) {
+      return { valid: false, reason: "path_not_allowed" };
+    }
+  }
+
+  if (requestedTool !== undefined && requestedTool !== null && String(requestedTool).trim() !== "") {
+    const toolName = String(requestedTool).trim();
+    if (!payload.allowedTools.includes(toolName)) {
+      return { valid: false, reason: "tool_not_allowed" };
+    }
+  }
+
+  const used = capabilityUsageStore.get(payload.tokenId) || 0;
+  if (used >= payload.maxCalls) {
+    return { valid: false, reason: "max_calls_exceeded" };
+  }
+  const nextUsed = consume ? used + 1 : used;
+  if (consume) {
+    capabilityUsageStore.set(payload.tokenId, nextUsed);
+  }
+
+  return {
+    valid: true,
+    tokenId: payload.tokenId,
+    parentTokenId: payload.parentTokenId,
+    agentId: payload.agentId,
+    allowedPaths: [...payload.allowedPaths],
+    allowedTools: [...payload.allowedTools],
+    maxCalls: payload.maxCalls,
+    remainingCalls: payload.maxCalls - nextUsed,
+    expiresAt: payload.expiresAt,
+  };
+}
+
+function buildAttestationCanonicalPayload(receipt) {
+  return JSON.stringify([
+    "9router-slsa-attestation-v1",
+    String(receipt.receiptId || ""),
+    String(receipt.requestHash || ""),
+    String(receipt.modelId || ""),
+    String(receipt.toolLogHash || ""),
+    String(receipt.testOutcomeHash || ""),
+    String(receipt.reviewerFamily || ""),
+    String(receipt.authorFamily || ""),
+    String(receipt.issuedAt ?? ""),
+  ]);
+}
+
+export function buildAttestationReceipt({
+  requestHash,
+  modelId,
+  toolLogHash = "",
+  testOutcomeHash = "",
+  reviewerFamily = "",
+  authorFamily = "",
+  now = Date.now(),
+  secret,
+} = {}) {
+  const reqHash = typeof requestHash === "string" ? requestHash.trim() : "";
+  const modId = typeof modelId === "string" ? modelId.trim() : "";
+  if (!reqHash || !modId) {
+    const err = new Error("requestHash and modelId are required");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (!Number.isFinite(now)) {
+    const err = new Error("now must be a finite number");
+    err.statusCode = 400;
+    throw err;
+  }
+  const key = resolveHmacKey(secret, true);
+  const revFam = String(reviewerFamily || "").trim();
+  const authFam = String(authorFamily || "").trim();
+  const receipt = {
+    predicateType: "9router-slsa-attestation-v1",
+    receiptId: `att_${crypto.randomBytes(12).toString("hex")}`,
+    requestHash: reqHash,
+    modelId: modId,
+    toolLogHash: String(toolLogHash || "").trim(),
+    testOutcomeHash: String(testOutcomeHash || "").trim(),
+    reviewerFamily: revFam,
+    authorFamily: authFam,
+    independentReview: Boolean(revFam && authFam && revFam.toLowerCase() !== authFam.toLowerCase()),
+    issuedAt: now,
+  };
+  receipt.signature = crypto
+    .createHmac("sha256", key)
+    .update(buildAttestationCanonicalPayload(receipt), "utf8")
+    .digest("hex");
+  return receipt;
+}
+
+export function verifyAttestationReceipt(receipt, secret, { requireDistinctFamily = false } = {}) {
+  if (!receipt || typeof receipt !== "object") {
+    return { valid: false, reason: "invalid_receipt" };
+  }
+  if (receipt.predicateType !== "9router-slsa-attestation-v1") {
+    return { valid: false, reason: "unsupported_predicate_type" };
+  }
+  if (typeof receipt.signature !== "string" || !receipt.signature.trim()) {
+    return { valid: false, reason: "missing_signature" };
+  }
+  const key = resolveHmacKey(secret, false);
+  if (!key) {
+    return { valid: false, reason: "invalid_secret" };
+  }
+  const expectedSig = crypto
+    .createHmac("sha256", key)
+    .update(buildAttestationCanonicalPayload(receipt), "utf8")
+    .digest("hex");
+  if (!constantTimeEquals(receipt.signature.trim(), expectedSig)) {
+    return { valid: false, reason: "invalid_signature" };
+  }
+  const revFam = String(receipt.reviewerFamily || "").trim().toLowerCase();
+  const authFam = String(receipt.authorFamily || "").trim().toLowerCase();
+  const independentReview = Boolean(revFam && authFam && revFam !== authFam);
+  if (requireDistinctFamily && !independentReview) {
+    return { valid: false, reason: "same_family_reviewer" };
+  }
+  return {
+    valid: true,
+    receiptId: receipt.receiptId,
+    requestHash: receipt.requestHash,
+    modelId: receipt.modelId,
+    reviewerFamily: receipt.reviewerFamily,
+    authorFamily: receipt.authorFamily,
+    independentReview,
+    issuedAt: receipt.issuedAt,
   };
 }

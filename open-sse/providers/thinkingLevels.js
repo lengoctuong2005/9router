@@ -48,8 +48,10 @@ const PATTERN_THINKING = [
   // Gemini 4 Neon & Hydrogen support xhigh in addition to low/medium/high (no minimal/none).
   { pattern: "*gemini-4-neon*", levels: ["low", "medium", "high", "xhigh"] },
   { pattern: "*gemini-4-hydrogen*", levels: ["low", "medium", "high", "xhigh"] },
-  // Gemini 4 (Argon, Carbon) rejects "minimal" with 400 — LOW is the floor; cannot disable thinking.
   { pattern: "*gemini-4*", levels: ["low", "medium", "high"] },
+  { pattern: "*gemini-pro-orchestrator*neon*", levels: ["low", "medium", "high", "xhigh"] },
+  { pattern: "*gemini-pro-orchestrator*", levels: ["low", "medium", "high"] },
+  { pattern: "*gemini-decision-1*", levels: ["low"] },
   // Antigravity Claude 5.5 supports low, medium, high, max (no xhigh, no none).
   { provider: "antigravity", pattern: "*claude*sonnet-5-5*", levels: AG_CLAUDE_5_5_LEVELS },
   { provider: "antigravity", pattern: "*claude*sonnet-5.5*", levels: AG_CLAUDE_5_5_LEVELS },

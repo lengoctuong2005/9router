@@ -35,9 +35,18 @@ const SIDE_CHANNEL_PROMPT_RE = /\b(?:generate a short title|summarize this conve
 const HEAVY_SIGNAL_RE = /\b(?:refactor|architecture|migration|concurrency|security|audit|debug|stack\s*trace|root\s*cause|deadlock|race\s*condition|proof|theorem|optimize)\b/gi;
 const CODE_OR_TRACE_RE = /```|Error:|Exception:|\bat\s+\S+:\d+/;
 
+const GEMINI4_DECISION_RE = /(?:^|[-_/:.])gemini-decision-1(?:$|[-_/:.])/;
+const GEMINI4_HYDROGEN_RE = /(?:^|[-_/:.])gemini-4-hydrogen(?:$|[-_/:.])/;
+const GEMINI4_ARGON_RE = /(?:^|[-_/:.])gemini-(?:4-argon|pro-orchestrator-argon|pro-orchestrator-g1-pro)(?:$|[-_/:.])/;
+const GEMINI4_NEON_RE = /(?:^|[-_/:.])gemini-(?:4-neon|pro-orchestrator-neon)(?:$|[-_/:.])/;
+const GEMINI4_CARBON_RE = /(?:^|[-_/:.])gemini-(?:4-carbon|pro-orchestrator)(?:$|[-_/:.])/;
+
 const HEAVY_TIER_RE = /(?:^|[-_/:.])(pro-max|ultra|opus|fable|astra|sol|o1|o3|o4|reasoner|thinking|max)(?:$|[-_/:.])/;
 const LIGHT_TIER_RE = /(?:^|[-_/:.])(flash|mini|nano|haiku|lite|small|8b|7b|3b|free)(?:$|[-_/:.])/;
 const MID_TIER_RE = /(?:^|[-_/:.])(sonnet|pro|medium|plus|gpt-5|gpt-4o|deepseek|qwen)(?:$|[-_/:.])/;
+const ASYNC_BATCH_VALUES = new Set(["async_batch", "async-batch", "batch", "async", "background", "flex"]);
+const INTERACTIVE_VALUES = new Set(["interactive", "sync", "realtime", "real-time"]);
+const TRUTHY_HEADER_VALUES = new Set(["1", "true", "yes"]);
 
 function getHeaderValue(headers, name) {
   if (!headers) return null;
@@ -377,7 +386,12 @@ export function classifyTaskGravity({ body, headers, modelMarker, sessionId } = 
 }
 
 export function scoreModelTier(modelStr) {
-  const lower = String(modelStr || "").toLowerCase();
+  const lower = String(modelStr || "").replace(/\([^()]+\)\s*$/, "").toLowerCase();
+  if (GEMINI4_DECISION_RE.test(lower)) return 0;
+  if (GEMINI4_HYDROGEN_RE.test(lower)) return 1;
+  if (GEMINI4_ARGON_RE.test(lower)) return 2;
+  if (GEMINI4_NEON_RE.test(lower)) return 3;
+  if (GEMINI4_CARBON_RE.test(lower)) return 4;
   if (LIGHT_TIER_RE.test(lower)) return 1;
   if (HEAVY_TIER_RE.test(lower)) return 4;
   if (MID_TIER_RE.test(lower)) return 2;
@@ -389,25 +403,88 @@ export function selectGearboxModels({ models, level, stickyModel, preferDownshif
   if (models.length <= 1) return [...models];
 
   const effectiveLevel = preferDownshift ? "L1" : (normalizeGearLevel(level) || "L2");
+  const targetTier = GEARBOX_LEVELS.indexOf(effectiveLevel);
   const isTierMatch = (tier) => {
     if (effectiveLevel === "L0" || effectiveLevel === "L1") return tier <= 1;
-    if (effectiveLevel === "L2") return tier === 2;
+    if (effectiveLevel === "L2") return tier === 2 || tier === 3;
     return tier >= 3;
   };
 
   return models
-    .map((model, index) => ({
-      model,
-      index,
-      matched: isTierMatch(scoreModelTier(model)),
-    }))
+    .map((model, index) => {
+      const tier = scoreModelTier(model);
+      return {
+        model,
+        index,
+        matched: isTierMatch(tier),
+        distance: Math.abs(tier - targetTier),
+      };
+    })
     .sort((a, b) => {
       if (a.matched !== b.matched) return a.matched ? -1 : 1;
+      if (a.matched && a.distance !== b.distance) return a.distance - b.distance;
       if (stickyModel && !preferDownshift) {
         if (a.model === stickyModel && b.model !== stickyModel) return -1;
         if (b.model === stickyModel && a.model !== stickyModel) return 1;
       }
       return a.index - b.index;
     })
+    .map((entry) => entry.model);
+}
+
+export function resolveSlaClass({ body, headers } = {}) {
+  const slaHeader = getHeaderValue(headers, "x-9r-sla");
+  if (typeof slaHeader === "string" && slaHeader.trim()) {
+    const norm = slaHeader.trim().toLowerCase();
+    if (ASYNC_BATCH_VALUES.has(norm)) return "async_batch";
+    if (INTERACTIVE_VALUES.has(norm)) return "interactive";
+  }
+
+  for (const hName of ["x-9r-batch", "x-9r-background"]) {
+    const val = getHeaderValue(headers, hName);
+    if (typeof val === "string" && TRUTHY_HEADER_VALUES.has(val.trim().toLowerCase())) {
+      return "async_batch";
+    }
+  }
+
+  if (body && typeof body === "object") {
+    if (body.background === true || body.batch === true || body.async === true) {
+      return "async_batch";
+    }
+    for (const field of [body.sla, body.service_tier, body.metadata?.sla]) {
+      if (typeof field === "string" && ASYNC_BATCH_VALUES.has(field.trim().toLowerCase())) {
+        return "async_batch";
+      }
+    }
+    if (body.metadata?.batch === true || body.metadata?.background === true) {
+      return "async_batch";
+    }
+    if (typeof body.model === "string" && /\[(batch|async[_-]?batch|background)\]$/i.test(body.model.trim())) {
+      return "async_batch";
+    }
+  }
+
+  return "interactive";
+}
+
+export function selectSlaAwareModels({ models, body, headers, stickyModel } = {}) {
+  if (!Array.isArray(models)) return [];
+  if (models.length <= 1) return [...models];
+
+  const sla = resolveSlaClass({ body, headers });
+  if (sla === "interactive") {
+    if (stickyModel && models.includes(stickyModel)) {
+      return [stickyModel, ...models.filter((m) => m !== stickyModel)];
+    }
+    return [...models];
+  }
+
+  return models
+    .map((model, index) => ({
+      model,
+      index,
+      tier: scoreModelTier(model),
+    }))
+    .sort((a, b) => (a.tier !== b.tier ? a.tier - b.tier : a.index - b.index))
     .map((entry) => entry.model);
 }

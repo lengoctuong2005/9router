@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
-import { Card, Button, Input, Modal, Toggle, ConfirmModal } from "@/shared/components";
+import { Badge, Card, Button, Input, Modal, Toggle, ConfirmModal } from "@/shared/components";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { getCurrentLocale, onLocaleChange } from "@/i18n/runtime";
 import {
@@ -12,6 +12,8 @@ import {
 
 export default function TokenSaverClient() {
   const [rtkEnabled, setRtkEnabledState] = useState(true);
+  const [toolPruningEnabled, setToolPruningEnabled] = useState(false);
+  const [toolPruningMaxTools, setToolPruningMaxTools] = useState(12);
   const [headroomEnabled, setHeadroomEnabled] = useState(false);
   const [headroomUrl, setHeadroomUrl] = useState("http://localhost:8787");
   const [headroomTimeoutMs, setHeadroomTimeoutMs] = useState(3000);
@@ -70,6 +72,10 @@ export default function TokenSaverClient() {
   const [autopsySession, setAutopsySession] = useState("");
   const [autopsyLoading, setAutopsyLoading] = useState(false);
   const [settingError, setSettingError] = useState("");
+  const [cacheBudgetData, setCacheBudgetData] = useState(null);
+  const [cacheBudgetLoading, setCacheBudgetLoading] = useState(true);
+  const [cacheBudgetBusy, setCacheBudgetBusy] = useState("");
+  const [cacheBudgetNotice, setCacheBudgetNotice] = useState(null);
 
   const { copied, copy } = useCopyToClipboard();
 
@@ -488,6 +494,67 @@ export default function TokenSaverClient() {
     patchSetting({ pxpipeMinChars: next });
   };
 
+  const loadCacheBudget = useCallback(async () => {
+    setCacheBudgetLoading(true);
+    try {
+      const res = await fetch("/api/gen-next", { cache: "no-store" });
+      const payload = await res.json().catch(() => null);
+      if (!res.ok) {
+        setCacheBudgetNotice({
+          type: "error",
+          text: payload?.error || `Failed to load Gen-Next cache telemetry (${res.status})`,
+        });
+        return;
+      }
+      setCacheBudgetData(payload?.cacheAndBudget || payload || null);
+    } catch (error) {
+      setCacheBudgetNotice({
+        type: "error",
+        text: error?.message || "Unable to reach /api/gen-next",
+      });
+    } finally {
+      setCacheBudgetLoading(false);
+    }
+  }, []);
+
+  const runCacheBudgetAction = useCallback(
+    async (action, successMessage) => {
+      setCacheBudgetBusy(action);
+      setCacheBudgetNotice(null);
+      try {
+        const res = await fetch("/api/gen-next", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action }),
+        });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(payload?.error || `Action ${action} failed (${res.status})`);
+        }
+        setCacheBudgetNotice({ type: "success", text: successMessage });
+        await loadCacheBudget();
+      } catch (error) {
+        setCacheBudgetNotice({
+          type: "error",
+          text: error?.message || `Action ${action} failed`,
+        });
+      } finally {
+        setCacheBudgetBusy("");
+      }
+    },
+    [loadCacheBudget]
+  );
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(() => {
+      if (active) loadCacheBudget();
+    });
+    return () => {
+      active = false;
+    };
+  }, [loadCacheBudget]);
+
   const loadAutopsyReport = useCallback(async (sessionFilter = "") => {
     try {
       const qs = new URLSearchParams({ limit: "120" });
@@ -528,6 +595,8 @@ export default function TokenSaverClient() {
         if (res.ok) {
           const data = await res.json();
           setRtkEnabledState(data.rtkEnabled !== false);
+          setToolPruningEnabled(data.toolPruningEnabled === true);
+          if (typeof data.toolPruningMaxTools === "number") setToolPruningMaxTools(data.toolPruningMaxTools);
           setHeadroomEnabled(!!data.headroomEnabled);
           setHeadroomUrl(data.headroomUrl || "http://localhost:8787");
           if (typeof data.headroomTimeoutMs === "number") setHeadroomTimeoutMs(data.headroomTimeoutMs);
@@ -587,6 +656,45 @@ export default function TokenSaverClient() {
       ? "bg-success/15 text-success"
       : "bg-warning/15 text-warning";
 
+  const cacheRoiRaw = cacheBudgetData?.cacheRoi || {};
+  const cacheRoiSnapshot =
+    cacheRoiRaw?.snapshot && typeof cacheRoiRaw.snapshot === "object"
+      ? cacheRoiRaw.snapshot
+      : cacheRoiRaw?.entries && typeof cacheRoiRaw.entries === "object"
+        ? cacheRoiRaw.entries
+        : cacheRoiRaw;
+  const cacheRoiEntries = Array.isArray(cacheRoiSnapshot)
+    ? cacheRoiSnapshot
+    : Object.entries(cacheRoiSnapshot || {})
+        .filter(([, value]) => value && typeof value === "object" && !Array.isArray(value))
+        .map(([key, value]) => ({ key, ...value }));
+  const cacheNetSavingsUsd = Number(
+    cacheRoiRaw?.netSavingsUsd ??
+      cacheBudgetData?.netSavingsUsd ??
+      cacheRoiEntries.reduce((sum, item) => sum + (Number(item?.netSavingsUsd) || 0), 0)
+  );
+  const bypassedStages = Array.isArray(cacheRoiRaw?.bypassedStages)
+    ? cacheRoiRaw.bypassedStages
+    : Array.isArray(cacheBudgetData?.bypassedStages)
+      ? cacheBudgetData.bypassedStages
+      : cacheRoiEntries.filter((item) => item?.bypassed);
+  const deadWeightStages = Array.isArray(cacheBudgetData?.deadWeightStages)
+    ? cacheBudgetData.deadWeightStages
+    : Array.isArray(cacheBudgetData?.deadWeight)
+      ? cacheBudgetData.deadWeight
+      : Array.isArray(cacheRoiRaw?.deadWeightStages)
+        ? cacheRoiRaw.deadWeightStages
+        : [];
+  const localDedupStats = cacheBudgetData?.localDedup || cacheBudgetData?.dedup || {};
+  const pureActionCacheCount = Number(
+    cacheBudgetData?.pureActionCacheCount ??
+      cacheBudgetData?.pureActionCache?.count ??
+      cacheBudgetData?.pureActionCache?.rows ??
+      cacheBudgetData?.pureActionCacheRows ??
+      localDedupStats?.pureActionCount ??
+      0
+  );
+
   return (
     <div className="space-y-6 p-6">
       {settingError && (
@@ -634,6 +742,37 @@ export default function TokenSaverClient() {
             checked={rtkEnabled}
             onChange={() => handleRtkEnabled(!rtkEnabled)}
           />
+        </div>
+        <div className="flex items-center justify-between py-4 border-b border-border gap-4 flex-wrap">
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">Dynamic per-turn tool pruning</p>
+            <p className="text-sm text-text-muted">
+              Keep history-used, forced, built-in, and top-K relevant tools per turn instead of resending 40+ schemas
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            <input
+              type="number"
+              min={4}
+              max={64}
+              value={toolPruningMaxTools}
+              onChange={(e) => {
+                const v = Math.max(4, Math.min(64, Number(e.target.value) || 12));
+                setToolPruningMaxTools(v);
+              }}
+              onBlur={() => patchSetting({ toolPruningMaxTools })}
+              aria-label="Max tools per turn"
+              className="w-16 rounded border border-border bg-bg px-2 py-1 text-sm text-text-main"
+            />
+            <Toggle
+              checked={toolPruningEnabled}
+              onChange={() => {
+                const next = !toolPruningEnabled;
+                setToolPruningEnabled(next);
+                patchSetting({ toolPruningEnabled: next, toolPruningMaxTools });
+              }}
+            />
+          </div>
         </div>
         <div className="flex items-center justify-between py-4 gap-4 flex-wrap">
           <div className="min-w-0 flex-1">
@@ -1031,6 +1170,182 @@ export default function TokenSaverClient() {
             onChange={() => handleDejaVuHintsEnabled(!dejaVuHintsEnabled)}
           />
         </div>
+      </Card>
+
+      <Card padding="lg" className="mt-4">
+        <div className="flex items-center justify-between gap-3 flex-wrap mb-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="material-symbols-outlined text-primary text-[20px]">
+              auto_graph
+            </span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <p className="font-medium text-text-main">
+                  Gen 6-7 Cache ROI, Dead-Weight Pruner &amp; Pure Action Cache
+                </p>
+                {cacheBudgetLoading && (
+                  <Badge variant="info" size="sm" dot>
+                    Syncing
+                  </Badge>
+                )}
+              </div>
+              <p className="text-xs text-text-muted">
+                Live net savings, auto-bypassed compression stages, 30-day dead-weight candidates, local dedup hits, and verified pure-action proofs.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              icon="refresh"
+              disabled={cacheBudgetLoading || !!cacheBudgetBusy}
+              onClick={loadCacheBudget}
+            >
+              Refresh
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              icon="restart_alt"
+              loading={cacheBudgetBusy === "cacheRoi.reset"}
+              disabled={!!cacheBudgetBusy}
+              onClick={() => runCacheBudgetAction("cacheRoi.reset", "Cache ROI metrics reset.")}
+            >
+              Reset Cache ROI
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              icon="cleaning_services"
+              loading={cacheBudgetBusy === "dedup.clear"}
+              disabled={!!cacheBudgetBusy}
+              onClick={() => runCacheBudgetAction("dedup.clear", "Local dedup cache cleared.")}
+            >
+              Clear Dedup
+            </Button>
+          </div>
+        </div>
+
+        {cacheBudgetNotice && (
+          <div
+            className={`mb-3 rounded-lg border px-3 py-2 text-xs flex items-center justify-between gap-2 ${
+              cacheBudgetNotice.type === "error"
+                ? "border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400"
+                : "border-green-500/30 bg-green-500/10 text-green-600 dark:text-green-400"
+            }`}
+          >
+            <span>{cacheBudgetNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setCacheBudgetNotice(null)}
+              className="text-current opacity-70 hover:opacity-100"
+              aria-label="Dismiss notice"
+            >
+              <span className="material-symbols-outlined text-[14px]">close</span>
+            </button>
+          </div>
+        )}
+
+        {cacheBudgetLoading && !cacheBudgetData ? (
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            {[0, 1, 2, 3, 4].map((slot) => (
+              <div
+                key={slot}
+                className="h-16 rounded-lg border border-border-subtle bg-surface-2/60 animate-pulse"
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+              <div className="rounded-lg border border-border-subtle bg-bg p-2.5">
+                <div className="text-text-muted">Net Cache ROI</div>
+                <div className={`mt-1 text-sm font-semibold font-mono ${cacheNetSavingsUsd < 0 ? "text-red-500" : "text-text-main"}`}>
+                  ${Number.isFinite(cacheNetSavingsUsd) ? cacheNetSavingsUsd.toFixed(4) : "0.0000"}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border-subtle bg-bg p-2.5">
+                <div className="text-text-muted">Bypassed Stages</div>
+                <div className="mt-1 text-sm font-semibold text-text-main">
+                  {bypassedStages.length}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border-subtle bg-bg p-2.5">
+                <div className="text-text-muted">30d Dead-Weight</div>
+                <div className="mt-1 text-sm font-semibold text-text-main">
+                  {deadWeightStages.length}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border-subtle bg-bg p-2.5">
+                <div className="text-text-muted">Local Dedup Hits</div>
+                <div className="mt-1 text-sm font-semibold text-text-main">
+                  {Number(localDedupStats?.hits ?? 0).toLocaleString()}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border-subtle bg-bg p-2.5">
+                <div className="text-text-muted">Pure Action Proofs</div>
+                <div className="mt-1 text-sm font-semibold text-text-main">
+                  {Number.isFinite(pureActionCacheCount) ? pureActionCacheCount.toLocaleString() : "0"}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <div className="rounded-lg border border-border-subtle bg-bg p-3">
+                <div className="flex items-center justify-between mb-2">
+                  <p className="font-medium text-text-main">Bypassed Compression Stages</p>
+                  <Badge variant={bypassedStages.length > 0 ? "warning" : "success"} size="sm">
+                    {bypassedStages.length > 0 ? `${bypassedStages.length} bypassed` : "All healthy"}
+                  </Badge>
+                </div>
+                {bypassedStages.length === 0 ? (
+                  <p className="text-text-muted">No stages are currently auto-bypassed for negative cache ROI.</p>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {bypassedStages.map((item, idx) => {
+                      const label =
+                        typeof item === "string"
+                          ? item
+                          : `${item?.provider || "provider"}:${item?.stage || item?.key || idx}`;
+                      return (
+                        <Badge key={`${label}-${idx}`} variant="warning" size="sm">
+                          {label}
+                        </Badge>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-lg border border-border-subtle bg-bg p-3">
+                <div className="flex items-center justify-between mb-2">
+                  <p className="font-medium text-text-main">30-Day Dead-Weight Candidates</p>
+                  <Badge variant={deadWeightStages.length > 0 ? "warning" : "default"} size="sm">
+                    {deadWeightStages.length} candidate{deadWeightStages.length === 1 ? "" : "s"}
+                  </Badge>
+                </div>
+                {deadWeightStages.length === 0 ? (
+                  <p className="text-text-muted">No zero-invocation or non-positive ROI stages in the 30-day window.</p>
+                ) : (
+                  <ul className="space-y-1">
+                    {deadWeightStages.slice(0, 6).map((item, idx) => (
+                      <li key={`${item?.stage || idx}`} className="flex items-center justify-between gap-2 font-mono">
+                        <span className="truncate text-text-main">{item?.stage || String(item)}</span>
+                        <span className="shrink-0 text-text-muted">
+                          {Number(item?.invocations ?? 0)} runs · ${Number(item?.netSavingsUsd ?? 0).toFixed(4)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </Card>
 
       <Card padding="lg" className="mt-4">

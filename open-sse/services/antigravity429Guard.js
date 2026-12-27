@@ -1,16 +1,39 @@
 import { createHash } from "node:crypto";
 
+export const ANTIGRAVITY_429_ATTEMPTS_DEFAULT = 2;
+const ANTIGRAVITY_429_ATTEMPTS_MAX = 12;
+export const REFUSAL_BLOCK_BASE_MS = 2 * 60 * 1000;
+export const REFUSAL_BLOCK_MAX_MS = 30 * 60 * 1000;
 export const ANTIGRAVITY_REFUSAL_REPLAY_MARKER = "9Router is not resending this content-refused request to Antigravity";
 
 const MAX_ENTRIES = 500;
-const BASE_BLOCK_MS = 2 * 60 * 1000;
+const BASE_BLOCK_MS = REFUSAL_BLOCK_BASE_MS;
 const MAX_BLOCK_MS = 15 * 60 * 1000;
 const STRIKE_WINDOW_MS = 60 * 60 * 1000;
 
 const DETAIL_FREE_429_REGEX = /resource\s+has\s+been\s+exhausted|resource_exhausted/i;
 const RESET_HINT_REGEX = /quotaresettimestamp|retrydelay|reset\s+(?:after|in)\s+\d|quota_exhausted|daily\s+limit|exhausted\s+your\s+capacity|free\s+tier|individual\s+quota/i;
 
+const requestBudgets = new WeakMap();
 const refusals = new Map();
+
+export function getAntigravity429AttemptBudget(env = process.env) {
+  const raw = Number.parseInt(String(env.ANTIGRAVITY_MAX_429_ATTEMPTS ?? ""), 10);
+  if (!Number.isFinite(raw) || raw < 1) return ANTIGRAVITY_429_ATTEMPTS_DEFAULT;
+  return Math.min(raw, ANTIGRAVITY_429_ATTEMPTS_MAX);
+}
+
+export function getAntigravity429RequestBudget(body) {
+  if (!body || typeof body !== "object") {
+    return { max: getAntigravity429AttemptBudget(), count: 0 };
+  }
+  let budget = requestBudgets.get(body);
+  if (!budget) {
+    budget = { max: getAntigravity429AttemptBudget(), count: 0 };
+    requestBudgets.set(body, budget);
+  }
+  return budget;
+}
 
 export function isDetailFreeAntigravity429(status, errorText, resetsAtMs = null) {
   if (Number(status) !== 429 || resetsAtMs) return false;
@@ -19,6 +42,21 @@ export function isDetailFreeAntigravity429(status, errorText, resetsAtMs = null)
     : (errorText ? JSON.stringify(errorText) : "");
   if (!text || !DETAIL_FREE_429_REGEX.test(text)) return false;
   return !RESET_HINT_REGEX.test(text);
+}
+
+export function fingerprintAntigravityRequest(accountId, envelope) {
+  if (!envelope || typeof envelope !== "object") return null;
+  const request = envelope.request && typeof envelope.request === "object" ? envelope.request : {};
+  const material = JSON.stringify([
+    accountId || null,
+    envelope.model ?? null,
+    request.systemInstruction ?? null,
+    request.contents ?? null,
+    request.tools ?? null,
+    request.toolConfig ?? null,
+    request.generationConfig ?? null,
+  ]);
+  return createHash("sha256").update(material).digest("hex");
 }
 
 export function fingerprintAntigravityRequestBody(provider, model, body) {
@@ -67,6 +105,22 @@ export function getActiveAntigravityRefusal(fingerprint, now = Date.now()) {
   };
 }
 
+export function rememberAntigravity429Refusal(key, upstreamHintMs, now = Date.now()) {
+  if (!key) return null;
+  const previous = refusals.get(key);
+  const strikes = previous && previous.blockedUntil + STRIKE_WINDOW_MS >= now
+    ? previous.strikes + 1
+    : 1;
+  const blockMs = typeof upstreamHintMs === "number" && Number.isFinite(upstreamHintMs) && upstreamHintMs > 0
+    ? Math.min(upstreamHintMs, REFUSAL_BLOCK_MAX_MS)
+    : Math.min(REFUSAL_BLOCK_BASE_MS * (2 ** (strikes - 1)), REFUSAL_BLOCK_MAX_MS);
+  const blockedUntil = now + blockMs;
+  refusals.delete(key);
+  refusals.set(key, { blockedUntil, strikes });
+  pruneRefusals(now);
+  return { blockMs, strikes, blockedUntil };
+}
+
 export function rememberAntigravityContentRefusal(fingerprint, now = Date.now()) {
   if (!fingerprint) return null;
   const previous = refusals.get(fingerprint);
@@ -103,6 +157,10 @@ export function buildAntigravityRefusalReplayResponse(refusal) {
       },
     }
   );
+}
+
+export function isAntigravityRefusalReplay(status, errorMessage) {
+  return status === 429 && typeof errorMessage === "string" && errorMessage.includes(ANTIGRAVITY_REFUSAL_REPLAY_MARKER);
 }
 
 export function resetAntigravity429GuardForTests() {

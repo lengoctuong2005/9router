@@ -3,6 +3,7 @@
  */
 
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
+import { classifyClaudeError } from "../utils/claudeCloaking.js";
 import { unavailableResponse } from "../utils/error.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { parseModel } from "./model.js";
@@ -21,8 +22,11 @@ import {
   detectTaskPhase,
   getGearboxUpshiftState,
   recordGearboxOutcome,
+  resolveSlaClass,
   selectGearboxModels,
+  selectSlaAwareModels,
 } from "./gearbox.js";
+import { rankModelsWithBandit, recordBanditOutcome } from "./banditRouter.js";
 import { FORMATS } from "../translator/formats.js";
 import {
   getStickyComboModel,
@@ -541,6 +545,10 @@ export async function handleComboChat({
   tuning = null,
   enableDedupCache = false,
   cacheScope = null,
+  slaAware = true,
+  banditRouting = false,
+  driftChecker = null,
+  banditDb = null,
 }) {
   if (comboStrategy === "fusion-agentic") {
     return handleFusionAgenticChat({
@@ -672,6 +680,50 @@ export async function handleComboChat({
       preferDownshift: gravity.downshifted,
     });
     log.info("COMBO", `gearbox [${gravity.level}] (${gravity.reason}) → ${rotatedModels[0]}`);
+  }
+
+  if (slaAware !== false && resolveSlaClass({ body, headers }) === "async_batch") {
+    rotatedModels = selectSlaAwareModels({
+      models: rotatedModels,
+      body,
+      headers,
+      stickyModel: activeStickyModel,
+    });
+  }
+
+  let banditApplied = false;
+  if ((banditRouting || comboStrategy === "bandit") && rotatedModels.length > 1) {
+    try {
+      const ranked = rankModelsWithBandit({
+        models: rotatedModels,
+        contextBucket: comboName || "default",
+        slaClass: resolveSlaClass({ body, headers }),
+        driftChecker,
+        db: banditDb,
+      }).map((r) => r.model);
+      if (ranked.length > 0) {
+        rotatedModels = ranked;
+        banditApplied = true;
+      }
+    } catch {}
+  }
+  if (!banditApplied && typeof driftChecker === "function" && rotatedModels.length > 1) {
+    const healthy = [];
+    const penalized = [];
+    for (const m of rotatedModels) {
+      let isPenalized = false;
+      try {
+        const slash = typeof m === "string" ? m.indexOf("/") : -1;
+        const provider = slash > 0 ? m.slice(0, slash) : "";
+        const outcome = driftChecker(m, { provider, model: m, contextBucket: comboName || "default" });
+        isPenalized = Boolean(outcome === true || outcome?.penalize || outcome?.penalized);
+      } catch {}
+      if (isPenalized) penalized.push(m);
+      else healthy.push(m);
+    }
+    if (healthy.length > 0 && penalized.length > 0) {
+      rotatedModels = [...healthy, ...penalized];
+    }
   }
 
   const circuitChecks = rotatedModels.map((m) => ({ m, c: peekComboModelCircuit(m) }));
@@ -809,6 +861,18 @@ export async function handleComboChat({
   let lastRetryAfterHeader = null;
   let sawLocalConcurrency = false;
 
+  const recordBandit = (model, success, attemptStart) => {
+    try {
+      recordBanditOutcome({
+        contextBucket: comboName || "default",
+        model,
+        success,
+        latencyMs: Date.now() - attemptStart,
+        db: banditDb,
+      });
+    } catch {}
+  };
+
   for (let i = 0; i < candidateModels.length; i++) {
     if (clientSignal?.aborted) {
       return new Response(JSON.stringify({ error: { message: "Request aborted" } }), {
@@ -824,6 +888,7 @@ export async function handleComboChat({
     }
     const probeAcquired = gate.halfOpen === true;
     let circuitSettled = false;
+    const attemptStart = Date.now();
     log.info("COMBO", `Trying model ${i + 1}/${candidateModels.length}: ${modelStr}`);
 
     try {
@@ -845,6 +910,7 @@ export async function handleComboChat({
           } catch (peekErr) {
             result.body?.cancel?.().catch(() => {});
             log.warn("COMBO", `empty-peek error on ${modelStr}, returning empty SSE: ${peekErr?.message || peekErr}`);
+            recordBandit(modelStr, false, attemptStart);
             return new Response("data: [DONE]\n\n", {
               status: 200,
               headers: { "Content-Type": "text/event-stream" },
@@ -872,6 +938,7 @@ export async function handleComboChat({
                   }
                   lastError = "Zero usable content";
                   lastStatus = 200;
+                  recordBandit(modelStr, false, attemptStart);
                   continue;
                 }
               } catch {
@@ -884,6 +951,7 @@ export async function handleComboChat({
           if (sessionId && i === 0) recordGearboxOutcome({ sessionId, success: true });
           circuitSettled = true;
           log.info("COMBO", `Model ${modelStr} succeeded`);
+          recordBandit(modelStr, true, attemptStart);
           return result;
         }
 
@@ -892,6 +960,7 @@ export async function handleComboChat({
           if (sessionId && i === 0) recordGearboxOutcome({ sessionId, success: true });
           circuitSettled = true;
           log.info("COMBO", `Model ${modelStr} succeeded${peeked.timedOut ? " (peek deadline; committed)" : ""}`);
+          recordBandit(modelStr, true, attemptStart);
           return attachMidStreamStitching({
             response: peeked.response,
             body,
@@ -913,6 +982,7 @@ export async function handleComboChat({
             recordGearboxOutcome({ sessionId, success: false, emptyOutput: true, errorType: reasonLabel });
           }
           log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — ${isNoRetryFinish(peeked.finishReason) ? "no-retry class" : "last candidate"}, returning as-is`);
+          recordBandit(modelStr, false, attemptStart);
           return peeked.response;
         }
 
@@ -927,6 +997,7 @@ export async function handleComboChat({
         peeked.response.body?.cancel?.().catch(() => {});
         lastError = `empty generation (${reasonLabel})`;
         if (!lastStatus) lastStatus = 502;
+        recordBandit(modelStr, false, attemptStart);
         continue;
       }
 
@@ -977,7 +1048,16 @@ export async function handleComboChat({
       }
 
       const { provider } = parseModel(modelStr);
-      const { shouldFallback, cooldownMs, requestScoped } = checkFallbackError(result.status, errorText, 0, provider);
+      const claudeError = provider === "claude"
+        ? classifyClaudeError(result.status, errorText, result.headers)
+        : null;
+      const { shouldFallback, cooldownMs, requestScoped } = claudeError
+        ? {
+            shouldFallback: !claudeError.requestScoped,
+            cooldownMs: claudeError.cooldownMs || 0,
+            requestScoped: claudeError.requestScoped === true,
+          }
+        : checkFallbackError(result.status, errorText, 0, provider);
 
       const isClientAuthOrBadRequest = result.status === 400 || result.status === 401 || result.status === 403;
       const isUpstreamOutage = !isBudgetDenied && !isLocalConcurrency && (result.status >= 500 || result.status === 429 || result.status === 408 || result.status === 0 || (!isClientAuthOrBadRequest && shouldFallback));
@@ -991,6 +1071,7 @@ export async function handleComboChat({
 
       if (!shouldFallback && !requestScoped) {
         log.warn("COMBO", `Model ${modelStr} failed (no fallback)`, { status: result.status });
+        recordBandit(modelStr, false, attemptStart);
         return result;
       }
 
@@ -1006,6 +1087,7 @@ export async function handleComboChat({
         lastError = errorText || String(result.status);
         if (!lastStatus) lastStatus = result.status;
         if (!requestScopedResult) requestScopedResult = result;
+        recordBandit(modelStr, false, attemptStart);
         continue;
       }
 
@@ -1025,6 +1107,7 @@ export async function handleComboChat({
         recordGearboxOutcome({ sessionId, success: false, errorType: String(result.status || lastError) });
       }
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
+      recordBandit(modelStr, false, attemptStart);
     } catch (error) {
       if (clientSignal?.aborted || error?.name === "AbortError") {
         return new Response(JSON.stringify({ error: { message: "Request aborted" } }), {
@@ -1043,6 +1126,7 @@ export async function handleComboChat({
         recordGearboxOutcome({ sessionId, success: false, errorType: lastError });
       }
       log.warn("COMBO", `Model ${modelStr} threw error, trying next`, { error: lastError });
+      recordBandit(modelStr, false, attemptStart);
     } finally {
       if (probeAcquired && !circuitSettled) {
         releaseComboModelProbe(modelStr);

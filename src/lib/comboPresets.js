@@ -8,7 +8,37 @@ import { getProviderModels } from "open-sse/config/providerModels.js";
 import { CLI_TOOLS } from "@/shared/constants/cliTools";
 
 export const VALID_COMBO_NAME_REGEX = /^[a-zA-Z0-9_.\-]+$/;
-export const PRESET_SOURCES = new Set(["cursor", "claude"]);
+export const PRESET_SOURCES = new Set(["cursor", "claude", "gen-next"]);
+
+export const CURATED_GEN_NEXT_CREW_PRESETS = Object.freeze([
+  {
+    name: "gemini-4-crew-orchestrator",
+    models: [
+      "agy/gemini-4-neon-high",
+      "agy/gemini-4-hydrogen-medium",
+      "agy/gemini-4-carbon-high",
+    ],
+    strategy: "bandit",
+    gearboxAuto: true,
+    banditRouting: true,
+    description:
+      "Gemini 4 Neon planner + Hydrogen parallel workers + Carbon high escalation with Gearbox Auto and Bandit routing",
+  },
+  {
+    name: "gen5-fable-opus-judge-team",
+    models: [
+      "cc/claude-fable-5-2",
+      "cc/claude-opus-5-5",
+      "agy/gemini-4-neon-high",
+      "agy/gemini-4-hydrogen-medium",
+    ],
+    strategy: "fusion-agentic",
+    judgeModel: "cc/claude-fable-5-2",
+    gearboxAuto: true,
+    description:
+      "Fable 5.2 and Opus 5.5 judge panel paired with Gemini 4 Neon and Hydrogen worker crew",
+  },
+]);
 
 const CURSOR_ALIAS = "cu";
 const CLAUDE_ALIAS = "cc";
@@ -101,17 +131,29 @@ export function buildClaudePresetItems() {
   return out;
 }
 
-/**
- * @param {"cursor"|"claude"} source
- * @param {{ liveModels?: Array<{id: string}|string>, existingNames?: Iterable<string> }} [opts]
- * @returns {{ name: string, models: string[], exists: boolean }[]}
- */
+export function buildGenNextPresetItems() {
+  const seen = new Set();
+  const out = [];
+  for (const preset of CURATED_GEN_NEXT_CREW_PRESETS) {
+    const item = pushItem(preset.name, [...preset.models], seen);
+    if (item) {
+      out.push({
+        ...preset,
+        ...item,
+      });
+    }
+  }
+  return out;
+}
+
 export function buildPresetItems(source, opts = {}) {
   if (!PRESET_SOURCES.has(source)) return [];
 
   const items = source === "cursor"
     ? buildCursorPresetItems({ liveModels: opts.liveModels })
-    : buildClaudePresetItems();
+    : source === "gen-next"
+      ? buildGenNextPresetItems()
+      : buildClaudePresetItems();
 
   const existing = new Set(opts.existingNames || []);
   return items.map((item) => ({

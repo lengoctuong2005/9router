@@ -1,6 +1,27 @@
 # UPGRADE_REPORT.md - 9Router vNext (`feat/9router-vnext`)
 
-## Current status: deployed and post-deploy verified (`feat/9router-vnext`)
+## Current status: deployed and verified (`feat/9router-gen-next`)
+
+### Gen-3 through Gen-7 Software Waves (`feat/9router-gen-next`)
+
+- **Wave A — Gen-3 Completion (`c217252`):**
+  - `bwrapRunner.js` and `shellGuard.js`: Added `/usr/bin/bwrap` micro-sandbox runner (`--die-with-parent`, `--new-session`, `--clearenv`, `--unshare-net` by default, contained `--ro-bind` overlays) and `readOnlyTestLock` (`isProtectedTestOrInvariantPath`) blocking mutations to test suites and `INVARIANTS.md`. Verified `7/7` in `tests/unit/gen3-bwrap-testlock.test.js` including real `bwrap` execution.
+  - `fusionAgentic.js`: Added hard-signal Tournament Arbiter (`scoreTournamentCandidate`, `runTournamentArbiter` with `applyWinner` gated on `testPassed`) and Cross-Family Clean-Diff Reviewer (`extractModelFamily`, `selectCrossFamilyReviewer`, `buildCrossFamilyReviewPrompt`). Verified `18/18` across `gen3-tournament-arbiter.test.js` and `p4-fusion-agentic-mcp.test.js`.
+  - Schema `v3` (`schema.js`, `003-execution-dag-and-action-cache.js`), `driftProbe.js`, `banditRouter.js`: Added 5 additive SQLite tables (`model_drift_overrides`, `routing_bandit_stats`, `execution_dag_nodes`, `pure_action_cache`, `taint_capability_revocations`), SQLite-backed drift persistence and canary probe scheduling, and zero-dependency contextual bandit routing.
+  - `executionDag.js` and `sleepCompute.js`: Added event-sourced Execution DAG recording, lineage walk, time-travel step forking, zero-cost policy replay, and secret-redacted `FAIL->PASS` trajectory-to-skill distillation.
+- **Wave B — Gen-4 & Gen-5 Kernel (`69fbb59`):**
+  - `runtimeSteering.js`, `gearbox.js`, `atomicBudget.js`: Added `computeThrashIndex`, `resolveSlaClass`/`selectSlaAwareModels` (`interactive` sticky vs `async_batch` cost-ordered), and `checkVerificationReserve` (20% verification budget floor).
+  - `taintGuard.js`: Added dual Biba Integrity + Bell-LaPadula Confidentiality lattice (`joinSecurityLabels`, `evaluateInformationFlow`), HMAC-signed monotonically attenuable and revocable capability tokens (`mintCapabilityToken`, `attenuateCapabilityToken`, `revokeCapabilityToken`, `verifyCapabilityToken`), and SLSA-like attestation receipts.
+  - `dstHarness.js` and `cli/src/cli/commands/chaos.js`: Added seeded PRNG/clock and HTTP VCR replay (`429`, `ECONNRESET`, `truncated-sse`) with `--seed` and `--scenario dst-replay`.
+  - `intentContract.js` and `z3Oracle.js`: Added executable intent contracts with negative constraints, EVOI interrupt firewall (`computeEvoiInterruptDecision`), real `/usr/bin/z3` SMT-LIB2 invariant verification (`4.13.3`), and Verilator (`5.032`) probe.
+- **Wave C — Gen-6 & Gen-7 Primitives (`76175d7`):**
+  - `localDedupCache.js`: Added Formal Turn FST Barrier (`verifyTurnFstBarrier`) and content-addressed `pure_action_cache` proof lookup (`computePureActionKey`, `putPureActionProof`, `getPureActionProof`).
+  - `cacheRoi.js` and `cli/src/cli/commands/doctor.js`: Added 30-day sliding-window stage ROI evaluation (`evaluateDeadWeightStages`) surfaced in `doctor --json` under `runtime_bloat.details.deadWeightStages`.
+  - `fusionAgentic.js` and `driftProbe.js`: Added Brier-calibrated Red-Team Breaker bounty (`runRedTeamBounty`, `updateBrierCalibration`) and fixed-seed logprobs Jensen-Shannon divergence spot-proofs (`recordLogitBaseline`, `verifyLogitSpotProof`).
+  - Full Wave A+B+C sequential verification passed **24/24 test files (196/196 tests)**, ESLint, `git diff --check`, and `safety_guard.py`. Live `9router.service` runs `BUILD_ID` `67HtdpdtUe-UOwl7mT1mV` with pre-deploy snapshot `/home/tuong/.local/share/9router/release-snapshots/pre-gen-next-20261129` (`4,751` entries), `data.sqlite` schema `v3` (`86` connections, `5` combos, `quick_check=ok`), `doctor` `12/0/0`, `chaos` `5/5`, and `chaos --scenario dst-replay --seed 2026` `PASS`.
+- **Deferred Hardware/Research Scope:** Firecracker MicroVM (`/dev/kvm` exists, `firecracker` binary not installed), kernel eBPF enforcement, hardware TEE RA-TLS attestation, `wasmtime` hot-swap ABI, and RLVR/LoRA weight training remain deferred until explicit operator opt-in and host tooling installation.
+
+## Hard Freeze Verification and Prior Baseline (`feat/9router-vnext`)
 
 The worktree prompt catalog contains 145 imported prompt bodies from four sources, seven operator prompts and nine curated entries. The remaining sources are references or exclusions, and the catalog records that the corpus is incomplete. Tests verify import counts, dispositions and safety boundaries; they do not prove all prompt content is safe. The Grok Bot Wallpaper prompt requests a local-only display without automatic collection or external transmission of bot activity and routines. The Homecloud prompt requires review and explicit approval before acting on external instructions or transferring private data. The catalog remains untrusted content, and prompt text does not enforce OS-level network restrictions on an executing agent.
 

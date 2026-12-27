@@ -4,6 +4,7 @@ import { getModelMeta } from "../config/providerModels.js";
 import { parseVertexSaJson, refreshVertexToken, refreshGoogleToken } from "../services/tokenRefresh.js";
 import { withCredentialRefreshLock } from "../services/oauthCredentialManager.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
+import { cloneGemini4Containers, sanitizeGemini4Request } from "../translator/concerns/gemini4Guard.js";
 
 // Cache project IDs resolved from raw API keys { apiKey → projectId }
 const projectIdCache = new Map();
@@ -125,6 +126,13 @@ export class VertexExecutor extends BaseExecutor {
     if (stream) headers["Accept"] = "text/event-stream";
 
     return headers;
+  }
+
+  transformRequest(model, body) {
+    if (!body || typeof body !== "object") return body;
+    const cloned = cloneGemini4Containers(body);
+    sanitizeGemini4Request(cloned, model || cloned.model);
+    return cloned;
   }
 
   async refreshCredentials(credentials, log) {

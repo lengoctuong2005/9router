@@ -32,7 +32,8 @@ import {
   restore as restoreShadowBackup,
   sealBackup as sealShadowBackup,
 } from "@/lib/agents/shadowBackup";
-import { classifyShellCommand } from "@/lib/agents/shellGuard";
+import * as shellGuardMod from "@/lib/agents/shellGuard";
+import { isBwrapAvailable, runInBwrapSandbox } from "@/lib/sandbox/bwrapRunner";
 import { VALID_TAINT_FLAGS, getSessionTaint, recordSessionTaint } from "@/lib/security/taintGuard";
 import { emitBoardEvent, getBoardRev } from "@/lib/agents/boardEvents";
 import { getSetupStatus, runAutoSetupAll, TOGGLEABLE_COMPONENTS, toggleSetupComponent } from "@/lib/agents/setupManager";
@@ -247,6 +248,7 @@ const CONFLICT_CHECK_KEYS = new Set([
   "projectRoot",
   "challengeId",
   "approvalToken",
+  "readOnlyTestLock",
   "allowedDirs",
 ]);
 const SHADOW_BACKUP_KEYS = new Set([
@@ -424,6 +426,21 @@ const SETUP_AUTO_ALL_KEYS = new Set(["action", "preferRust"]);
 const AGENT_SWEEP_KEYS = new Set(["action", "projectRoot"]);
 const STEERING_PUSH_KEYS = new Set(["action", "sessionId", "directive", "source", "ttlMs"]);
 const STEERING_CLEAR_KEYS = new Set(["action", "sessionId"]);
+const SANDBOX_STATUS_KEYS = new Set(["action"]);
+const SANDBOX_RUN_KEYS = new Set([
+  "action",
+  "worktreeDir",
+  "projectRoot",
+  "cwd",
+  "command",
+  "readOnlyPaths",
+  "timeoutMs",
+  "env",
+  "readOnlyTestLock",
+  "sessionId",
+  "challengeId",
+  "approvalToken",
+]);
 const BUILD_LOCK_ACQUIRE_KEYS = new Set(["action", "sessionId", "lockKey", "command", "pid", "ttlMs"]);
 const BUILD_LOCK_RELEASE_KEYS = new Set(["action", "sessionId", "lockKey", "force"]);
 const PORT_LEASE_ACQUIRE_KEYS = new Set(["action", "sessionId", "port", "purpose", "pid", "ttlMs"]);
@@ -544,17 +561,9 @@ function parseAgentsPayload(body) {
       const pid = clampInt(body.pid, 0, 2147483647, undefined);
       if (pid === null) return null;
       const cwd = body.cwd ? body.cwd.trim() : "";
-      let repoRoot = rawRepo ? rawRepo.trim() : "";
-      let worktreeRoot = rawWorktree ? rawWorktree.trim() : "";
-      let branch = body.branch ? body.branch.trim() : "";
-      if (cwd && (!repoRoot || !worktreeRoot || !branch)) {
-        const derived = resolveGitContext(cwd);
-        if (derived) {
-          if (!repoRoot && derived.repo_root) repoRoot = derived.repo_root;
-          if (!worktreeRoot && derived.worktree_root) worktreeRoot = derived.worktree_root;
-          if (!branch && derived.branch) branch = derived.branch;
-        }
-      }
+      const repoRoot = rawRepo ? rawRepo.trim() : "";
+      const worktreeRoot = rawWorktree ? rawWorktree.trim() : "";
+      const branch = body.branch ? body.branch.trim() : "";
       return {
         action: body.action,
         sessionId: body.sessionId.trim(),
@@ -752,6 +761,7 @@ function parseAgentsPayload(body) {
       if (!isOptionalString(body.projectRoot, 512)) return null;
       if (!isOptionalString(body.challengeId, 256)) return null;
       if (!isOptionalString(body.approvalToken, 256)) return null;
+      if (body.readOnlyTestLock !== undefined && typeof body.readOnlyTestLock !== "boolean") return null;
       if (body.allowedDirs !== undefined && !isStringArray(body.allowedDirs, 100, 512)) return null;
       return {
         action: body.action,
@@ -764,6 +774,7 @@ function parseAgentsPayload(body) {
         projectRoot: body.projectRoot ? body.projectRoot.trim() : "",
         ...(body.challengeId ? { challengeId: body.challengeId.trim() } : {}),
         ...(body.approvalToken ? { approvalToken: body.approvalToken.trim() } : {}),
+        ...(body.readOnlyTestLock !== undefined ? { readOnlyTestLock: body.readOnlyTestLock } : {}),
         ...(body.allowedDirs !== undefined ? { allowedDirs: body.allowedDirs.map((d) => d.trim()) } : {}),
       };
     }
@@ -1466,6 +1477,64 @@ function parseAgentsPayload(body) {
       };
     }
 
+    case "sandbox.status": {
+      if (!hasOnlyAllowedKeys(body, SANDBOX_STATUS_KEYS)) return null;
+      return { action: body.action };
+    }
+
+    case "sandbox.run": {
+      if (!hasOnlyAllowedKeys(body, SANDBOX_RUN_KEYS)) return null;
+      if (!isNonEmptyString(body.worktreeDir, 512)) return null;
+      if (!isOptionalString(body.projectRoot, 512)) return null;
+      if (!isOptionalString(body.cwd, 512)) return null;
+      const projectRoot = body.projectRoot ? body.projectRoot.trim() : "";
+      const cwd = body.cwd ? body.cwd.trim() : "";
+      if (!projectRoot && !cwd) return null;
+      const isStrCmd = isNonEmptyString(body.command, 16384);
+      const isArrCmd =
+        Array.isArray(body.command) &&
+        body.command.length > 0 &&
+        body.command.length <= 64 &&
+        body.command.every((part) => isNonEmptyString(part, 4096));
+      if (!isStrCmd && !isArrCmd) return null;
+      if (body.readOnlyPaths !== undefined && !isStringArray(body.readOnlyPaths, 50, 512)) {
+        return null;
+      }
+      const timeoutMs = clampInt(body.timeoutMs, 100, 120000, undefined);
+      if (timeoutMs === null) return null;
+      if (body.env !== undefined) {
+        if (!body.env || typeof body.env !== "object" || Array.isArray(body.env)) return null;
+        const envEntries = Object.entries(body.env);
+        if (envEntries.length > 32) return null;
+        for (const [k, v] of envEntries) {
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return null;
+          if (typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") return null;
+          const s = String(v);
+          if (s.length > 1024 || s.includes("\0")) return null;
+        }
+      }
+      if (body.readOnlyTestLock !== undefined && typeof body.readOnlyTestLock !== "boolean") {
+        return null;
+      }
+      if (body.sessionId !== undefined && !isNonEmptyString(body.sessionId, 128)) return null;
+      if (body.challengeId !== undefined && !isNonEmptyString(body.challengeId, 256)) return null;
+      if (body.approvalToken !== undefined && !isNonEmptyString(body.approvalToken, 256)) return null;
+      return {
+        action: body.action,
+        worktreeDir: body.worktreeDir.trim(),
+        projectRoot,
+        cwd,
+        command: isStrCmd ? body.command.trim() : body.command.map((part) => part.trim()),
+        readOnlyPaths: body.readOnlyPaths ? body.readOnlyPaths.map((p) => p.trim()) : [],
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(body.env !== undefined ? { env: body.env } : {}),
+        readOnlyTestLock: body.readOnlyTestLock === true,
+        ...(body.sessionId ? { sessionId: body.sessionId.trim() } : {}),
+        ...(body.challengeId ? { challengeId: body.challengeId.trim() } : {}),
+        ...(body.approvalToken ? { approvalToken: body.approvalToken.trim() } : {}),
+      };
+    }
+
     case "build.lock.acquire": {
       if (!hasOnlyAllowedKeys(body, BUILD_LOCK_ACQUIRE_KEYS)) return null;
       if (!isNonEmptyString(body.sessionId, 128)) return null;
@@ -1696,6 +1765,8 @@ const ADMIN_ONLY_ACTIONS = new Set([
   "agent.sweep",
   "steering.push",
   "steering.clear",
+  "sandbox.status",
+  "sandbox.run",
   "worktree.ensure",
   "merge.enqueue",
   "merge.process",
@@ -1970,6 +2041,91 @@ export async function GET(request) {
   }
 }
 
+function runShellEvaluation(command, options = {}) {
+  let evalFn = null;
+  try {
+    if (typeof shellGuardMod.evaluateShellCommand === "function") {
+      evalFn = shellGuardMod.evaluateShellCommand;
+    }
+  } catch {}
+  if (evalFn) {
+    return evalFn(command, options);
+  }
+  const findings =
+    typeof shellGuardMod.classifyShellCommand === "function"
+      ? shellGuardMod.classifyShellCommand(command, options)
+      : [];
+  const list = Array.isArray(findings) ? findings : [];
+  const blocked = list.filter((f) => f && f.verdict === "block");
+  if (blocked.length > 0) {
+    return {
+      allowed: false,
+      verdict: "block",
+      requires2fa: blocked.some((f) => Boolean(f.requires2fa)),
+      reason: blocked.map((f) => f.reason).join("; "),
+      findings: list,
+    };
+  }
+  return {
+    allowed: true,
+    verdict: list.length > 0 ? "warn" : "allow",
+    findings: list,
+  };
+}
+
+function resolveContainedBaseDir(dirPath) {
+  if (!dirPath) return null;
+  try {
+    const resolved = path.resolve(dirPath);
+    const real = fs.realpathSync(resolved);
+    if (real === path.parse(real).root) return null;
+    if (!fs.statSync(real).isDirectory()) return null;
+    return real;
+  } catch {
+    return null;
+  }
+}
+
+function isWithinBaseDir(baseDir, candidateDir) {
+  const rel = path.relative(baseDir, candidateDir);
+  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function resolveValidatedWorktreeDir(worktreeDir, projectRoot, cwd) {
+  const bases = [];
+  if (projectRoot) {
+    const realRoot = resolveContainedBaseDir(projectRoot);
+    if (!realRoot) return null;
+    bases.push(realRoot);
+  }
+  if (cwd) {
+    const realCwd = resolveContainedBaseDir(cwd);
+    if (!realCwd) return null;
+    bases.push(realCwd);
+  }
+  if (bases.length === 0) return null;
+  try {
+    const targetCandidate = path.isAbsolute(worktreeDir)
+      ? path.resolve(worktreeDir)
+      : path.resolve(bases[0], worktreeDir);
+    const realWorktree = fs.realpathSync(targetCandidate);
+    if (!fs.statSync(realWorktree).isDirectory()) return null;
+    for (const base of bases) {
+      if (!isWithinBaseDir(base, realWorktree)) return null;
+    }
+    return realWorktree;
+  } catch {
+    return null;
+  }
+}
+
+function formatCommandForGuard(command) {
+  if (typeof command === "string") return command;
+  return command
+    .map((part) => (/[\s"'\\$`|;&<>(){}\n]/.test(part) ? `'${part.replace(/'/g, "'\\''")}'` : part))
+    .join(" ");
+}
+
 function notifyBoardMutation(parsed) {
   emitBoardEvent({
     action: parsed.action,
@@ -2012,8 +2168,20 @@ export async function POST(request) {
   try {
     switch (parsed.action) {
       case "agent.register": {
-        const res = await registerAgent(parsed);
-        notifyBoardMutation(parsed);
+        let registerPayload = parsed;
+        if (parsed.cwd && (!parsed.repoRoot || !parsed.worktreeRoot || !parsed.branch)) {
+          const derived = resolveGitContext(parsed.cwd);
+          if (derived) {
+            registerPayload = {
+              ...parsed,
+              ...(!parsed.repoRoot && derived.repo_root ? { repoRoot: derived.repo_root } : {}),
+              ...(!parsed.worktreeRoot && derived.worktree_root ? { worktreeRoot: derived.worktree_root } : {}),
+              ...(!parsed.branch && derived.branch ? { branch: derived.branch } : {}),
+            };
+          }
+        }
+        const res = await registerAgent(registerPayload);
+        notifyBoardMutation(registerPayload);
         return jsonResponse(res, 200);
       }
       case "agent.heartbeat": {
@@ -2125,25 +2293,37 @@ export async function POST(request) {
           parsed.sessionId && parsed.sessionId !== "__anonymous__"
             ? getSessionTaint(parsed.sessionId)
             : null;
-        const shellGuard = parsed.command
-          ? classifyShellCommand(parsed.command, {
+        const evalResult = parsed.command
+          ? runShellEvaluation(parsed.command, {
               cwd: parsed.cwd || parsed.projectRoot || "",
               taintContext,
               sessionId: parsed.sessionId,
               challengeId: parsed.challengeId,
               approvalToken: parsed.approvalToken,
+              readOnlyTestLock: parsed.readOnlyTestLock === true,
             })
           : null;
+        const shellGuard = evalResult ? evalResult.findings : null;
         const taintBlockedFindings = Array.isArray(shellGuard)
           ? shellGuard.filter((f) => f && f.verdict === "block")
           : [];
-        const taintBlocked = taintBlockedFindings.length > 0;
+        const isTestLockBlock = Boolean(
+          evalResult &&
+            evalResult.allowed === false &&
+            typeof evalResult.op === "string" &&
+            evalResult.op.endsWith("_test_lock")
+        );
+        const taintBlocked =
+          taintBlockedFindings.length > 0 ||
+          Boolean(evalResult && evalResult.allowed === false);
         const taintBlockReason = taintBlocked
-          ? taintBlockedFindings.map((f) => f.reason).join("; ")
+          ? taintBlockedFindings.map((f) => f.reason).filter(Boolean).join("; ") ||
+            String(evalResult?.reason || "")
           : "";
         const override = !taintBlocked ? consumeOverrideToken(parsed.sessionId) : null;
         const conflicts = await checkConflicts({
           ...parsed,
+          readOnlyTestLock: undefined,
           challengeId: undefined,
           approvalToken: undefined,
         });
@@ -2274,7 +2454,13 @@ export async function POST(request) {
               taintBlocked,
               ...(scopeFenceBlocked ? { scopeFenceBlocked: true } : {}),
               ...(workspaceBlocked ? { workspaceDenied: true } : {}),
-              ...(taintBlocked || policyBlocked ? { ...(taintBlocked ? { taintBlockReason } : {}), policy: "block" } : {}),
+              ...(taintBlocked || policyBlocked
+                ? {
+                    ...(taintBlocked ? { taintBlockReason } : {}),
+                    policy: "block",
+                    ...(taintBlocked && (isTestLockBlock || taintBlockReason) ? { reason: taintBlockReason } : {}),
+                  }
+                : {}),
               ...(conflictRoom ? { conflictRoom } : {}),
             },
             200
@@ -2558,6 +2744,57 @@ export async function POST(request) {
       case "steering.clear": {
         const result = clearSteeringSession(parsed.sessionId);
         return jsonResponse({ ok: true, ...result }, 200);
+      }
+      case "sandbox.status": {
+        return jsonResponse({ ok: true, available: isBwrapAvailable() }, 200);
+      }
+      case "sandbox.run": {
+        const validatedWorktree = resolveValidatedWorktreeDir(
+          parsed.worktreeDir,
+          parsed.projectRoot,
+          parsed.cwd
+        );
+        if (!validatedWorktree) {
+          return jsonResponse({ error: "Invalid worktreeDir outside projectRoot/cwd" }, 400);
+        }
+        const taintContext =
+          parsed.sessionId && parsed.sessionId !== "__anonymous__"
+            ? getSessionTaint(parsed.sessionId)
+            : null;
+        const guardCommand = formatCommandForGuard(parsed.command);
+        const evalResult = runShellEvaluation(guardCommand, {
+          cwd: validatedWorktree,
+          taintContext,
+          sessionId: parsed.sessionId,
+          challengeId: parsed.challengeId,
+          approvalToken: parsed.approvalToken,
+          readOnlyTestLock: parsed.readOnlyTestLock,
+        });
+        if (evalResult.allowed === false) {
+          return jsonResponse(
+            {
+              ok: false,
+              blocked: true,
+              taintBlocked: true,
+              policy: "block",
+              reason: evalResult.reason || "Blocked by shellGuard",
+              shellGuard: evalResult.findings,
+            },
+            403
+          );
+        }
+        const result = await runInBwrapSandbox({
+          worktreeDir: validatedWorktree,
+          readOnlyPaths: parsed.readOnlyPaths,
+          allowNet: false,
+          command: parsed.command,
+          ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+          ...(parsed.env !== undefined ? { env: parsed.env } : {}),
+        });
+        return jsonResponse(
+          { ok: result.ok, blocked: false, ...result },
+          result.error === "bwrap_unavailable" ? 503 : 200
+        );
       }
       case "build.lock.acquire": {
         const res = await acquireBuildLock(parsed);

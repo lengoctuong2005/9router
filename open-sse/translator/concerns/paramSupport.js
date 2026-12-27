@@ -1,4 +1,5 @@
-import { getCapabilitiesForModel } from "../../providers/capabilities.js";
+import { getCapabilitiesForModel, isGemini4Model } from "../../providers/capabilities.js";
+import { sanitizeGemini4Request } from "./gemini4Guard.js";
 
 // Strip request params a given provider/model rejects upstream (e.g. HTTP 400).
 // Config-driven: add a rule instead of scattering `delete body.x` across executors.
@@ -59,6 +60,20 @@ const STRIP_RULES = [
   // Current OpenAI models (gpt-5.x / gpt-6.x) reject `max_tokens` with HTTP 400
   // ("Use 'max_completion_tokens' instead"). Clients send `max_tokens`, so rename it.
   { provider: "openai", renameParams: { max_tokens: "max_completion_tokens" } },
+  {
+    match: isGemini4Model,
+    drop: [
+      "cachedContent",
+      "cachedContents",
+      "thinking_budget",
+      "thinkingBudget",
+      "temperature",
+      "topP",
+      "top_p",
+      "topK",
+      "top_k",
+    ],
+  },
 ];
 
 // Test a rule's match (regex or predicate) against the model id.
@@ -131,6 +146,9 @@ export function stripUnsupportedParams(provider, model, body) {
         clampNumber(body, "max_output_tokens", ceiling);
       }
     }
+  }
+  if (isGemini4Model(model)) {
+    sanitizeGemini4Request(body, model);
   }
   return body;
 }

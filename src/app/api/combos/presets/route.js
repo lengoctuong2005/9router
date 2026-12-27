@@ -1,14 +1,19 @@
-import { NextResponse } from "next/server";
-import { getCombos, createCombo, getProviderConnections } from "@/lib/localDb";
+import { authorizeAdminRequest, jsonResponse } from "@/lib/auth/nativeAdminGuard";
+import {
+  getCombos,
+  createCombo,
+  getProviderConnections,
+  getSettings,
+  updateSettings,
+} from "@/lib/localDb";
 import { buildPresetItems, PRESET_SOURCES } from "@/lib/comboPresets";
 import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 
+export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/**
- * Resolve live Cursor catalog from the first active cursor connection, if any.
- * @returns {Promise<Array<{id: string, name?: string}>|null>}
- */
+const DEDICATED_ADMIN_ORIGIN_KEYS = ["COMBOS_ADMIN_ORIGIN", "ADMIN_ORIGIN"];
+
 async function fetchCursorLiveModels() {
   try {
     const connections = await getProviderConnections();
@@ -27,10 +32,6 @@ async function fetchCursorLiveModels() {
   }
 }
 
-/**
- * @param {string} source
- * @returns {Promise<{ name: string, models: string[], exists: boolean }[]>}
- */
 async function resolvePresetItems(source) {
   const combos = await getCombos();
   const existingNames = (combos || []).map((c) => c.name);
@@ -46,46 +47,74 @@ function parseSource(value) {
   return value;
 }
 
-// GET /api/combos/presets?source=cursor|claude — preview items
 export async function GET(request) {
+  const auth = await authorizeAdminRequest(request, {
+    requireWriteOrigin: false,
+    dedicatedOriginKeys: DEDICATED_ADMIN_ORIGIN_KEYS,
+  });
+  if (!auth.ok) return auth.response;
+
   try {
-    const { searchParams } = new URL(request.url);
+    const { searchParams } = new URL(request.url, "http://127.0.0.1");
     const source = parseSource(searchParams.get("source"));
     if (!source) {
-      return NextResponse.json(
-        { error: "source must be 'cursor' or 'claude'" },
-        { status: 400 }
+      return jsonResponse(
+        { error: "source must be 'cursor', 'claude', or 'gen-next'" },
+        400
       );
     }
 
     const items = await resolvePresetItems(source);
-    return NextResponse.json({
+    return jsonResponse({
       source,
       items,
       toCreate: items.filter((i) => !i.exists).length,
       toSkip: items.filter((i) => i.exists).length,
     });
-  } catch (error) {
-    console.log("Error previewing combo presets:", error);
-    return NextResponse.json({ error: "Failed to preview combo presets" }, { status: 500 });
+  } catch {
+    return jsonResponse({ error: "Failed to preview combo presets" }, 500);
   }
 }
 
-// POST /api/combos/presets — create missing combos for a source
 export async function POST(request) {
+  const auth = await authorizeAdminRequest(request, {
+    requireWriteOrigin: true,
+    dedicatedOriginKeys: DEDICATED_ADMIN_ORIGIN_KEYS,
+  });
+  if (!auth.ok) return auth.response;
+
+  const mediaType = (request.headers?.get?.("content-type") || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (mediaType !== "application/json") {
+    return jsonResponse({ error: "Unsupported Content-Type" }, 415);
+  }
+
+  let body;
   try {
-    const body = await request.json().catch(() => ({}));
-    const source = parseSource(body?.source);
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: "Invalid JSON body" }, 400);
+  }
+
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return jsonResponse({ error: "Invalid request payload" }, 400);
+  }
+
+  try {
+    const source = parseSource(body.source);
     if (!source) {
-      return NextResponse.json(
-        { error: "source must be 'cursor' or 'claude'" },
-        { status: 400 }
+      return jsonResponse(
+        { error: "source must be 'cursor', 'claude', or 'gen-next'" },
+        400
       );
     }
 
     const items = await resolvePresetItems(source);
     const created = [];
     const skipped = [];
+    const strategyUpdates = {};
 
     for (const item of items) {
       if (item.exists) {
@@ -94,17 +123,54 @@ export async function POST(request) {
       }
       const combo = await createCombo({ name: item.name, models: item.models });
       created.push(combo);
+      const strategyPatch = {};
+      if (typeof item.strategy === "string" && item.strategy.trim()) {
+        strategyPatch.fallbackStrategy = item.strategy.trim();
+      }
+      if (typeof item.judgeModel === "string" && item.judgeModel.trim()) {
+        strategyPatch.judgeModel = item.judgeModel.trim();
+      }
+      if (typeof item.gearboxAuto === "boolean") {
+        strategyPatch.gearboxAuto = item.gearboxAuto;
+      }
+      if (typeof item.banditRouting === "boolean") {
+        strategyPatch.banditRouting = item.banditRouting;
+      }
+      if (Object.keys(strategyPatch).length > 0) {
+        const comboKey = combo?.name || item.name;
+        strategyUpdates[comboKey] = strategyPatch;
+      }
     }
 
-    return NextResponse.json({
+    if (Object.keys(strategyUpdates).length > 0) {
+      const currentSettings = await getSettings();
+      const existingStrategies =
+        currentSettings?.comboStrategies &&
+        typeof currentSettings.comboStrategies === "object" &&
+        !Array.isArray(currentSettings.comboStrategies)
+          ? currentSettings.comboStrategies
+          : {};
+      const nextComboStrategies = { ...existingStrategies };
+      for (const [comboName, patch] of Object.entries(strategyUpdates)) {
+        const prev =
+          existingStrategies[comboName] &&
+          typeof existingStrategies[comboName] === "object" &&
+          !Array.isArray(existingStrategies[comboName])
+            ? existingStrategies[comboName]
+            : {};
+        nextComboStrategies[comboName] = { ...prev, ...patch };
+      }
+      await updateSettings({ comboStrategies: nextComboStrategies });
+    }
+
+    return jsonResponse({
       source,
       created,
       skipped,
       createdCount: created.length,
       skippedCount: skipped.length,
     });
-  } catch (error) {
-    console.log("Error creating combo presets:", error);
-    return NextResponse.json({ error: "Failed to create combo presets" }, { status: 500 });
+  } catch {
+    return jsonResponse({ error: "Failed to create combo presets" }, 500);
   }
 }

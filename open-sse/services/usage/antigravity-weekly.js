@@ -5,6 +5,9 @@
 
 import { U, parseResetTime, fetchWithTimeout } from "./shared.js";
 import { ANTIGRAVITY_IDE_USER_AGENT, ANTIGRAVITY_IDE_VERSION } from "../../providers/shared.js";
+import { GEMINI4_QUOTA_WEIGHTS, getGemini4QuotaWeight } from "../../translator/concerns/gemini4Guard.js";
+
+export { GEMINI4_QUOTA_WEIGHTS, getGemini4QuotaWeight };
 
 // — Weekly quota summary config ——————————————————————————————
 const WEEKLY_CONFIG = {
@@ -107,6 +110,7 @@ export function parseWeeklyQuotaSummary(data) {
             remainingPercentage: remainingFraction * 100,
             unlimited: false,
             displayName: target.displayName,
+            ...(target.key.startsWith("gemini_") ? { quotaWeights: { ...GEMINI4_QUOTA_WEIGHTS } } : {}),
           };
           break;
         }

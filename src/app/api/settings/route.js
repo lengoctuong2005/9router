@@ -19,6 +19,7 @@ const NUMERIC_BOUNDS = {
   modelsCacheTtlSec: [0, 300],
   upstreamConnectTimeoutMs: [5000, 180000],
   mcpBridgeIdleTimeoutSec: [30, 1800],
+  toolPruningMaxTools: [4, 64],
 };
 
 export async function GET() {

@@ -90,7 +90,7 @@ describe("imported web prompts & 23-source coverage", () => {
 
   it("merges verified imported prompts with existing entries and enforces hygiene and provenance", () => {
     expect(IMPORTED_CATALOG_PROMPTS).toHaveLength(145);
-    expect(PASTED_OPERATOR_PROMPTS).toHaveLength(7);
+    expect(PASTED_OPERATOR_PROMPTS).toHaveLength(8);
     expect(CODILA_CURATED_PROMPTS).toHaveLength(9);
 
     const seenIds = new Set([
@@ -109,7 +109,7 @@ describe("imported web prompts & 23-source coverage", () => {
     }
 
     const all = queryExternalCatalog({ limit: 200 });
-    expect(all).toHaveLength(163);
+    expect(all).toHaveLength(164);
     const localPrompts = queryExternalCatalog({ source: "user-provided" });
     expect(localPrompts.map((p) => p.id)).toEqual(["local-aero-fable-51", "local-aero-manus-lite"]);
     for (const prompt of localPrompts) {

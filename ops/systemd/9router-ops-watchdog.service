@@ -1,0 +1,6 @@
+[Unit]
+Description=9router-ops health watchdog
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/9router-ops heal --quiet

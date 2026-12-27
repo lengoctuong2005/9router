@@ -1,11 +1,23 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { redactSecretText } from "open-sse/utils/secretRedactor.js";
 import { listAgents } from "@/lib/agents/agentBoard";
+
+const require = createRequire(import.meta.url);
+
+function openPromptDatabase(dbPath) {
+  const [maj, min] = process.versions.node.split(".").map(Number);
+  if (maj > 22 || (maj === 22 && min >= 5)) {
+    const { DatabaseSync } = require("node:sqlite");
+    return new DatabaseSync(dbPath);
+  }
+  const BetterSqlite3 = require("better-sqlite3");
+  return new BetterSqlite3(dbPath);
+}
 
 const MAX_PROMPT_CHARS = 32768;
 const RETENTION_DAYS = 180;
@@ -159,7 +171,7 @@ function getDb() {
   }
   closePromptVaultDb();
   ensureParentDir(dbPath);
-  const db = new DatabaseSync(dbPath);
+  const db = openPromptDatabase(dbPath);
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;

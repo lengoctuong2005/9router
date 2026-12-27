@@ -216,6 +216,78 @@ export const TABLES = {
       updated_at: "INTEGER NOT NULL",
     },
   },
+  model_drift_overrides: {
+    columns: {
+      key: "TEXT PRIMARY KEY",
+      provider: "TEXT NOT NULL",
+      model: "TEXT NOT NULL",
+      override_json: "TEXT NOT NULL",
+      hits: "INTEGER DEFAULT 1",
+      updated_at: "INTEGER NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_mdo_provider_model ON model_drift_overrides(provider, model)",
+    ],
+  },
+  routing_bandit_stats: {
+    columns: {
+      arm_key: "TEXT PRIMARY KEY",
+      context_bucket: "TEXT NOT NULL",
+      model: "TEXT NOT NULL",
+      alpha: "REAL DEFAULT 1.0",
+      beta: "REAL DEFAULT 1.0",
+      avg_latency_ms: "REAL DEFAULT 0",
+      avg_cost_usd: "REAL DEFAULT 0",
+      brier_sum: "REAL DEFAULT 0",
+      brier_count: "INTEGER DEFAULT 0",
+      updated_at: "INTEGER NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_rbs_context ON routing_bandit_stats(context_bucket)",
+    ],
+  },
+  execution_dag_nodes: {
+    columns: {
+      node_id: "TEXT PRIMARY KEY",
+      parent_id: "TEXT",
+      session_id: "TEXT NOT NULL",
+      step_index: "INTEGER NOT NULL",
+      context_hash: "TEXT NOT NULL",
+      tool_io_hash: "TEXT NOT NULL",
+      git_tree_hash: "TEXT",
+      oracle_verdict: "TEXT",
+      model: "TEXT",
+      meta_json: "TEXT",
+      created_at: "INTEGER NOT NULL",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_edn_session_step ON execution_dag_nodes(session_id, step_index)",
+      "CREATE INDEX IF NOT EXISTS idx_edn_parent ON execution_dag_nodes(parent_id)",
+    ],
+  },
+  pure_action_cache: {
+    columns: {
+      action_key: "TEXT PRIMARY KEY",
+      tool_name: "TEXT NOT NULL",
+      input_hash: "TEXT NOT NULL",
+      subtree_hash: "TEXT",
+      seed: "TEXT",
+      result_json: "TEXT NOT NULL",
+      proof_digest: "TEXT NOT NULL",
+      created_at: "INTEGER NOT NULL",
+      expires_at: "INTEGER",
+    },
+    indexes: [
+      "CREATE INDEX IF NOT EXISTS idx_pac_expires ON pure_action_cache(expires_at)",
+    ],
+  },
+  taint_capability_revocations: {
+    columns: {
+      token_id: "TEXT PRIMARY KEY",
+      reason: "TEXT",
+      revoked_at: "INTEGER NOT NULL",
+    },
+  },
 };
 
 export function buildCreateTableSql(name, def) {

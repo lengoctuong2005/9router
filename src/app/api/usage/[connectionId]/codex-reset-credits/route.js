@@ -1,8 +1,9 @@
 // Ensure proxyFetch is loaded to patch globalThis.fetch
 import "open-sse/index.js";
 
-import { getProviderConnectionById } from "@/lib/localDb";
+import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
 import { consumeCodexRateLimitResetCredit, getCodexRateLimitResetCredits } from "open-sse/services/usage.js";
+import { buildClearModelLocksUpdate } from "open-sse/services/accountFallback.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { refreshAndUpdateCredentials } from "../route.js";
 
@@ -47,6 +48,13 @@ function getResponseForConsumeResult(result, redeemRequestId) {
   }, { status: result.status >= 400 && result.status < 500 ? result.status : 502 });
 }
 
+async function clearLocalRateLimitLocks(connection) {
+  await updateProviderConnection(connection.id, {
+    testStatus: "active",
+    ...buildClearModelLocksUpdate(connection),
+  });
+}
+
 async function getCodexConnection(connectionId) {
   const connection = await getProviderConnectionById(connectionId);
   if (!connection) {
@@ -65,11 +73,12 @@ async function getCodexConnection(connectionId) {
 
   const proxyConfig = await resolveConnectionProxyConfig(connection.providerSpecificData);
   const proxyOptions = {
+    proxyPoolId: proxyConfig.proxyPoolId || null,
     connectionProxyEnabled: proxyConfig.connectionProxyEnabled === true,
     connectionProxyUrl: proxyConfig.connectionProxyUrl || "",
     connectionNoProxy: proxyConfig.connectionNoProxy || "",
     vercelRelayUrl: proxyConfig.vercelRelayUrl || "",
-    strictProxy: false,
+    strictProxy: proxyConfig.strictProxy === true,
   };
 
   return { connection, isOAuth, proxyOptions };
@@ -144,6 +153,14 @@ export async function POST(request, { params }) {
         consumeResult = await consumeCodexRateLimitResetCredit(connection.accessToken, redeemRequestId, proxyOptions);
       } catch (retryError) {
         console.warn(`[Codex Reset Credits] force refresh failed: ${retryError.message}`);
+      }
+    }
+
+    if (consumeResult.ok) {
+      try {
+        await clearLocalRateLimitLocks(connection);
+      } catch (error) {
+        console.warn(`[Codex Reset Credits] failed to clear local locks: ${error.message}`);
       }
     }
 

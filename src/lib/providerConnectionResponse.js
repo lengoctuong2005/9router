@@ -1,7 +1,15 @@
-import { AI_PROVIDERS } from "@/shared/constants/providers";
+function maskProxyUrlCredentials(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.protocol}//${parsed.hostname}${parsed.port ? `:${parsed.port}` : ""}`;
+  } catch {
+    return rawUrl;
+  }
+}
 
 export function usesAwsCredentialForm(provider) {
-  return AI_PROVIDERS[provider]?.credentialForm === "aws";
+  return provider === "bedrock" || provider === "bedrock-xai";
 }
 
 export function toProviderConnectionResponse(connection) {
@@ -11,10 +19,20 @@ export function toProviderConnectionResponse(connection) {
     return safe;
   }
 
-  // Credentials that live inside providerSpecificData must never reach the client.
-  const { sessionToken, opendesignControlKey, ...providerSpecificData } = connection.providerSpecificData;
-  if (!usesAwsCredentialForm(connection.provider) && opendesignControlKey === undefined) {
-    return safe;
+  const {
+    sessionToken,
+    opendesignControlKey,
+    mimoPassToken,
+    copilotToken,
+    zaiBusinessToken,
+    zcodeJwtToken,
+    cookie,
+    ...rest
+  } = connection.providerSpecificData;
+
+  const providerSpecificData = { ...rest };
+  if (typeof providerSpecificData.connectionProxyUrl === "string" && providerSpecificData.connectionProxyUrl) {
+    providerSpecificData.connectionProxyUrl = maskProxyUrlCredentials(providerSpecificData.connectionProxyUrl);
   }
 
   return { ...safe, providerSpecificData };
