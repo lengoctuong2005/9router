@@ -220,6 +220,12 @@ function hasForeignServerToolUseId(block) {
 // 5. server_tool_use blocks carrying a foreign (non-srvtoolu_) id → rejected outright
 const MID_CONVERSATION_SYSTEM_MODEL = /^claude-(opus|fable|sonnet-5-5|haiku-5-5)/;
 
+// Newer Claude models accept role:"system" turns behind the
+// mid-conversation-system beta. Keeping them preserves operator-level
+// authority; folding them into a user turn changes their meaning. Only keep
+// them when the shape is one Anthropic accepts: a top-level system prompt,
+// tools, the model capability, and at least one real user turn before the
+// first system message.
 export function shouldUseMidConversationSystem(body, model = "") {
   const hasSystem = typeof body?.system === "string"
     ? body.system.trim().length > 0
@@ -261,7 +267,8 @@ export function normalizeClaudePassthrough(body, model = "", provider = null) {
   // 4. Fold mid-conversation system messages into the neighbouring turn.
   // Hoisting them into body.system would insert volatile content (token counters,
   // reminders) ahead of the whole conversation and invalidate the prefix cache on
-  // every request. Folding in place keeps the cached prefix stable.
+  // every request. Folding in place keeps the cached prefix stable. Models that
+  // accept the mid-conversation-system beta keep the role intact instead.
   if (Array.isArray(body.messages) && !keepSystemRole) {
     const messages = [];
     for (const msg of body.messages) {

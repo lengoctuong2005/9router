@@ -39,6 +39,8 @@ export default {
     quirks: {
       cloakToolsOnOAuth: true,
     },
+    // A transport reset never reached the model; retrying three times only
+    // adds latency. One fresh-socket attempt is enough.
     retry: {
       502: { attempts: 1, delayMs: 0 },
     },

@@ -164,6 +164,7 @@ function isSchemaObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+// A properties map is a collection of child schemas, never a schema itself.
 function forEachSubschema(schema, visit) {
   if (isSchemaObject(schema.properties)) Object.values(schema.properties).forEach(visit);
   if (isSchemaObject(schema.items)) visit(schema.items);

@@ -8,6 +8,8 @@ import Button from "@/shared/components/Button";
 import Badge from "@/shared/components/Badge";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, AI_PROVIDERS } from "@/shared/constants/providers";
 import Select from "@/shared/components/Select";
+import AzureDeploymentPoolFields from "@/shared/components/AzureDeploymentPoolFields";
+import { getAzureDeploymentPool, parseAzureDeploymentNames } from "open-sse/providers/azureDeployment.js";
 
 function EditConnectionForm({ connection, onSave, onClose, onReconnect }) {
   const psd = connection.providerSpecificData || {};
@@ -24,6 +26,8 @@ function EditConnectionForm({ connection, onSave, onClose, onReconnect }) {
     azureEndpoint: psd.azureEndpoint || "",
     apiVersion: psd.apiVersion || "2024-10-01-preview",
     deployment: psd.deployment || "",
+    deploymentMode: psd.deploymentMode === "pool" ? "pool" : "fixed",
+    deploymentNames: getAzureDeploymentPool(psd).join(", "),
     organization: psd.organization || "",
   });
   const [cloudflareData, setCloudflareData] = useState({
@@ -49,6 +53,7 @@ function EditConnectionForm({ connection, onSave, onClose, onReconnect }) {
 
   const isOAuth = connection.authType === "oauth";
   const isAzure = connection.provider === "azure";
+  const azurePool = parseAzureDeploymentNames(azureData.deploymentNames);
   const isCloudflareAi = connection.provider === "cloudflare-ai";
   const usesAwsCredentialForm = providerCfg?.credentialForm === "aws";
   const isCompatible =
@@ -157,6 +162,9 @@ function EditConnectionForm({ connection, onSave, onClose, onReconnect }) {
           azureEndpoint: azureData.azureEndpoint,
           apiVersion: azureData.apiVersion,
           deployment: azureData.deployment,
+          deploymentMode: azureData.deploymentMode,
+          ...(azureData.deploymentMode === "pool" ? { enabledModels: azurePool } : {}),
+          ...(azureData.deploymentMode === "fixed" && psd.deploymentMode === "pool" ? { enabledModels: [] } : {}),
           organization: azureData.organization,
         };
       }
@@ -263,6 +271,7 @@ function EditConnectionForm({ connection, onSave, onClose, onReconnect }) {
               placeholder="2024-10-01-preview"
               hint="Azure OpenAI API version to use"
             />
+            <AzureDeploymentPoolFields data={azureData} onChange={setAzureData} />
             <Input
               label="Organization"
               value={azureData.organization}
@@ -349,7 +358,7 @@ function EditConnectionForm({ connection, onSave, onClose, onReconnect }) {
       )}
 
       <div className="flex gap-2">
-        <Button onClick={handleSubmit} fullWidth disabled={saving}>{saving ? "Saving..." : "Save"}</Button>
+        <Button onClick={handleSubmit} fullWidth disabled={saving || (isAzure && azureData.deploymentMode === "pool" && !azurePool.length)}>{saving ? "Saving..." : "Save"}</Button>
         <Button onClick={onClose} variant="ghost" fullWidth>Cancel</Button>
       </div>
     </div>

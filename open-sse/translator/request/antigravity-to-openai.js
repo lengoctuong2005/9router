@@ -173,6 +173,7 @@ function convertContent(content) {
       textParts.push({ type: OPENAI_BLOCK.TEXT, text: part.text });
     }
 
+    // Inline data (text or images)
     if (part.inlineData) {
       const { mimeType, data } = part.inlineData;
       const mime = typeof mimeType === "string" ? mimeType.split(";")[0].trim().toLowerCase() : "";

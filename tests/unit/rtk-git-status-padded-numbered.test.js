@@ -1,7 +1,13 @@
+// rtk git-status autodetect: a 6-wide right-padded "N|content" gutter must not
+// be mistaken for `git status --porcelain`. Crush's View tool emits
+// `%6s|content`; with line numbers >= 100 and a large result, RE_PORCELAIN
+// matches `' ' ' ' ' '`, isMostlyPorcelain fires, and gitStatus replaces the
+// whole tool result with "clean — nothing to commit". (#5957)
 import { describe, it, expect } from "vitest";
 import { autoDetectFilter } from "../../open-sse/rtk/autodetect.js";
 import { gitStatus } from "../../open-sse/rtk/filters/gitStatus.js";
 
+// 40 lines, 6-wide padded number + "|", past MIN_COMPRESS_SIZE.
 function paddedNumberedView() {
   const lines = [];
   for (let i = 0; i < 40; i++) {

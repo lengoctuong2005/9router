@@ -1,3 +1,5 @@
+// Generic fallback: collapse consecutive duplicate lines + blank-line dedupe.
+// No line cap — upstream's collapse keeps the whole block.
 export function dedupLog(input) {
   const lines = input.split("\n");
   const out = [];

@@ -1,3 +1,6 @@
+// pytest output: keep FAILURES/ERRORS and everything after them verbatim.
+// Upstream drops the progress header; unlike upstream, no failure line is
+// truncated or capped.
 const RE_ANSI_CSI = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 const RE_FAILURE_HEADER = /^=+ (FAILURES|ERRORS) =+$/;
 

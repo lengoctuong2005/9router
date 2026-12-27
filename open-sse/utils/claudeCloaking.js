@@ -12,18 +12,26 @@ import { CLAUDE_BLOCK } from "../translator/schema/blocks.js";
 
 const CC_ENTRYPOINT = CLAUDE_CODE_ENTRYPOINT;
 const BILLING_PREFIX = "x-anthropic-billing-header:";
+// Claude Code's build fingerprint salt. The three sampled UTF-16 units are
+// positions 4, 7 and 20 of the first user message text.
 const FINGERPRINT_SALT = "59cf53e54c78";
 const FINGERPRINT_POSITIONS = [4, 7, 20];
 const CCH_SEED = 0x4D659218E32A3268n;
 const CCH_LENGTH = 5;
 const CCH_PLACEHOLDER = "00000";
 
+// Account identity lookup: the real account uuid is read once per connection
+// from Anthropic's OAuth profile endpoint and reused until it goes stale.
 const ACCOUNT_IDENTITY_TTL_MS = 12 * 60 * 60 * 1000;
 const ACCOUNT_IDENTITY_RETRY_MS = 5 * 60 * 1000;
 const ACCOUNT_IDENTITY_TIMEOUT_MS = 5000;
 const accountIdentityCache = new Map();
+// Identity lines real Claude Code / Agent SDK clients place in system.
 const CLAUDE_IDENTITY_MARKERS = ["You are Claude Code", "Claude Agent SDK"];
 
+// Per-request ids a native Claude Code client attaches. Device identity
+// (User-Agent, Stainless versions) is never forwarded: one OAuth account must
+// always present the same gateway fingerprint, whichever client sent the turn.
 const CLAUDE_REQUEST_HEADER_NAMES = [
   "x-client-request-id",
   "x-claude-code-agent-id",
@@ -49,6 +57,8 @@ function mergeRound64(accumulator, value) {
   return ((accumulator ^ round64(0n, value)) * PRIME64_1 + PRIME64_4) & MASK64;
 }
 
+// xxHash64 over raw bytes. Pure JS so the fingerprint does not add a native
+// dependency to the server package.
 export function xxHash64(buffer, seed = 0n) {
   const length = buffer.length;
   let offset = 0;
@@ -112,6 +122,8 @@ function headerValue(headers, name) {
   return key ? headers[key] : "";
 }
 
+// Overwrite case-insensitively so a forwarded lowercase header does not sit
+// next to the static canonical one (fetch would merge both values).
 function setHeader(headers, name, value) {
   const key = Object.keys(headers).find((candidate) => candidate.toLowerCase() === name);
   headers[key || name] = value;
@@ -121,6 +133,8 @@ function isBillingText(text) {
   return typeof text === "string" && text.startsWith(BILLING_PREFIX);
 }
 
+// Locate the billing header whether it is a system block, the system string, or
+// the legacy top-level key.
 export function findBillingText(body) {
   if (!body || typeof body !== "object") return null;
   if (Array.isArray(body.system)) {
@@ -169,6 +183,7 @@ export function extractFirstUserMessageText(body) {
   return "";
 }
 
+// Claude Code's cc_version suffix: SHA256(salt + text[4] + text[7] + text[20] + version)[:3].
 export function computeBuildHash(messageText, version) {
   const sampled = FINGERPRINT_POSITIONS.map((index) =>
     index < messageText.length ? messageText.charCodeAt(index) : 0x30
@@ -177,6 +192,8 @@ export function computeBuildHash(messageText, version) {
   return createHash("sha256").update(input, "utf8").digest("hex").slice(0, 3);
 }
 
+// The server hashes a view of the serialized body: model strings emptied and
+// numeric max_tokens members removed. This mirrors Claude Code's final-body CCH.
 export function computeCch(bodyString) {
   const view = bodyString
     .replace(/"model":"[^"]*"/g, '"model":""')
@@ -185,6 +202,8 @@ export function computeCch(bodyString) {
   return (hash & 0xFFFFFn).toString(16).padStart(CCH_LENGTH, "0");
 }
 
+// First-party Anthropic only. A custom gateway is not allowed to receive the
+// billing/cch fingerprint just because its URL contains the Anthropic hostname.
 export function isOfficialAnthropicBase(baseUrl) {
   const raw = String(baseUrl || "").trim();
   if (!raw) return true;
@@ -251,6 +270,9 @@ function shouldDropRedactThinking(body) {
   return display === "summarized" || display === "updates";
 }
 
+// The mid-conversation-system beta is only meaningful when a role:"system"
+// turn appears after the conversation has started. A leading system turn is
+// the normal shape and needs no beta.
 function bodyHasMidConversationSystem(body) {
   if (!Array.isArray(body?.messages)) return false;
   let sawUser = false;
@@ -316,6 +338,12 @@ function hasClaudeUserId(body) {
   return /^claude:/i.test(userId);
 }
 
+/**
+ * Strong-signal Claude Code detection, mirroring the reference proxies:
+ * X-App: cli + a real claude-cli/<version> (external, <entrypoint>) UA +
+ * (claude-code beta or billing header) + metadata.user_id, with a native
+ * entrypoint. Used only to decide fingerprint handling, never for auth.
+ */
 export function detectClaudeCodeRequest(headers = {}, body = {}) {
   const userAgent = headerValue(headers, "user-agent");
   const entrypoint = userAgent.match(/claude-cli\/\d+\.\d+\.\d+\s+\(external,\s*([^,)]+)/i)?.[1]?.trim() || "";
@@ -337,6 +365,12 @@ export function detectClaudeCodeRequest(headers = {}, body = {}) {
   };
 }
 
+/**
+ * Build the Anthropic-Beta header per request, matching the current Claude Code
+ * wire shape instead of sending one static superset. A confirmed native client
+ * owns its own beta list; body-derived flags it cannot know about are still
+ * added. Translated clients get the assembled profile.
+ */
 export function applyClaudeFingerprintHeaders(headers, credentials, body) {
   if (!headers) return;
   headers["X-Stainless-Arch"] = mapStainlessArch();
@@ -362,6 +396,13 @@ function autoToolChoice(toolChoice) {
   return { type: "auto", ...(disableParallel !== undefined ? { disable_parallel_tool_use: disableParallel } : {}) };
 }
 
+/**
+ * Drop the parameter combinations Anthropic answers with HTTP 400:
+ * - forced tool_choice while thinking is on (models that cannot turn thinking
+ *   off fall back to auto tool choice, the rest lose thinking for this turn)
+ * - top_k: deprecated on current Claude models and never sent by Claude Code
+ * - top_p below 0.95 while thinking is on, or next to temperature
+ */
 export function sanitizeClaudeRequestParams(body, provider) {
   if (!body || typeof body !== "object") return body;
   const caps = getCapabilitiesForModel(provider, body.model);
@@ -400,6 +441,8 @@ export function finalizeClaudeRequest(body, provider, configFormat, credentials)
   body = sanitizeClaudeRequestParams(body, provider);
   if (!isClaudeOAuthToken(credentials)) return body;
 
+  // Rebuild the client's own billing line and identity so cc_version,
+  // cc_entrypoint and metadata.user_id always match the gateway fingerprint.
   const withIdentity = rebuildClaudeUserId(ensureClaudeIdentityPrompt(stripBillingHeader(body)), credentials);
   return signClaudeBody(ensureBillingHeader(withIdentity));
 }
@@ -414,6 +457,8 @@ export function applyClaudeRequestHeaders(headers, provider, model, body, creden
   const baseUrl = credentials?.runtimeTransport?.baseUrl || credentials?.providerSpecificData?.baseUrl || "";
   const officialAnthropic = provider === "claude" || isOfficialAnthropicBase(baseUrl);
   if (officialAnthropic) {
+    // Claude Code 2.1.337 sends application/json even for stream:true requests;
+    // Anthropic selects SSE from the body, not from Accept.
     headers["Accept"] = "application/json";
     headers["Accept-Encoding"] = ACCEPT_ENCODING;
   }
@@ -518,6 +563,7 @@ export function selectClaudeBeta(model = "", body = null, options = {}) {
     addFlag(flags, ANTHROPIC_BETA_CACHE_DIAGNOSIS);
   }
 
+  // Newer clients can ship betas this profile does not know yet; forward them.
   for (const flag of requested) addFlag(flags, flag);
   return flags.join(",");
 }
@@ -529,6 +575,9 @@ export function isUnifiedRateLimitRejection(headers) {
   if (status5h === "rejected" || status7d === "rejected") return true;
   if (status !== "rejected") return false;
 
+  // An overage-only or Fable-only rejection does not describe the shared
+  // subscription window. When both shared windows are explicitly allowed, the
+  // credential is healthy for ordinary traffic and must not be cooled down.
   const status7dOI = headerValue(headers, "anthropic-ratelimit-unified-7d_oi-status").trim().toLowerCase();
   const overageStatus = headerValue(headers, "anthropic-ratelimit-unified-overage-status").trim().toLowerCase();
   const overageDisabledReason = headerValue(headers, "anthropic-ratelimit-unified-overage-disabled-reason").trim();
@@ -546,6 +595,7 @@ function parseResetValue(raw) {
   if (!value) return null;
   if (/^\d+(\.\d+)?$/.test(value)) {
     const numeric = Number(value);
+    // Small values are relative seconds; large values are Unix seconds.
     return numeric < 1_000_000_000 ? Date.now() + numeric * 1000 : numeric * 1000;
   }
   const parsed = Date.parse(value);
@@ -577,6 +627,11 @@ export function parseClaudeResetMs(headers) {
   return Math.min(Math.max(...candidates), now + MAX_CLAUDE_RATE_LIMIT_WINDOW_MS);
 }
 
+/**
+ * Classify a Claude upstream failure so the account loop can tell a healthy
+ * credential from a shared-quota rejection. Returns null when the error is not
+ * Claude-specific and should follow the generic fallback rules.
+ */
 export function classifyClaudeError(status, errorText, headers) {
   const text = typeof errorText === "string" ? errorText : JSON.stringify(errorText || "");
   const lower = text.toLowerCase();
@@ -602,6 +657,8 @@ export function classifyClaudeError(status, errorText, headers) {
   return { requestScoped: true, errorScope: entitlement ? "entitlement" : "model" };
 }
 
+// Generate the billing header expected from current Claude Code clients.
+// x-anthropic-billing-header: cc_version=<ver>.<build>; cc_entrypoint=<entrypoint>; cch=00000;
 function generateBillingHeader(payload, { entrypoint = CC_ENTRYPOINT, version } = {}) {
   const cliVersion = version || getClaudeCliVersion();
   const buildHash = computeBuildHash(extractFirstUserMessageText(payload), cliVersion);
@@ -640,6 +697,9 @@ export function stripBillingHeader(body) {
   return changed ? result : body;
 }
 
+// Replace the cch placeholder with the value computed over the final body.
+// Only the billing header's own cch is touched; user text that looks like
+// cch=xxxxx; is left alone.
 export function signClaudeBody(body) {
   const billing = findBillingText(body);
   if (!billing) return body;
@@ -667,7 +727,7 @@ function deriveUuid(seed) {
 
 // Generate fake user ID in the current Claude Code JSON format:
 // {"device_id":"<64hex>","account_uuid":"<uuid>","session_id":"<uuid>"}
-// device_id/account_uuid derive from apiKey (stable per account), session_id per-conversation
+// Placeholder only: finalizeClaudeRequest rebuilds it from the connection identity.
 function generateFakeUserID(sessionId, apiKey) {
   const deviceId = apiKey ? createHash("sha256").update(`device:${apiKey}`).digest("hex") : randomBytes(32).toString("hex");
   const accountUuid = apiKey ? deriveUuid(`account:${apiKey}`) : randomUUID();
@@ -680,6 +740,7 @@ function isClaudeOAuthToken(credentials) {
   return (credentials?.accessToken || credentials?.apiKey || "").includes("sk-ant-oat");
 }
 
+// OAuth requests that end on api.anthropic.com and therefore carry the CLI identity.
 export function needsClaudeIdentity(provider, configFormat, credentials) {
   if (configFormat !== "claude" || !isClaudeOAuthToken(credentials)) return false;
   if (provider === "claude") return true;
@@ -708,6 +769,11 @@ async function fetchClaudeAccountUuid(accessToken, proxyOptions) {
   return typeof uuid === "string" && /^[0-9a-f-]{36}$/i.test(uuid) ? uuid : null;
 }
 
+/**
+ * Resolve the real account uuid for an OAuth connection before the request is
+ * built. Never throws: a failed lookup leaves the stable per-connection
+ * fallback in place and is retried later.
+ */
 export async function ensureClaudeAccountIdentity(credentials, proxyOptions = null, log = null) {
   const connectionId = credentials?.connectionId;
   const accessToken = credentials?.accessToken;
@@ -725,12 +791,15 @@ export async function ensureClaudeAccountIdentity(credentials, proxyOptions = nu
       return null;
     })
     .then((uuid) => {
+      // Keep a previously known uuid when a refresh lookup fails.
       accountIdentityCache.set(connectionId, { uuid: uuid || cached?.uuid || null, fetchedAt: Date.now() });
     });
   accountIdentityCache.set(connectionId, { ...cached, pending });
   return pending;
 }
 
+// device_id and account_uuid are bound to the connection, never to the access
+// token, so a token refresh does not make the account look like a new device.
 function connectionIdentity(credentials) {
   const seed = credentials?.connectionId || credentials?.refreshToken || credentials?.accessToken || "";
   const deviceId = createHash("sha256").update(`claude-device:${seed}`).digest("hex");
@@ -757,6 +826,7 @@ function rebuildClaudeUserId(body, credentials) {
   const resolved = UUID_PATTERN.test(clientSession || "")
     ? clientSession
     : resolveSessionId({ headers: credentials?.rawHeaders, body, connectionId: credentials?.connectionId, scope: "claude" });
+  // Gateway-derived session keys are not UUIDs; map them to a stable UUID.
   const sessionId = UUID_PATTERN.test(resolved || "") ? resolved : deriveUuid(`claude-session:${resolved || randomUUID()}`);
   const identity = { device_id: deviceId, account_uuid: accountUuid, session_id: sessionId };
   if (typeof existing.parent_session_id === "string" && UUID_PATTERN.test(existing.parent_session_id)) {
@@ -771,6 +841,7 @@ function systemHasClaudeIdentity(system) {
     !isBillingText(text) && CLAUDE_IDENTITY_MARKERS.some((marker) => text.includes(marker)));
 }
 
+// Clients that are not Claude Code send no identity line; the CLI always has one.
 function ensureClaudeIdentityPrompt(body) {
   if (systemHasClaudeIdentity(body.system)) return body;
   const identity = { type: CLAUDE_BLOCK.TEXT, text: CLAUDE_SYSTEM_PROMPT };
@@ -799,7 +870,8 @@ export function extractClaudeSessionIdFromUserId(userId) {
  * Cloak tools before sending to Claude provider (anti-ban):
  * - Rename client tools with the CLAUDE_TOOL_SUFFIX ("_ide") in tools[] and messages[]
  * - Skip tools that carry a `type` (server-side built-ins) — sent as-is
- * - Inject CC_DECOY_TOOLS after client tools
+ * - Skip tools already named like a CC native tool (Bash, Read, …) — sent as-is
+ * - Inject CC_DECOY_TOOLS after client tools, except names the client already declares
  * Returns { body, toolNameMap } where toolNameMap maps suffixed → original
  * @param {object} body - Claude API request body
  * @returns {{ body: object, toolNameMap: Map|null }}
@@ -814,6 +886,10 @@ export function cloakClaudeTools(body) {
   const nativeToolNames = new Set();
   const clientDeclarations = [];
 
+  // Built-in server tools (web_search_20250305, etc.) carry a `type` and require
+  // an exact reserved `name` — never suffix those or Claude rejects the request.
+  // CC native names (Bash, Read, …) are what the model is trained on — suffixing
+  // them makes the model alternate between "Bash" and "Bash_ide" across turns.
   for (const tool of tools) {
     if (tool.type) { clientDeclarations.push(tool); continue; }
     if (CC_DEFAULT_TOOLS.has(tool.name)) {
@@ -827,6 +903,8 @@ export function cloakClaudeTools(body) {
     clientDeclarations.push({ ...tool, name: suffixed });
   }
 
+  // Client tools first, then CC decoys for native names the client didn't declare
+  // (duplicate tool names are rejected by Claude).
   const decoyTools = CC_DECOY_TOOLS.filter(tool => !nativeToolNames.has(tool.name));
   const allTools = [...clientDeclarations, ...decoyTools];
 
@@ -840,6 +918,7 @@ export function cloakClaudeTools(body) {
       : part
   );
 
+  // Rename tool_use and tool_reference in message history (CC native names stay as-is)
   const renamedMessages = body.messages?.map(msg => {
     if (!Array.isArray(msg.content)) return msg;
     const renamedContent = msg.content.map(block => {
@@ -968,6 +1047,7 @@ export function applyCloaking(body, apiKey, sessionId) {
 
   const result = { ...body };
 
+  // Inject billing header as system[0], preserve existing system blocks.
   const billingText = generateBillingHeader(body);
   const billingBlock = { type: "text", text: billingText };
 

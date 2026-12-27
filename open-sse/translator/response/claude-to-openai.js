@@ -111,6 +111,9 @@ export function claudeToOpenAIResponse(chunk, state) {
         state.serverToolBlockIndex = -1;
         break;
       }
+      // A tool with no input streams no input_json_delta, so its arguments are
+      // still "". OpenAI clients parse arguments as JSON and reject "" (the
+      // non-streaming path already sends "{}"): close it as an empty object.
       const toolCall = state.toolCalls?.get(chunk.index);
       if (toolCall && toolCall.function.arguments === "") {
         toolCall.function.arguments = "{}";

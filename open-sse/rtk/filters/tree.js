@@ -1,6 +1,5 @@
 // Port of filter_tree_output (rtk/src/cmds/system/tree.rs:65-94)
 // Removes summary line (e.g. "5 directories, 23 files") and trailing blanks.
-
 export function tree(input) {
   const lines = input.split("\n");
   if (lines.length === 0) return input;

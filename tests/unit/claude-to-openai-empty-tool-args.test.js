@@ -1,8 +1,19 @@
+// A Claude tool call for a tool that takes no input streams no input_json_delta,
+// so the OpenAI-format stream carried `arguments: ""` and nothing else.
+// OpenAI-compatible clients parse the accumulated arguments as JSON and reject
+// "" (Mastra: 'Tool "x" received invalid arguments — the provided JSON could
+// not be parsed'). The non-streaming path already sends "{}".
 import { describe, it, expect } from "vitest";
 
 import { translateResponse, initState } from "../../open-sse/translator/index.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 
+/**
+ * Runs Claude stream events through the claude→openai response translator.
+ * Each chunk is serialized as it comes out, as the SSE stream does: the
+ * tool-call start chunk holds the live tool-call object, which later deltas
+ * mutate.
+ */
 function translate(events) {
   const state = initState(FORMATS.OPENAI);
   const out = [];
@@ -13,6 +24,7 @@ function translate(events) {
   return out;
 }
 
+/** Joins each tool call's streamed argument fragments, by tool-call index. */
 function argumentsByIndex(chunks) {
   const args = new Map();
   for (const chunk of chunks) {

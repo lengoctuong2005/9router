@@ -95,6 +95,8 @@ describe("criterion 4 — RSA decrypt works", () => {
     );
   });
 
+  // With the wrong key, OpenSSL's implicit rejection can make the PKCS#1 v1.5
+  // fallback return random bytes instead of throwing. Stubbed so it is deterministic.
   it.each(["", "k7#Q", "fifteen-chars!!", "sixteen chars éé"])(
     "rejects implausible PKCS#1 v1.5 fallback output %j",
     (garbage) => {

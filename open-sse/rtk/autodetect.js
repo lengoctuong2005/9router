@@ -1,6 +1,6 @@
 // Port of auto_detect_filter (rtk/src/cmds/system/pipe_cmd.rs:132-188) + JS extras
-// Detection order: git-log → git-diff → git-status → build-output → grep → find → tree → ls → search-list
-//                  → read-numbered → dedup-log → smart-truncate → null
+// Detection order: git-log → git-diff → git-status → pytest → go-test → build-output → grep → find
+//                  → tree → ls → search-list → read-numbered → dedup-log → smart-truncate → null
 import { DETECT_WINDOW, READ_NUMBERED_MIN_HIT_RATIO, SMART_TRUNCATE_MIN_LINES, DISABLED_FILTERS } from "./constants.js";
 import { gitDiff } from "./filters/gitDiff.js";
 import { gitStatus } from "./filters/gitStatus.js";
@@ -28,11 +28,14 @@ const RE_LS_ROW = /^[-dlbcps][rwx-]{9}/m;
 const RE_LS_TOTAL = /^total \d+$/m;
 const RE_PYTEST = /=== test session starts/;
 
+// Detected shapes whose filter is disabled stay uncompressed: falling through to
+// a later detector could mangle them differently (e.g. diff context as porcelain).
 export function autoDetectFilter(text) {
   const fn = detectFilter(text);
   return fn && DISABLED_FILTERS.has(fn.filterName) ? null : fn;
 }
 
+// Raw shape detection, ignoring DISABLED_FILTERS (kept for priority tests).
 export function detectFilter(text) {
   // Rust: floor_char_boundary to avoid UTF-8 split — JS .slice() by char is safe
   const head = text.length > DETECT_WINDOW ? text.slice(0, DETECT_WINDOW) : text;
@@ -41,6 +44,7 @@ export function detectFilter(text) {
   if (RE_GIT_DIFF.test(head) || RE_GIT_DIFF_HUNK.test(head)) return gitDiff;
   if (RE_GIT_STATUS.test(head)) return gitStatus;
 
+  // Test runners come before build output/grep, as upstream orders them.
   if (RE_PYTEST.test(head)) return pytest;
   if (isGoTestJson(head)) return goTest;
 
@@ -107,6 +111,8 @@ function isPathLike(line) {
 function isMostlyPorcelain(head) {
   const lines = head.split("\n").filter(l => l.trim());
   if (lines.length < 3) return false;
+  // Numbered lines ("N|content", e.g. a padded line-number gutter) are never
+  // porcelain, even though a padded number can mimic the two status columns. (#5957)
   const numHits = lines.filter(l => READ_NUMBERED_LINE_RE.test(l)).length;
   if (numHits / lines.length >= 0.6) return false;
   const hits = lines.filter(l => RE_PORCELAIN.test(l)).length;

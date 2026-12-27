@@ -8,7 +8,6 @@
 //   ? Untracked: N files
 //   conflicts: N files
 //   clean — nothing to commit
-
 export function gitStatus(input) {
   const lines = input.split("\n");
   if (lines.length === 0 || (lines.length === 1 && !lines[0].trim())) {
@@ -36,6 +35,7 @@ export function gitStatus(input) {
     // Porcelain branch header: "## main...origin/main"
     if (raw.startsWith("##")) { branch = raw.replace(/^##\s*/, ""); continue; }
 
+    // Long form groups untracked paths under this header, one bare path per line
     if (/^Untracked files:/.test(raw)) { inUntrackedSection = true; continue; }
     if (inUntrackedSection) {
       const path = raw.trim();
@@ -88,6 +88,9 @@ export function gitStatus(input) {
     // Handled implicitly: plain paths without markers are skipped (safer).
   }
 
+  // Nothing parsed as a status line, no branch, and no explicit "clean"
+  // marker → this was not git-status output. Return the input untouched
+  // instead of fabricating "clean — nothing to commit". (#5957)
   const hasCleanMarker = /nothing to commit/i.test(input);
   if (staged === 0 && modified === 0 && untracked === 0 && conflicts === 0 && !branch && !hasCleanMarker) {
     return input;

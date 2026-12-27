@@ -1,6 +1,10 @@
+// go test -json: keep the summary and every output line of a failed test
+// verbatim. Upstream keeps at most 5 lines per failure and truncates them;
+// this port never truncates failure output.
 const TEST_ACTIONS = new Set(["run", "pause", "cont", "pass", "bench", "fail", "output", "skip", "start", "build-output", "build-fail"]);
 
 function parseEvent(line) {
+  // test2json may prefix the first record with a UTF-8 BOM.
   const trimmed = line.trim().replace(/^﻿/, "");
   if (!trimmed.startsWith("{")) return null;
   try {
@@ -12,6 +16,7 @@ function parseEvent(line) {
   }
 }
 
+// Only a leading go test stream counts; JSON quoted inside other text does not.
 export function isGoTestJson(text) {
   for (const raw of text.split("\n")) {
     const trimmed = raw.trim();
@@ -108,9 +113,11 @@ export function goTest(input) {
       pkg.buildErrors = buildByImport.get(pkg.buildImport) || [];
       totalBuildFail++;
     }
+    // A package-level fail after a test failure is just test2json's cascade.
     if (pkg.packageFailed && pkg.fail === 0 && !pkg.buildFailed) totalPkgFail++;
   }
 
+  // Nothing to summarise: keep the stream untouched rather than replace it.
   if (totalPass === 0 && totalFail === 0 && totalBuildFail === 0 && totalPkgFail === 0) {
     return input;
   }

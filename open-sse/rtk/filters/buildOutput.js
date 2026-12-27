@@ -1,10 +1,15 @@
 // Compress build tool output (npm, cargo, pip, maven, gradle, etc.)
-// Keeps: errors, warnings, final summary
-// Strips: progress logs, verbose "Compiling X" lists, download logs
+// Order-preserving and conservative: every line is kept verbatim EXCEPT
+//   - consecutive progress lines (Compiling / Downloading / pip resolve) → one count line
+//   - `npm warn deprecated` beyond the first DEPRECATION_KEEP → one count line
+//   - `npm warn` / `yarn warn` beyond the first NPM_WARN_KEEP → one count line
+//   - runs of blank lines → a single blank line
+// Unrecognized lines (test failures, stack traces, assertion diffs…) are never dropped.
 
 const DEPRECATION_KEEP = 3;
 const NPM_WARN_KEEP = 5;
 
+// Progress noise, collapsed per consecutive run of the same kind.
 const PROGRESS_KINDS = [
   { re: /^Compiling\s+\S+/i, summary: (n) => `Compiled ${n} packages` },
   { re: /^(Downloading|Downloaded)\s+\S+|^Fetching\s+/i, summary: (n) => `Downloaded ${n} packages` },
@@ -29,6 +34,7 @@ export function buildOutput(input) {
     runLines = [];
   };
 
+  // Overflow counters are rendered at the position of the first dropped line.
   let deprecations = 0;
   let deprecationSlot = -1;
   let npmWarnings = 0;

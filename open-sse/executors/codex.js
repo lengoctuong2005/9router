@@ -17,6 +17,8 @@ import { stripCodexUnsupportedPatterns } from "../utils/codexToolSchema.js";
 // SSE error patterns inside 200-OK bodies. Some retry same account first; capacity rotates accounts.
 const CODEX_SSE_RETRY_PATTERNS = ["server_is_overloaded", "service_unavailable_error"];
 const CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS = ["selected model is at capacity", "model_at_capacity"];
+// Handshake events carry no generated output. Holding them keeps the downstream response
+// uncommitted so an overload rejection inside the 200 stream can fail over to another account.
 const CODEX_SSE_HANDSHAKE_EVENT_TYPES = new Set([
   "response.created", "response.in_progress", "codex.rate_limits", "codex.response.metadata",
 ]);
@@ -194,6 +196,8 @@ function extractSseErrorMessage(text, fallback) {
   return fallback || CODEX_MODEL_CAPACITY_MESSAGE;
 }
 
+// Split decoded SSE text into complete frames, carrying the unfinished tail into `state.pending`.
+// A trailing CR is held back so a CRLF pair split across chunks is not mistaken for a boundary.
 function splitSseFrames(state, decoded) {
   state.pending += decoded;
   const tailCr = state.pending.endsWith("\r") ? "\r" : "";
@@ -209,6 +213,7 @@ function extractCodexBootstrapErrorBody(payload, eventType) {
   return payload.error || (payload.type === "error" ? payload : null);
 }
 
+// Returns the matched overload pattern, or null when the error is request-scoped.
 function codexOverloadPattern(errorBody) {
   const values = typeof errorBody === "string"
     ? [errorBody]
@@ -224,17 +229,20 @@ function codexOverloadPattern(errorBody) {
     || null;
 }
 
+// Classify a buffered frame: comment (no data yet), handshake (no generated output),
+// overload (rotate account), terminal (non-overload failure, forwarded in-stream),
+// or output (commit the stream).
 function classifyCodexBootstrapFrame(frame) {
   const lines = frame.split("\n");
   const dataLines = lines.filter((line) => line.startsWith("data:"));
-  if (dataLines.length === 0) return { kind: "comment" };
+  if (dataLines.length === 0) return { kind: "comment" }; // comments/keepalives carry no output
   const data = dataLines.map((line) => line.slice(5).trimStart()).join("\n");
   if (!data.trim()) return { kind: "comment" };
   let payload;
   try {
     payload = JSON.parse(data);
   } catch {
-    return { kind: "output" };
+    return { kind: "output" }; // Forward non-JSON data to the normal stream handler.
   }
   const eventType = lines.find((line) => line.startsWith("event:"))?.slice(6).trim() || payload?.type || "";
   const errorBody = extractCodexBootstrapErrorBody(payload, eventType);
@@ -349,6 +357,8 @@ export class CodexExecutor extends BaseExecutor {
     // Reuses 503 retry config — same semantic: upstream temporarily unavailable
     const retryConfig = { ...DEFAULT_RETRY_CONFIG, ...this.config.retry };
     const { attempts, delayMs } = resolveRetryEntry(retryConfig[503]);
+    // A single eligible account has nothing to fail over to: release the first event at once.
+    // With several accounts, hold the handshake to catch an in-stream overload before commit.
     const accountCount = args.credentials?.availableAccountCount;
     const peekMode = accountCount != null && Number(accountCount) <= 1 ? "eager" : "bootstrap";
     let attempt = 0;
@@ -388,7 +398,7 @@ export class CodexExecutor extends BaseExecutor {
   }
 
   // Peek first N bytes of SSE body to detect upstream transient errors.
-  // Returns { matched: string|null, message: string|null, accountFallback: boolean, replacementBody: ReadableStream|null }.
+  // Returns { matched, message, accountFallback, startupOverload, replacementBody }.
   // Caller must use replacementBody when no error matched (original body has been read).
   async _peekSseTransientError(response, mode = "bootstrap", signal = null) {
     if (!response || !response.ok || !response.body) return { matched: null, message: null, accountFallback: false, startupOverload: false, replacementBody: null };
@@ -396,6 +406,7 @@ export class CodexExecutor extends BaseExecutor {
     const decoder = new TextDecoder();
     const chunks = [];
     const contentType = response.headers?.get?.("content-type") || "";
+    // Codex always streams Responses SSE; only a JSON body (e.g. /responses/compact) skips bootstrap.
     const isSse = !contentType || contentType.includes("text/event-stream");
     const bootstrap = mode !== "eager";
     const bootstrapState = { pending: "" };
@@ -438,18 +449,21 @@ export class CodexExecutor extends BaseExecutor {
               break;
             }
             if (!bootstrap) {
+              // Eager: commit at the first data-bearing event. Comments carry no data and
+              // keep the peek open, matching a client reading the stream directly.
               if (classified.kind === "comment") continue;
               release = true;
               break;
             }
             if (classified.kind === "comment" || classified.kind === "handshake") {
+              // Bound the uncommitted window; past the limit the stream is released untouched.
               if (++bufferedHandshakes > CODEX_SSE_BOOTSTRAP_MAX_EVENTS) {
                 release = true;
                 break;
               }
               continue;
             }
-            release = true;
+            release = true; // first output or a non-overload terminal failure
             break;
           }
           if (release) break;
@@ -475,8 +489,8 @@ export class CodexExecutor extends BaseExecutor {
     }
 
     if (matched) {
-      try { await reader.cancel(); } catch {}
-      try { reader.releaseLock(); } catch {}
+      try { await reader.cancel(); } catch { /* noop */ }
+      try { reader.releaseLock(); } catch { /* noop */ }
       return { matched, message: message || extractSseErrorMessage(text, matched), accountFallback, startupOverload, replacementBody: null };
     }
 

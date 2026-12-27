@@ -49,6 +49,8 @@ function getResponseForConsumeResult(result, redeemRequestId) {
 }
 
 async function clearLocalRateLimitLocks(connection) {
+  // A consumed reset credit frees every Codex window. The stored model locks
+  // still carry the old resets_at and would keep rejecting requests until then.
   await updateProviderConnection(connection.id, {
     testStatus: "active",
     ...buildClearModelLocksUpdate(connection),

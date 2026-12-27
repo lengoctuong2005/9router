@@ -300,6 +300,8 @@ export class DefaultExecutor extends BaseExecutor {
       }
     }
 
+    // Claude Code sends application/json even for streaming; Anthropic picks SSE
+    // from the body. Keep any provider-specific Accept set above.
     if (stream && !headers["Accept"]) headers["Accept"] = "text/event-stream";
     return headers;
   }

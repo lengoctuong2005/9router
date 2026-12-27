@@ -1018,5 +1018,6 @@ OAuthModal.propTypes = {
     startUrl: PropTypes.string,
     region: PropTypes.string,
   }),
+  /** When set, the OAuth result refreshes this existing connection instead of adding one */
   reconnectConnectionId: PropTypes.string,
 };

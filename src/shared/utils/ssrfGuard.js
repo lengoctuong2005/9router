@@ -244,8 +244,22 @@ const REDIRECT_STRIPPED_HEADERS = [
   "proxy-authorization",
 ];
 
-export async function fetchPublic(url, init = {}, { maxRedirects = 5 } = {}) {
-  let resolved = await assertPublicUrlResolved(url);
+// True when the URL's origin is one the caller vouches for (an admin/deployment
+// configured endpoint, e.g. a self-hosted SearXNG on loopback or a private
+// Docker network). Such origins skip the public-only rule; nothing else does.
+function isTrustedOrigin(rawUrl, trustedOrigins) {
+  if (!trustedOrigins.length) return false;
+  try {
+    return trustedOrigins.includes(new URL(rawUrl).origin);
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchPublic(url, init = {}, { maxRedirects = 5, trustedOrigins = [] } = {}) {
+  const resolveAllowed = async (target) =>
+    isTrustedOrigin(target, trustedOrigins) ? null : assertPublicUrlResolved(target);
+  let resolved = await resolveAllowed(url);
   let currentUrl = url;
   let currentInit = init;
   const isMockFetch = Boolean(globalThis.fetch?.mock);
@@ -273,7 +287,7 @@ export async function fetchPublic(url, init = {}, { maxRedirects = 5 } = {}) {
       pinnedDispatcher = null;
       if (hop >= maxRedirects) throw new Error("Blocked URL: too many redirects");
       const nextUrl = new URL(location, currentUrl).toString();
-      resolved = await assertPublicUrlResolved(nextUrl);
+      resolved = await resolveAllowed(nextUrl);
       if (new URL(nextUrl).origin !== new URL(currentUrl).origin && currentInit.headers) {
         const nextHeaders = new Headers(currentInit.headers);
         for (const h of REDIRECT_STRIPPED_HEADERS) {
