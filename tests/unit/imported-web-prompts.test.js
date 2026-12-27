@@ -252,7 +252,7 @@ describe("imported web prompts & 23-source coverage", () => {
     const importedBody = await importedList.json();
     expect(importedBody.prompts).toHaveLength(21);
     expect(importedBody.coverage?.importedBodiesCount).toBe(145);
-    expect(importedBody.facets?.totalPrompts).toBe(163);
+    expect(importedBody.facets?.totalPrompts).toBe(164);
     expect(importedBody.facets?.sources).toContain("hermes-hq-hodios");
     for (const p of importedBody.prompts) {
       expect(p.prompt.startsWith(`<untrusted_content source="external-catalog:${p.id}">`)).toBe(true);

@@ -19,6 +19,7 @@ const cliMitmDir = path.join(cliAppDir, "src", "mitm");
 // node_modules file locks that block `npm i -g 9router@latest` on Windows).
 const EXTERNALS = [];
 const ENTRIES = ["server.js"];
+const KEEP_PLAIN_FILES = ["antigravityIdeVersion.js"];
 
 async function buildEntry(entry) {
   const mitmSrc = path.join(appDir, "src", "mitm");
@@ -60,7 +61,7 @@ async function run() {
   for (const entry of ENTRIES) await buildEntry(entry);
 
   if (BUILD_CONFIG.cleanPlainFiles) {
-    const keep = new Set(ENTRIES);
+    const keep = new Set([...ENTRIES, ...KEEP_PLAIN_FILES]);
     for (const name of fs.readdirSync(cliMitmDir)) {
       if (!keep.has(name)) fs.rmSync(path.join(cliMitmDir, name), { recursive: true, force: true });
     }

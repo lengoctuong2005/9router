@@ -46,18 +46,19 @@ export function redactSecretText(text) {
   out = out.replace(/\bAIza[0-9A-Za-z\-_]{20,}\b/g, "[REDACTED]");
   out = out.replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]");
   out = out.replace(/\.vault-key\b/gi, "[REDACTED]");
-  out = out.replace(/\/bot\d{5,}:[^/\s"'<>]+/gi, "/bot[REDACTED]");
+  out = out.replace(/\/bot\d{4,}:[^/\s"'<>]+/gi, "/bot[REDACTED]");
+  out = out.replace(/\b\d{5,20}:AA[A-Za-z0-9_-]{20,}\b/g, "[REDACTED]");
   out = out.replace(/\b\d{6,12}:[A-Za-z0-9_-]{30,}\b/g, "[REDACTED]");
   out = out.replace(
     /([?&](?:api_key|key|token|access_token|refresh_token|id_token|secret)=)(?!\[REDACTED\])[^&#\s"'<>]+/gi,
     "$1[REDACTED]"
   );
   out = out.replace(
-    /(["'])(password|passwd|secret|token|api_?key|apikey|access_?token|refresh_?token|id_?token|auth_?token|private_?key|client_?secret)\1(\s*:\s*)(?!["']?\[REDACTED\])(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}\]]+)/gi,
+    /(["'])([A-Za-z0-9_.-]{0,64}(?:password|passwd|secret|token|api_?key|apikey|access_?token|refresh_?token|id_?token|auth_?token|private_?key|client_?secret))\1(\s*:\s*)(?!["']?\[REDACTED\])(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}\]]+)/gi,
     '$1$2$1$3"[REDACTED]"'
   );
   out = out.replace(
-    /\b(password|passwd|secret|token|api_?key|apikey|access_?token|refresh_?token|id_?token|auth_?token|private_?key|client_?secret)\s*([:=])\s*(?!\[REDACTED\])(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}\]]+)/gi,
+    /\b([A-Za-z0-9_.-]{0,64}(?:password|passwd|secret|token|api_?key|apikey|access_?token|refresh_?token|id_?token|auth_?token|private_?key|client_?secret))\s*([:=])\s*(?!\[REDACTED\])(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}\]]+)/gi,
     "$1=[REDACTED]"
   );
   return out;
