@@ -1,3 +1,5 @@
+import { redactSecretText } from "open-sse/utils/secretRedactor.js";
+
 const TELEGRAM_API_BASE = "https://api.telegram.org";
 const MAX_MESSAGE_LEN = 3900;
 const MAX_RETRY_AFTER_SEC = 30;
@@ -69,15 +71,24 @@ export async function callTelegramApi(token, method, payload = {}, opts = {}) {
     throw new Error("Invalid Telegram API parameters");
   }
   const url = `${TELEGRAM_API_BASE}/bot${trimmedToken}/${trimmedMethod}`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    signal: opts.signal,
-  });
+  let res;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: opts.signal,
+    });
+  } catch (err) {
+    if (err?.name === "AbortError") throw err;
+    const wrapped = new Error(redactSecretText(err?.message || "Telegram API request failed"));
+    wrapped.name = err?.name || "Error";
+    wrapped.code = err?.code;
+    throw wrapped;
+  }
   const data = await res.json().catch(() => null);
   if (!res.ok || !data?.ok) {
-    const err = new Error(data?.description || `Telegram HTTP ${res.status}`);
+    const err = new Error(redactSecretText(data?.description || `Telegram HTTP ${res.status}`));
     err.status = res.status;
     err.errorCode = data?.error_code;
     err.retryAfter = data?.parameters?.retry_after;
