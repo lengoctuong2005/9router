@@ -911,4 +911,107 @@ describe("native guide, knowledge, hygiene & topology", () => {
     );
     assert.equal(withoutDb.value, "zsh");
   });
+
+  it("16. indexes Antigravity plugins, builtin/plugin skills, and auto-matches MCP servers in routePromptContext", () => {
+    const agPluginDir = path.join(tempControlHome, ".gemini", "config", "plugins", "cad");
+    const agPluginSkillDir = path.join(agPluginDir, "skills", "cad-mcad");
+    const agBuiltinSkillDir = path.join(tempControlHome, ".gemini", "antigravity", "builtin", "skills", "plugin");
+    const agMcpCadDir = path.join(tempControlHome, ".gemini", "antigravity", "mcp", "cad_cad");
+    const routerDir = path.join(tempControlHome, ".9router");
+    fs.mkdirSync(agPluginSkillDir, { recursive: true });
+    fs.mkdirSync(agBuiltinSkillDir, { recursive: true });
+    fs.mkdirSync(agMcpCadDir, { recursive: true });
+    fs.mkdirSync(routerDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(agPluginDir, "plugin.json"),
+      JSON.stringify({ name: "cad", version: "1.2.3", description: "CAD and simulation suite" }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(agPluginSkillDir, "SKILL.md"),
+      "---\nname: cad-mcad\ndescription: Parametric mechanical 3D CAD workflows\n---\n# CAD MCAD\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(agBuiltinSkillDir, "SKILL.md"),
+      "---\nname: plugin\ndescription: Manage Antigravity plugins\n---\n# Plugin\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(agMcpCadDir, "sw_new_or_open_document.json"),
+      JSON.stringify({ name: "sw_new_or_open_document", description: "Open SolidWorks document" }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(routerDir, "mcp-servers.json"),
+      JSON.stringify({
+        servers: {
+          github: { command: process.execPath, args: ["-e", ""], transport: "stdio" },
+          docker: { command: process.execPath, args: ["-e", ""], transport: "stdio" },
+          broken_missing: { command: "/nonexistent/missing-mcp-bin", args: [], transport: "stdio" },
+        },
+      }),
+      "utf8"
+    );
+
+    invalidateKnowledgeCache();
+    const overview = getKnowledgeOverview(process.env);
+    assert.equal(overview.plugins.total >= 1, true);
+
+    const agPlugins = listKnowledgeItems({ tab: "plugins", q: "cad" }, process.env);
+    const cadPlugin = agPlugins.items.find((p) => p.id === "antigravity:cad");
+    assert.equal(Boolean(cadPlugin), true);
+    assert.equal(cadPlugin.counts.mcpTools, 1);
+    assert.equal(cadPlugin.counts.skills, 1);
+
+    const pluginContent = readAssetContent("plugin", "antigravity:cad", process.env);
+    assert.equal(Boolean(pluginContent?.content?.includes("CAD and simulation suite")), true);
+
+    const skillItems = listKnowledgeItems({ tab: "skills", q: "cad-mcad" }, process.env);
+    assert.equal(skillItems.items.some((s) => s.name === "cad-mcad" && s.plugin === "cad"), true);
+
+    const routedCad = routePromptContext({
+      sessionId: "mcp-auto-cad",
+      prompt: "Help me model a bracket in SolidWorks CAD and check STEP geometry",
+      maxTokens: 450,
+      env: process.env,
+    });
+    assert.equal(routedCad.recommendedMcpServers.some((s) => s.name === "cad_cad" && s.via === "native_plugin"), true);
+    assert.equal(routedCad.injected.includes("[MCP AUTO-MATCH]"), true);
+
+    const routedCode = routePromptContext({
+      sessionId: "mcp-auto-code",
+      prompt: "Check the GitHub pull request and debug the Docker container",
+      maxTokens: 450,
+      env: process.env,
+    });
+    assert.equal(routedCode.recommendedMcpServers.some((s) => s.name === "github"), true);
+    assert.equal(routedCode.recommendedMcpServers.some((s) => s.name === "docker"), true);
+    assert.equal(routedCode.recommendedMcpServers.some((s) => s.name === "broken_missing"), false);
+    assert.equal(routedCode.injected.includes("[MCP AUTO-MATCH]"), true);
+
+    const restricted = routePromptContext({
+      sessionId: "mcp-auto-restricted",
+      keyId: "eco-test",
+      prompt: "Check the GitHub pull request and debug the Docker container",
+      keyProfile: { allowedMcpPresets: ["eco"] },
+      maxTokens: 450,
+      env: process.env,
+    });
+    assert.equal(restricted.recommendedMcpServers.some((s) => s.name === "docker"), false);
+
+    const genericCwd = path.join(tempControlHome, "generic-proj");
+    fs.mkdirSync(genericCwd, { recursive: true });
+    fs.writeFileSync(path.join(genericCwd, "package.json"), "{}", "utf8");
+    const genericRouted = routePromptContext({
+      sessionId: "mcp-auto-generic",
+      cwd: genericCwd,
+      prompt: "Help me organize and improve my overall setup cleanly",
+      maxTokens: 450,
+      env: process.env,
+    });
+    assert.equal(genericRouted.recommendedMcpServers.length, 0);
+    assert.equal(genericRouted.injected.includes("[MCP AUTO-MATCH]"), false);
+  });
 });

@@ -35,10 +35,10 @@ vi.mock("../../open-sse/handlers/chatCore/sseToJsonHandler.js", () => ({
 
 const { handleChatCore } = await import("../../open-sse/handlers/chatCore.js");
 
-async function runNativeCodexRequest(model, reasoning) {
+async function runNativeCodexRequest(model, reasoning, extra = {}) {
   const body = {
     model,
-    input: "hello",
+    input: extra.input ?? "hello",
     stream: false,
     ...(reasoning ? { reasoning } : {}),
   };
@@ -54,6 +54,8 @@ async function runNativeCodexRequest(model, reasoning) {
     cavemanEnabled: false,
     ponytailEnabled: false,
     pxpipeEnabled: false,
+    providerThinking: extra.providerThinking,
+    settings: extra.settings,
     sourceFormatOverride: "openai-responses",
     clientRawRequest: {
       endpoint: "/v1/responses",
@@ -61,6 +63,7 @@ async function runNativeCodexRequest(model, reasoning) {
       headers: {
         accept: "application/json",
         "user-agent": "codex-cli/0.144.1",
+        ...(extra.headers || {}),
       },
     },
   });
@@ -107,5 +110,35 @@ describe("native Codex passthrough thinking suffixes", () => {
 
     expect(body.model).toBe("gpt-5.6-terra");
     expect(body.reasoning).toEqual({ effort: "ultra" });
+  });
+
+  it("overrides fixed client effort via gearbox when providerThinking.mode is auto", async () => {
+    const scout = await runNativeCodexRequest(
+      "gpt-5.6-sol",
+      { effort: "high" },
+      { providerThinking: { mode: "auto" }, headers: { "x-9r-phase": "scout" } }
+    );
+    expect(scout.reasoning.effort).toBe("low");
+
+    const mechanic = await runNativeCodexRequest(
+      "gpt-5.6-sol",
+      { effort: "high" },
+      { providerThinking: { mode: "auto" }, headers: { "x-9r-phase": "mechanic" } }
+    );
+    expect(mechanic.reasoning.effort).toBe("medium");
+
+    const architect = await runNativeCodexRequest(
+      "gpt-5.6-sol",
+      { effort: "low" },
+      { providerThinking: { mode: "auto" }, headers: { "x-9r-phase": "architect" } }
+    );
+    expect(architect.reasoning.effort).toBe("xhigh");
+
+    const pinned = await runNativeCodexRequest(
+      "gpt-5.6-sol(low)",
+      { effort: "high" },
+      { providerThinking: { mode: "auto" }, headers: { "x-9r-phase": "architect" } }
+    );
+    expect(pinned.reasoning.effort).toBe("low");
   });
 });

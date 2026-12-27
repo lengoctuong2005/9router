@@ -1,6 +1,17 @@
 import { extractPromptState } from "./systemoneRouter.js";
 
 export const GEARBOX_LEVELS = Object.freeze(["L0", "L1", "L2", "L3", "L4"]);
+export const GEARBOX_LEVEL_TO_EFFORT = Object.freeze({
+  L0: "none",
+  L1: "low",
+  L2: "medium",
+  L3: "high",
+  L4: "xhigh",
+});
+
+export function gearboxLevelToEffort(level) {
+  return GEARBOX_LEVEL_TO_EFFORT[level] || "medium";
+}
 export const GEARBOX_PHASES = Object.freeze({
   ARCHITECT: "architect",
   MECHANIC: "mechanic",

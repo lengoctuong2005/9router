@@ -71,10 +71,10 @@ const DEFAULT_CONTROL_STATE = {
 const READ_ONLY_MODES = new Set(["eco", "research", "ask", "plan"]);
 
 const PROMPT_PATTERNS = {
-  hardware: /\b(kicad|pcb|schematic|gerber|bom|fpga|verilog|systemverilog|rtl|vhdl|stm32|esp32|firmware|ghidra|radare2|rizin|frida|apktool|jadx|disassemble|decompile|reverse\s*engineer|blender|pcbnew|oscilloscope)\b/iu,
-  web: /\b(gmail|email|inbox|google\s*drive|gdrive|canva|linkedin|browser|playwright|scrape|chrome-devtools|obscura|facebook|tiktok|social\s*post)\b/iu,
-  research: /\b(arxiv|notebooklm|gemini-notebook|obsidian|wikipedia|deepwiki|literature\s*review|citation|tavily|exa\s*search)\b|nghiên\s*cứu|báo\s*cáo|tổng\s*hợp\s*tài\s*liệu|trích\s*dẫn/iu,
-  code: /\b(code|bug|fix|refactor|build|test|vitest|pytest|eslint|git|github|commit|pull\s*request|deploy|docker|api|endpoint|server|database|sqlite|postgres|next\.js|react|typescript|python|rust|golang|cmake)\b|sửa\s*lỗi|triển\s*khai|viết\s*code/iu,
+  hardware: /\b(kicad|pcb|schematic|gerber|bom|fpga|verilog|systemverilog|rtl|vhdl|stm32|esp32|firmware|ghidra|radare2|rizin|frida|apktool|jadx|disassemble|decompile|reverse\s*engineer|blender|pcbnew|oscilloscope|cad|solidworks|freecad|onshape|creo|step|spice|ngspice|ltspice|mujoco|robotics)\b/iu,
+  web: /\b(gmail|email|inbox|google\s*drive|gdrive|canva|linkedin|browser|playwright|scrape|chrome-devtools|obscura|facebook|tiktok|social\s*post|telegram|gsheets|google\s*sheets|local-room|cpa[\s_-]?api|tk_register|source_ownership)\b/iu,
+  research: /\b(arxiv|notebooklm|gemini-notebook|obsidian|wikipedia|deepwiki|literature\s*review|citation|tavily|exa\s*search|colab|chembl|pubchem|uniprot|pdb|ensembl|clinvar|biorxiv|europepmc|rdkit)\b|nghiên\s*cứu|báo\s*cáo|tổng\s*hợp\s*tài\s*liệu|trích\s*dẫn/iu,
+  code: /\b(code|bug|fix|refactor|build|test|vitest|pytest|eslint|git|github|commit|pull\s*request|deploy|docker|api|endpoint|server|database|sqlite|postgres|next\.js|react|typescript|python|rust|golang|cmake|cloudflare|playwright|repomix|agy-fast|agent-board)\b|sửa\s*lỗi|triển\s*khai|viết\s*code/iu,
   eco: /\b(eco\s*mode|minimal\s*mode)\b|siết\s*token|tiết\s*kiệm\s*token/iu,
 };
 
@@ -125,13 +125,17 @@ export const SMART_MODES = [
     description: "Code MCP (~15k tok), full engineering rules, RTK+Ponytail, fast dev permissions",
     mcpPreset: "code",
     mcpServers: [
+      "agent-board",
       "agy-fast",
+      "cloudflare",
       "context7",
+      "docker",
       "filesystem-projects",
       "git",
       "github",
       "grep-app",
       "memory",
+      "playwright",
       "repomix",
       "sequential-thinking",
       "time",
@@ -181,6 +185,7 @@ export const SMART_MODES = [
     mcpPreset: "research",
     mcpServers: [
       "arxiv",
+      "colab-mcp",
       "deepwiki",
       "exa",
       "fetch",
@@ -232,11 +237,15 @@ export const SMART_MODES = [
     mcpServers: [
       "canva",
       "chrome-devtools",
+      "cpa-api",
       "gmail",
       "google-drive",
+      "local-room-mcp",
       "mcp-server-linkedin",
       "obscura",
+      "playwright",
       "tavily",
+      "telegram",
       "fetch",
       "time",
     ],

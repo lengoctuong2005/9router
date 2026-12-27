@@ -1,0 +1,30 @@
+{
+  "source_account": "a_bot_tv",
+  "target_account": "default",
+  "hub_binary": "/home/tuong/.local/bin/9router-mcp-hub",
+  "include_pattern": "AI|GPT|Claude|Gemini|Codex|API|Token|会员|中转|号商",
+  "exclude_pattern": "灰产|香烟|赌博|炒币|银行|支付白|淘宝号|苹果订阅|活码|渗透|刷脸|代实名|社工库|洗钱|跑分|黑卡|Forex|VPN|C圈",
+  "keywords": [
+    "chatgpt 中转", "chatgpt 交流群", "chatgpt 成品号", "chatgpt 车位",
+    "gpt 货源", "claude 交流群", "claude api 交流", "claude max 20x",
+    "claude 成品号", "gemini ultra", "gemini 20x", "gemini 交流群",
+    "谷歌 ultra 交流", "反重力 交流", "openai 中转", "ai 账号 交流",
+    "ai 工具 源头", "ai token 中转", "ai 供需 交流", "codex cursor 交流",
+    "AWS API 供需", "Google Cloud API 交流"
+  ],
+  "join_interval_seconds": 900,
+  "expected_target_id": 1481721951,
+  "send_interval_seconds": 10800,
+  "destinations": [],
+  "offers": [
+    {"product": "Gemini Ultra 20x iOS", "price_usdt": "95", "terms": "iOS payment, no invoice", "source": "user-approved 2026-12-22T19:02:51Z", "inventory_verified": false},
+    {"product": "Gemini Ultra 20x PayPal", "price_usdt": "105", "terms": "PayPal payment, with invoice", "source": "user-approved 2026-12-22T19:02:51Z", "inventory_verified": false},
+    {"product": "Claude Ultra", "price_usdt": "170", "terms": "KYC completed, first-login warranty", "source": "user-approved 2026-12-22T17:37:54Z", "inventory_verified": false},
+    {"product": "ChatGPT Business Premium slot", "price_usdt": "70", "terms": "With warranty; warranty duration not confirmed", "source": "user-provided 2026-12-21T13:04:11Z", "inventory_verified": false},
+    {"product": "ChatGPT Pro 500", "price_usdt": "150", "terms": "No warranty; seven-day warranty requires separate quotation", "source": "user-provided 2026-12-21T13:04:11Z", "inventory_verified": false}
+  ],
+  "daily_send_limit": 4,
+  "repeat_window_seconds": 86400,
+  "sending_enabled": false,
+  "direct_messages_enabled": false
+}

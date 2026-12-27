@@ -39,3 +39,5 @@
 - [2026-11-29] [AVOID] **Kết luận: Tuyệt đối không deploy worktree hiện tại.** Vòng sửa vừa rồi giải quyết được lỗi stream cancellation, mở rộng kiểm tra symlink cho snapshot và đạt **84/84 focused tests PASS** (55 + 29), nhưng preflight đã bắt đúng **5 lỗi kỹ thuật chặn phát hành** ngay trong các thay đổi chưa commit — nặng nhất là phá tương thích Node 20 ở `taintGuard.js`, đứt dây truyền `target` xuống `shellGuard`, và bộ test hồi quy đang bị nhiễu nặng do chạy trong sandbox.
 - [2026-11-29] [AVOID] TUYỆT ĐỐI KHÔNG thêm tính năng mới, KHÔNG nhập thêm prompt vào catalog, KHÔNG thay đổi kiến trúc ngoài 5 mục dưới đây.
 - [2026-11-29] [AVOID] Bổ sung retention policy dọn các bản ghi settlement/taint *đã đóng* quá hạn (tuyệt đối không xóa bản ghi taint/canary đang active).
+- [2026-12-25] [NOTE] User: “nhớ là tắt thông báo đống thứ từ nãy ấy nhé”, `2026-12-21T14:22:23Z`.
+- [2026-12-25] [NOTE] tốt, hãy bắt đầu setup gửi đi, nhớ là join thêm gr trung nữa đi

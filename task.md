@@ -118,3 +118,46 @@
   - Vượt `70/70` `cargo test --offline --locked`, `85/85` Vitest (10 bộ), `0` lỗi ESLint, `safety_guard.py` sạch, `CAS_GC_SMOKE_PASS`, `STAGING_SMOKE_PASS`, `9router.service` active (86 connections, 5 combos, `doctor` 0 fail).
 - [ ] Cấu hình tùy chọn cho khôi phục từ web UI: đặt `CHRONOS_WORKSPACE_ROOT` (và tùy chọn `CHRONOS_RECOVERY_ROOT`) trong drop-in nếu muốn xuất bản sao khôi phục trực tiếp trên production.
 
+## MCP, Plugin & Auto-Detect Integration (2026-12-22)
+
+- [x] Khôi phục `src/lib/knowledge/knowledgeBroker.js` từ `HEAD` sau lỗi cắt đầu file.
+- [x] Tích hợp index plugin Antigravity (`~/.gemini/config/plugins`, `plugin_data`, `builtin/skills`, `mcp/*`) và `[MCP AUTO-MATCH]` vào `routePromptContext()` cùng `getGuideStatus()` trong `src/lib/knowledge/knowledgeBroker.js`.
+- [x] Sửa `readLocalMcpCatalog` ưu tiên `~/.9router/mcp-servers.json` trước `DATA_DIR/mcp-servers.json`.
+- [x] Bổ sung đủ 7 server ContextForge còn thiếu (`agent-board`, `cloudflare`, `docker`, `playwright`, `colab-mcp`, `telegram`, `local-room-mcp`) vào `SMART_MODES` và mở rộng `PROMPT_PATTERNS` trong `src/lib/control/controlRegistry.js`.
+- [x] Gỡ hardcode `817` trong `hub-client.mjs` và `rust/agent-board-hook/src/bin/9router-mcp-hub.rs`; hỗ trợ tra cứu gộp ContextForge + plugin MCP Antigravity, directory summary khi `query` rỗng, làm giàu `status.mcpHub`, và guard `call_mcp` hướng dẫn gọi `call_mcp_tool`.
+- [x] Mở khóa `modeLocked: false`, giữ `ultraLeanMcp: true` và `autoSwitchEnabled: true` trong `~/.9router/control-state.json`; bump `~/.9router/mcp-tools.rev`.
+- [x] Đã build và cài binary release `9router-mcp-hub` (backup `9router-mcp-hub.bak`).
+- [x] Kiểm thử: `cargo test --bin 9router-mcp-hub` 16/16 pass; `native-guide-knowledge.test.js` test 16 pass; `native-control.test.js` pass; `safety_guard.py` sạch; `hub-client.mjs` smoke-test live thấy 1221 tool trên 41 server (1049 ContextForge + 172 plugin Antigravity). Ghi nhận test 9 cũ trong `native-guide-knowledge.test.js` đã fail 403 sẵn trên `HEAD`.
+- [x] Đã build và deploy live qua `9router-ops release` (backup `app.bak-20261222-215946`). Xác minh live trên port `20128`: `doctor` `fails=0 warns=3`; `totalIndexed` tăng từ `6552` lên `6701` (`plugins`: 44 total / 22 enabled, `skills`: 1515, `mcpCatalog`: 37 ContextForge + 6 Antigravity plugin MCP); `search 'cad-mcad'` trả `['cad-ecad', 'cad-mcad']`, `search 'chembl'` trả `['chembl_database']`; `route` CAD trả `mode: hardware` kèm `[MCP AUTO-MATCH]`, `route` code trả `mode: code` kèm `recommendedMcpServers: [docker, github, git]` (`hasAutoMatch: false` khi ngân sách token 450 bị các mục điểm cao hơn chiếm trước); `hub-client.mjs status` báo `liveToolsCount: 1049`, `liveServersCount: 35`, `pluginMcpToolsCount: 172`, `activeMode: code`, `modeLocked: false`, `autoSwitchEnabled: true`.
+
+## Kiểm toán `knowledgeBroker.js` & tích hợp auto-check vào Antigravity (2026-12-22)
+
+- [x] Xác minh `src/lib/knowledge/knowledgeBroker.js` không bị back code cũ: cả 6 bản backup `app.bak-*` từ 05/12 đến 09/12 đều giống hệt 127714 byte và cũ hơn `HEAD` (`533fa78`); bản hiện tại `4134` dòng giữ đủ code mới của `HEAD` (`recordAssetUsage`, `safeLimit` 10000, 4 file favorites global, `pruneCompactionMap`/`prunePersistedCheckpoints`) cộng phần tích hợp plugin/skill/MCP auto-match.
+- [x] Nâng điểm ưu tiên `mcpCand` từ `4.5` lên `9.5` và rút gọn text trong `src/lib/knowledge/knowledgeBroker.js`; bổ sung assertion `routedCode.injected.includes("[MCP AUTO-MATCH]")` trong `tests/unit/native-guide-knowledge.test.js` test 16 (pass).
+- [x] Gắn auto-check 9Router vào `~/.gemini/scripts/hook_session_start_primer.py` (`7. [9ROUTER HUB]`, loopback fail-open 0.35s) và `~/.gemini/scripts/hook_user_prompt_router.py` (`[9ROUTER AUTO-MCP]`, loopback fail-open 0.45s); cập nhật `~/.gemini/rules/mcp-orchestrator.md`. `py_compile` OK, `safety_guard.py` sạch, `pytest test_antigravity_hook_bridge.py` 15/17 pass (2 fail sẵn ở `PreToolUse` guard do `cannot import name 'safety_guard' from 'scripts'`, không liên quan tới 2 hook này).
+- [x] Deploy live bản mới qua `9router-ops release` (backup `app.bak-20261222-221037`). Xác minh live: `route` CAD và GitHub/Docker đều trả `hasAutoMatch: True`; `SessionStart` warm chạy 127ms in đủ `7. [9ROUTER HUB]: online | indexed=6701 | plugins=22/44 | mcp=37 ContextForge + 6 plugin MCPs`; `PreInvocation` chạy 158ms cho CAD và 188ms cho GitHub/Docker.
+
+## Tối ưu global & đồng bộ 5/5 client vào 9Router (2026-12-22)
+
+- [x] Sửa `~/.gemini/hooks/pretooluse_pretool_guard.py` thêm fallback nạp `scripts/safety_guard.py` từ `SCRIPT_ROOT` và hiển thị rõ `.vault-key access`; `pytest ~/.gemini/tests/test_antigravity_hook_bridge.py` đạt `17/17 pass` (tăng từ `15/17`).
+- [x] Siết `matchMcpServersForPrompt` trong `src/lib/knowledge/knowledgeBroker.js` để chỉ fallback domain khi `directCount > 0` hoặc `domainScores[primaryDomain] >= 2`; bổ sung test prompt meta/generic trong `tests/unit/native-guide-knowledge.test.js` test 16 (pass).
+- [x] Nâng timeout check `9router` trong `~/.gemini/scripts/hook_session_start_primer.py` từ `0.35s` lên `0.85s`.
+- [x] Cập nhật đồng nhất mục §13 của `~/.gemini/CLINE.md`, `~/.gemini/AGENTS.md`, `~/.gemini/GEMINI.md` (`23399` byte, dưới ngưỡng `23.5KB`).
+- [x] Đồng bộ Hermes (`~/.hermes/config.yaml`, mode `0600`, YAML hợp lệ) vào `9router-mcp`.
+- [x] Deploy live qua `9router-ops release` (backup `app.bak-20261222-221945`). Xác minh live: `doctor` `fails=0 warns=2 total=10` với `permissions` lên `OK` (`syncedClients=5/5 denyPresets=5/5`); `SessionStart` chạy `70ms` in đủ `7. [9ROUTER HUB]`; `PreInvocation` không còn dương tính giả ở prompt generic (`206ms`), vẫn khớp chuẩn CAD (`121ms`) và code (`101ms`).
+
+## Tích hợp MCP `cpa-api` & kiểm tra toàn vẹn file (2026-12-22)
+
+- [x] Xác minh không có file nào bị xóa nhầm hay lỗi cú pháp: `knowledgeBroker.js` (4137 dòng), `controlRegistry.js` (1855 dòng), `chatCore.js` (1129 dòng), `gearbox.js` (413 dòng), `codex-native-passthrough-thinking.test.js` (144 dòng), `hub-client.mjs` (937 dòng) đều pass `node --check`; 3 file hook Python đều pass `py_compile`.
+- [x] Tạo MCP server zero-dependency `/home/tuong/.local/share/router-companions/cpa-mcp/server.mjs` (23 tool phủ đủ 21 endpoint CPA Open API, hot-reload `cpa.env` mode `0600`, auto `Idempotency-Key`, guard `confirm=true` cho token rotate/revoke/issue, xử lý `Retry-After` 429, che secret) và template `cpa.env` quyền `0600`.
+- [x] Thêm unit test `tests/unit/cpa-mcp-server.test.js` (5/5 pass); đăng ký `cpa-api` vào 9Router và ContextForge (`cf=up tools=23`, tổng `36` gateway / `1072` tool ContextForge).
+- [x] Tích hợp auto-detect `cpa-api` vào `src/lib/knowledge/knowledgeBroker.js`, `src/lib/control/controlRegistry.js` và `tests/unit/native-control.test.js` (7/7 test lọc pass, `safety_guard.py` sạch).
+- [x] Deploy live qua `9router-ops release` (backup `app.bak-20261222-222905`). Xác minh live: `doctor` `fails=0 warns=2 total=10` (`permissions` `OK` `5/5`); `hub-client.mjs` thấy `1244` tool trên `42` server (`1072` ContextForge + `172` plugin); `search_mcp` `"cpa"` trả các tool `cpa-api-*`; `PreInvocation` tự khớp `cpa-api`.
+
+## Port nâng cấp cốt lõi `v0.6.5` (2026-12-22)
+
+- [x] Port catalog model, pricing, capabilities và thinking levels từ commit upstream `5d2e921`: thêm `AG_HELIUM_LEVELS`/`AG_HELIUM_MODELS`/`AG_HELIUM_DEFAULT` (`open-sse/config/models.js`), `gemini-helium*` (`antigravity.js`, `gemini.js`), `claude-opus-5-6` và `claude-sonnet-5-6` (`claude.js`), `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-luna` (`openai.js`), `gpt-6.3-astra`..`grok-4.7` (`github.js` và `cli/src/cli/menus/providers.js`), cập nhật `thinkingLevels.js`, `capabilities.js` (kèm `isGemini4Model` nhận diện `gemini-helium`), `pricing.js`.
+- [x] Thêm cờ `NINEROUTER_DISABLE_UPDATE_CHECK=1` trong `src/app/api/version/route.js` để tùy chọn ẩn thông báo cập nhật cho bản fork.
+- [x] Pass `44/44` test (`current-model-catalog.test.js`, `github-model-catalog.test.js`, `model-catalog-scope.test.js`) và deploy live qua `9router-ops release` (backup `app.bak-20261222-231304`). `doctor` `fails=0 warns=2 total=10`.
+- Lưu ý: Chưa nâng chuỗi `"version": "0.5.123"` -> `"0.6.5"` trong `package.json` và `cli/package.json` vì `pre_edit` guard chặn quyền chỉnh sửa config bảo vệ; `GET /api/version` hiện vẫn trả `hasUpdate: true` cho đến khi người dùng tự bump version hoặc bật `NINEROUTER_DISABLE_UPDATE_CHECK=1`.
+

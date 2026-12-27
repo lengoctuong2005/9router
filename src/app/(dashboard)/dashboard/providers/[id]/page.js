@@ -435,7 +435,7 @@ export default function ProviderDetailPage() {
       const settingsData = settingsRes.ok ? await settingsRes.json() : {};
       const current = settingsData.providerThinking || {};
       const updated = { ...current };
-      if (!mode || mode === "auto") {
+      if (!mode) {
         delete updated[providerId];
       } else {
         updated[providerId] = { mode };

@@ -1,6 +1,7 @@
 import { detectFormat, getTargetFormat, resolveTransport } from "../services/provider.js";
 import { translateRequest } from "../translator/index.js";
-import { applyThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
+import { applyThinking, extractThinking, parseSuffix, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
+import { classifyTaskGravity, gearboxLevelToEffort } from "../services/gearbox.js";
 import { FORMATS } from "../translator/formats.js";
 import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
 import { createStreamController } from "../utils/streamHandler.js";
@@ -415,6 +416,26 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Token savers: applied at the final body just before dispatch
   // Covers both passthrough (source shape) and translated (target shape) flows
   const finalFormat = passthrough ? sourceFormat : targetFormat;
+
+  if ((providerThinking?.mode === "auto" || settings?.autoEffort === true) && !parseSuffix(upstreamModel).override) {
+    const gravity = classifyTaskGravity({ body, headers: clientRawRequest?.headers, sessionId });
+    const effort = gearboxLevelToEffort(gravity.level);
+    const autoIntent = effort === "none" ? { mode: "none" } : { mode: "level", level: effort };
+    if (provider === "codex" && finalFormat === "openai-responses") {
+      const autoThinking = {};
+      applyThinking(finalFormat, upstreamModel, autoThinking, provider, autoIntent);
+      if (autoThinking.reasoning_effort) {
+        translatedBody.reasoning = {
+          ...(translatedBody.reasoning && typeof translatedBody.reasoning === "object" ? translatedBody.reasoning : {}),
+          effort: autoThinking.reasoning_effort,
+        };
+        delete translatedBody.reasoning_effort;
+      }
+    } else {
+      applyThinking(finalFormat, upstreamModel, translatedBody, provider, autoIntent);
+    }
+    log?.debug?.("GEARBOX", `auto effort [${gravity.level}/${gravity.role || "heuristic"}] (${gravity.reason}) → ${effort}`);
+  }
 
   // Request line: one correlated summary (fmt + thinking + counts + account)
   if (log?.line) {

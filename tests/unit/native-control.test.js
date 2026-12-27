@@ -737,4 +737,20 @@ describe("/api/native-control", () => {
     assert.ok(revAfter.rev > 12345);
     assert.equal(revAfter.event, "mode/changed");
   });
+
+  it("maps all live ContextForge servers into SMART_MODES and detects CAD, telegram, and science prompts", () => {
+    const codeMode = SMART_MODES.find((m) => m.id === "code");
+    const researchMode = SMART_MODES.find((m) => m.id === "research");
+    const webMode = SMART_MODES.find((m) => m.id === "web");
+    for (const srv of ["agent-board", "cloudflare", "docker", "playwright"]) {
+      assert.equal(codeMode.mcpServers.includes(srv), true, `code missing ${srv}`);
+    }
+    assert.equal(researchMode.mcpServers.includes("colab-mcp"), true);
+    for (const srv of ["cpa-api", "playwright", "telegram", "local-room-mcp"]) {
+      assert.equal(webMode.mcpServers.includes(srv), true, `web missing ${srv}`);
+    }
+    assert.equal(detectSmartMode({ prompt: "Open SolidWorks CAD assembly and export STEP" }).recommendedMode, "hardware");
+    assert.equal(detectSmartMode({ prompt: "Send a Telegram bot message to channel" }).recommendedMode, "web");
+    assert.equal(detectSmartMode({ prompt: "Query ChEMBL dataset in Colab notebook" }).recommendedMode, "research");
+  });
 });

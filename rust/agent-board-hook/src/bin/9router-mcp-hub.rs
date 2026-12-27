@@ -612,7 +612,7 @@ fn guide_meta_tool() -> JsonValue {
         (
             "description",
             JsonValue::str_val(
-                "Discover and invoke any 9Router knowledge asset (skills, agents, rules, memory, prompts) or any of the 817 ContextForge MCP tools on demand without bloating tool context.",
+                "Discover and invoke any 9Router knowledge asset (skills, agents, rules, memory, prompts, plugins) or any live ContextForge / Antigravity MCP tool on demand without bloating tool context.",
             ),
         ),
         (
@@ -1406,6 +1406,193 @@ fn fetch_all_tools(
     Ok(shared)
 }
 
+const ACTIVE_PLUGIN_MCP_MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
+const KNOWN_ACTIVE_PLUGIN_MCP_PREFIXES: &[&str] = &[
+    "cad_cad",
+    "scientific-literature_",
+    "structural-biology_",
+    "agy-fast_fast",
+];
+
+struct PluginToolEntry {
+    name: String,
+    name_lower: String,
+    server: String,
+    server_slug: String,
+    description: String,
+    desc_lower: String,
+    input_schema: JsonValue,
+}
+
+fn ag_mcp_root_for(state: &HubState) -> PathBuf {
+    let derived = state
+        .config
+        .mcp_servers_file
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|h| h.join(".gemini").join("antigravity").join("mcp"));
+    if let Some(p) = derived {
+        if p.exists() {
+            return p;
+        }
+    }
+    home_dir().join(".gemini").join("antigravity").join("mcp")
+}
+
+fn is_active_plugin_mcp_dir(dir_name: &str, path: &Path, cf_slugs: &HashSet<String>) -> bool {
+    if dir_name.is_empty() || dir_name.starts_with('.') || dir_name == "9router-mcp" {
+        return false;
+    }
+    if cf_slugs.contains(&normalize_server_slug(dir_name)) {
+        return false;
+    }
+    if KNOWN_ACTIVE_PLUGIN_MCP_PREFIXES
+        .iter()
+        .any(|p| dir_name == *p || dir_name.starts_with(p))
+    {
+        return true;
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        if let Ok(modified) = meta.modified() {
+            if let Ok(age) = SystemTime::now().duration_since(modified) {
+                return age.as_secs() <= ACTIVE_PLUGIN_MCP_MAX_AGE_SECS;
+            }
+        }
+    }
+    false
+}
+
+fn scan_antigravity_plugin_tools(state: &HubState, cf_slugs: &HashSet<String>) -> Vec<PluginToolEntry> {
+    let root = ag_mcp_root_for(state);
+    let Ok(dirs) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in dirs.flatten() {
+        let dir_path = entry.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let dir_name = entry.file_name().to_string_lossy().to_string();
+        if !is_active_plugin_mcp_dir(&dir_name, &dir_path, cf_slugs) {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        let server_slug = normalize_server_slug(&dir_name);
+        for file in files.flatten() {
+            let fpath = file.path();
+            if !fpath.is_file() {
+                continue;
+            }
+            let fname = file.file_name().to_string_lossy().to_string();
+            if !fname.ends_with(".json") {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&fpath) else {
+                continue;
+            };
+            let Ok(parsed) = json::parse(&raw) else {
+                continue;
+            };
+            let fallback_name = fname.trim_end_matches(".json");
+            let name = parsed
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_name)
+                .to_string();
+            let description = parsed
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let input_schema = parsed
+                .get("inputSchema")
+                .or_else(|| parsed.get("parameters"))
+                .cloned()
+                .unwrap_or(JsonValue::Null);
+            out.push(PluginToolEntry {
+                name_lower: name.to_ascii_lowercase(),
+                name,
+                server: dir_name.clone(),
+                server_slug: server_slug.clone(),
+                desc_lower: description.to_ascii_lowercase(),
+                description,
+                input_schema,
+            });
+        }
+    }
+    out
+}
+
+fn score_plugin_tool_match(tool: &PluginToolEntry, tokens: &[String]) -> i32 {
+    if tokens.is_empty() {
+        return 1;
+    }
+    let mut score = 0;
+    for tok in tokens {
+        if tool.name_lower == *tok {
+            score += 10;
+        } else if tool.name_lower.contains(tok.as_str()) {
+            score += 5;
+        }
+        if tool.server_slug.contains(tok.as_str()) {
+            score += 4;
+        }
+        if tool.desc_lower.contains(tok.as_str()) {
+            score += 2;
+        }
+    }
+    score
+}
+
+fn summarize_cf_servers(tools: &[CachedTool]) -> (Vec<JsonValue>, HashSet<String>) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for t in tools {
+        let key = if t.server_slug.is_empty() {
+            "other".to_string()
+        } else {
+            t.server_slug.clone()
+        };
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    let mut keys: Vec<String> = counts.keys().cloned().collect();
+    keys.sort();
+    let slugs: HashSet<String> = keys.iter().cloned().collect();
+    let arr = keys
+        .into_iter()
+        .map(|k| {
+            let c = counts.get(&k).copied().unwrap_or(0) as i64;
+            JsonValue::obj(vec![
+                ("name", JsonValue::str_val(k)),
+                ("toolCount", JsonValue::int(c)),
+            ])
+        })
+        .collect();
+    (arr, slugs)
+}
+
+fn summarize_plugin_servers(tools: &[PluginToolEntry]) -> Vec<JsonValue> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for t in tools {
+        *counts.entry(t.server.clone()).or_insert(0) += 1;
+    }
+    let mut keys: Vec<String> = counts.keys().cloned().collect();
+    keys.sort();
+    keys.into_iter()
+        .map(|k| {
+            let c = counts.get(&k).copied().unwrap_or(0) as i64;
+            JsonValue::obj(vec![
+                ("name", JsonValue::str_val(k)),
+                ("toolCount", JsonValue::int(c)),
+            ])
+        })
+        .collect()
+}
+
 fn score_tool_match(tool: &CachedTool, tokens: &[String]) -> i32 {
     if tokens.is_empty() {
         return 1;
@@ -1734,6 +1921,11 @@ fn handle_guide_tool_call(
                 ]);
             }
         };
+        let (cf_servers, cf_slugs) = summarize_cf_servers(&tools);
+        let plugin_tools = scan_antigravity_plugin_tools(state, &cf_slugs);
+        let plugin_servers = summarize_plugin_servers(&plugin_tools);
+        let total_tools = (tools.len() + plugin_tools.len()) as i64;
+        let total_servers = (cf_servers.len() + plugin_servers.len()) as i64;
         let query = args
             .and_then(|a| a.get("query"))
             .and_then(|v| v.as_str())
@@ -1743,35 +1935,74 @@ fn handle_guide_tool_call(
             .split_whitespace()
             .map(|s| s.to_string())
             .collect();
-        let mut scored: Vec<(i32, &CachedTool)> = tools
-            .iter()
-            .map(|t| (score_tool_match(t, &tokens), t))
-            .filter(|(s, _)| *s > 0)
-            .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
-        let ranked: Vec<JsonValue> = scored
-            .into_iter()
-            .take(12)
-            .map(|(_, t)| {
+        if tokens.is_empty() {
+            return jsonrpc_result(
+                msg_id,
+                json_text_result(
+                    &JsonValue::obj(vec![
+                        ("count", JsonValue::int(0)),
+                        ("totalTools", JsonValue::int(total_tools)),
+                        ("totalServers", JsonValue::int(total_servers)),
+                        ("contextforgeTools", JsonValue::int(tools.len() as i64)),
+                        ("pluginTools", JsonValue::int(plugin_tools.len() as i64)),
+                        ("servers", JsonValue::Array(cf_servers)),
+                        ("pluginServers", JsonValue::Array(plugin_servers)),
+                        ("tools", JsonValue::Array(Vec::new())),
+                    ]),
+                    false,
+                ),
+            );
+        }
+        let mut scored: Vec<(i32, JsonValue)> = Vec::new();
+        for t in tools.iter() {
+            let s = score_tool_match(t, &tokens);
+            if s > 0 {
                 let schema = t
                     .input_schema_json
                     .as_deref()
                     .and_then(|raw| json::parse(raw).ok())
                     .unwrap_or(JsonValue::Null);
-                JsonValue::obj(vec![
-                    ("name", JsonValue::str_val(&t.name)),
-                    ("server", JsonValue::str_val(&t.server_raw)),
-                    ("description", JsonValue::str_val(&t.description)),
-                    ("inputSchema", schema),
-                ])
-            })
-            .collect();
+                scored.push((
+                    s,
+                    JsonValue::obj(vec![
+                        ("name", JsonValue::str_val(&t.name)),
+                        ("server", JsonValue::str_val(&t.server_raw)),
+                        ("description", JsonValue::str_val(&t.description)),
+                        ("inputSchema", schema),
+                        ("source", JsonValue::str_val("contextforge")),
+                        ("callableViaGuide", JsonValue::Bool(true)),
+                        ("invokeVia", JsonValue::str_val("9router_guide:call_mcp")),
+                    ]),
+                ));
+            }
+        }
+        for pt in plugin_tools.iter() {
+            let s = score_plugin_tool_match(pt, &tokens);
+            if s > 0 {
+                scored.push((
+                    s,
+                    JsonValue::obj(vec![
+                        ("name", JsonValue::str_val(&pt.name)),
+                        ("server", JsonValue::str_val(&pt.server)),
+                        ("description", JsonValue::str_val(&pt.description)),
+                        ("inputSchema", pt.input_schema.clone()),
+                        ("source", JsonValue::str_val("antigravity-plugin")),
+                        ("callableViaGuide", JsonValue::Bool(false)),
+                        ("invokeVia", JsonValue::str_val("call_mcp_tool")),
+                    ]),
+                ));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        let ranked: Vec<JsonValue> = scored.into_iter().take(12).map(|(_, v)| v).collect();
         let count = ranked.len() as i64;
         return jsonrpc_result(
             msg_id,
             json_text_result(
                 &JsonValue::obj(vec![
                     ("count", JsonValue::int(count)),
+                    ("totalTools", JsonValue::int(total_tools)),
+                    ("totalServers", JsonValue::int(total_servers)),
                     ("tools", JsonValue::Array(ranked)),
                 ]),
                 false,
@@ -1793,6 +2024,33 @@ fn handle_guide_tool_call(
                     true,
                 ),
             );
+        }
+        if let Ok(cf_tools) = fetch_all_tools(state, None) {
+            let in_cf = cf_tools.iter().any(|t| t.name == target_name);
+            if !in_cf {
+                let (_, cf_slugs) = summarize_cf_servers(&cf_tools);
+                let plugin_tools = scan_antigravity_plugin_tools(state, &cf_slugs);
+                if let Some(pt) = plugin_tools.iter().find(|t| t.name == target_name) {
+                    return jsonrpc_result(
+                        msg_id,
+                        json_text_result(
+                            &JsonValue::obj(vec![
+                                (
+                                    "error",
+                                    JsonValue::str_val(format!(
+                                        "Tool \"{}\" is hosted by Antigravity plugin MCP \"{}\"; invoke it directly via call_mcp_tool(ServerName=\"{}\", ToolName=\"{}\")",
+                                        target_name, pt.server, pt.server, target_name
+                                    )),
+                                ),
+                                ("server", JsonValue::str_val(&pt.server)),
+                                ("source", JsonValue::str_val("antigravity-plugin")),
+                                ("invokeVia", JsonValue::str_val("call_mcp_tool")),
+                            ]),
+                            true,
+                        ),
+                    );
+                }
+            }
         }
         let mut call_args = args
             .and_then(|a| a.get("arguments"))
@@ -1918,7 +2176,54 @@ fn handle_guide_tool_call(
         };
 
         return match post_native_guide(state, &payload) {
-            Ok(data) => jsonrpc_result(msg_id, json_text_result(&data, false)),
+            Ok(mut data) => {
+                if action == "status" {
+                    let parsed_state = read_control_state_safe(&state.config.control_state_file);
+                    let (live_tools_count, live_servers, cf_slugs) =
+                        match fetch_all_tools(state, None) {
+                            Ok(t) => {
+                                let (srvs, slugs) = summarize_cf_servers(&t);
+                                (t.len() as i64, srvs, slugs)
+                            }
+                            Err(_) => (0, Vec::new(), HashSet::new()),
+                        };
+                    let plugin_tools = scan_antigravity_plugin_tools(state, &cf_slugs);
+                    let plugin_servers = summarize_plugin_servers(&plugin_tools);
+                    let live_servers_count = live_servers.len() as i64;
+                    let plugin_tools_count = plugin_tools.len() as i64;
+                    let ultra_lean = is_ultra_lean_from_state(state, parsed_state.as_ref());
+                    let active_mode = parsed_state
+                        .as_ref()
+                        .and_then(|p| p.get("activeMode"))
+                        .cloned()
+                        .unwrap_or(JsonValue::Null);
+                    let mode_locked = parsed_state
+                        .as_ref()
+                        .and_then(|p| p.get("modeLocked"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let auto_switch = parsed_state
+                        .as_ref()
+                        .and_then(|p| p.get("autoSwitchEnabled"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    data.set(
+                        "mcpHub",
+                        JsonValue::obj(vec![
+                            ("liveToolsCount", JsonValue::int(live_tools_count)),
+                            ("liveServersCount", JsonValue::int(live_servers_count)),
+                            ("liveServers", JsonValue::Array(live_servers)),
+                            ("pluginMcpToolsCount", JsonValue::int(plugin_tools_count)),
+                            ("pluginMcpServers", JsonValue::Array(plugin_servers)),
+                            ("ultraLeanMcp", JsonValue::Bool(ultra_lean)),
+                            ("activeMode", active_mode),
+                            ("modeLocked", JsonValue::Bool(mode_locked)),
+                            ("autoSwitchEnabled", JsonValue::Bool(auto_switch)),
+                        ]),
+                    );
+                }
+                jsonrpc_result(msg_id, json_text_result(&data, false))
+            }
             Err(err) => jsonrpc_result(
                 msg_id,
                 json_text_result(
@@ -3237,6 +3542,47 @@ mod tests {
                 .and_then(|v| v.as_bool()),
             Some(true)
         );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_guide_dynamic_description_and_plugin_mcp_scan() {
+        let desc = guide_meta_tool()
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        assert!(!desc.contains("817"));
+        assert!(desc.contains("Antigravity"));
+
+        let tmp_dir = env::temp_dir().join(format!("9router-hub-plugin-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let r9_dir = tmp_dir.join(".9router");
+        let ag_cad_dir = tmp_dir.join(".gemini").join("antigravity").join("mcp").join("cad_cad");
+        let ag_old_dir = tmp_dir.join(".gemini").join("antigravity").join("mcp").join("9router-mcp");
+        fs::create_dir_all(&r9_dir).unwrap();
+        fs::create_dir_all(&ag_cad_dir).unwrap();
+        fs::create_dir_all(&ag_old_dir).unwrap();
+        fs::write(
+            ag_cad_dir.join("sw_new_or_open_document.json"),
+            r#"{"name":"sw_new_or_open_document","description":"Open SolidWorks part"}"#,
+        )
+        .unwrap();
+        fs::write(
+            ag_old_dir.join("9router_guide.json"),
+            r#"{"name":"9router_guide","description":"Meta tool"}"#,
+        )
+        .unwrap();
+
+        let mut state = test_state(&tmp_dir);
+        state.config.mcp_servers_file = r9_dir.join("mcp-servers.json");
+        let cf_slugs = HashSet::new();
+        let plugin_tools = scan_antigravity_plugin_tools(&state, &cf_slugs);
+        assert_eq!(plugin_tools.len(), 1);
+        assert_eq!(plugin_tools[0].name, "sw_new_or_open_document");
+        assert_eq!(plugin_tools[0].server, "cad_cad");
+        assert!(score_plugin_tool_match(&plugin_tools[0], &["solidworks".to_string()]) > 0);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -53,8 +53,11 @@ async function getLatestVersionCached() {
 }
 
 export async function GET() {
-  const latestVersion = await getLatestVersionCached();
   const currentVersion = pkg.version;
+  if (process.env.NINEROUTER_DISABLE_UPDATE_CHECK === "1") {
+    return Response.json({ currentVersion, latestVersion: currentVersion, hasUpdate: false });
+  }
+  const latestVersion = await getLatestVersionCached();
   const hasUpdate = latestVersion ? compareVersions(latestVersion, currentVersion) > 0 : false;
 
   return Response.json({ currentVersion, latestVersion, hasUpdate });

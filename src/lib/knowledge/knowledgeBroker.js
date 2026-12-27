@@ -30,6 +30,65 @@ const MAX_TRACES = 40;
 
 let catalogCache = null;
 let catalogCacheAt = 0;
+const localMcpCatalogCache = new Map();
+const ACTIVE_PLUGIN_MCP_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+const KNOWN_ACTIVE_PLUGIN_MCP_PREFIXES = [
+  "cad_cad",
+  "scientific-literature_",
+  "structural-biology_",
+  "agy-fast_fast",
+];
+
+const MCP_SERVER_TRIGGERS = {
+  kicad: /\b(kicad|pcb|schematic|gerber|footprint|erc|drc)\b/i,
+  rea: /\b(ghidra|radare2|rizin|frida|apktool|jadx|disassemble|decompile|reverse\s*engineer|binary|elf)\b/i,
+  blender: /\b(blender|render|bpy|\.blend|3d\s*mesh)\b/i,
+  cad_cad: /\b(cad|solidworks|freecad|onshape|creo|nx|catia|step|stp|dxf|fea|ngspice|ltspice|touchstone|allegro|altium)\b/i,
+  "scientific-literature_dataset_viewer": /\b(curat\w*|dataset|literature\s*dataset)\b/i,
+  "scientific-literature_citations_viewer_mcp": /\b(citation|audit\s*citation|cite)\b/i,
+  "structural-biology_structure_viewer": /\b(pdb|uniprot|alphafold|protein\s*structure|mmcif|biomorph|structural\s*bio)\b/i,
+  arxiv: /\b(arxiv|preprint|paper)\b/i,
+  deepwiki: /\b(deepwiki|repo\s*wiki)\b/i,
+  wikipedia: /\b(wikipedia|wiki)\b/i,
+  exa: /\b(exa|semantic\s*search)\b/i,
+  tavily: /\b(tavily|web\s*search)\b/i,
+  fetch: /\b(fetch\s*url|http\s*fetch|download\s*page)\b/i,
+  "gemini-notebook-mcp": /\b(notebooklm|gemini-notebook|notebook)\b/i,
+  markitdown: /\b(markitdown|pdf\s*to\s*markdown|convert\s*doc)\b/i,
+  obsidian: /\b(obsidian|vault\s*note)\b/i,
+  "youtube-transcript": /\b(youtube|transcript)\b/i,
+  "colab-mcp": /\b(colab|jupyter\s*gpu|google\s*colab)\b/i,
+  github: /\b(github|pull\s*request|\bpr\b|issue|repo|octokit)\b/i,
+  git: /\b(git|commit|branch|diff|rebase|stash)\b/i,
+  "grep-app": /\b(grep-app|grep\.app|code\s*search)\b/i,
+  repomix: /\b(repomix|pack\s*repo)\b/i,
+  "agy-fast": /\b(agy-fast|batch_search|quick_outline|apply_edits|run_checks)\b/i,
+  "agent-board": /\b(agent-board|board\s*task|swarm\s*board)\b/i,
+  "filesystem-projects": /\b(filesystem-projects|list_directory|read_multiple_files)\b/i,
+  docker: /\b(docker|container|compose|dockerfile|image)\b/i,
+  cloudflare: /\b(cloudflare|workers|wrangler|r2|d1|kv\s*namespace)\b/i,
+  context7: /\b(context7|next\.js|nextjs|react\s*docs|library\s*docs)\b/i,
+  playwright: /\b(playwright|e2e|browser\s*test|screenshot|click\s*page)\b/i,
+  "chrome-devtools": /\b(chrome-devtools|devtools|lighthouse|cdp)\b/i,
+  obscura: /\b(obscura|stealth\s*browser)\b/i,
+  canva: /\b(canva|slide|poster|banner\s*design)\b/i,
+  gmail: /\b(gmail|email|inbox|mail)\b/i,
+  "google-drive": /\b(google\s*drive|gdrive|drive\s*file)\b/i,
+  "mcp-server-linkedin": /\b(linkedin|job\s*post|profile)\b/i,
+  telegram: /\b(telegram|tg\s*bot|tg\s*chat|channel\s*message)\b/i,
+  "local-room-mcp": /\b(local-room|local_room|room\s*mcp)\b/i,
+  "cpa-api": /\b(cpa[\s_-]?api|cpa[\s_-]?token|tk_register|cpa[\s_-]?bill|119\.29\.194\.239|source_ownership|agy[\s_-]?account|copilot[\s_-]?account|cpa\s+asset|cpa\s+catalog|cpa\s+receipt)\b/i,
+  memory: /\b(memory\s*graph|knowledge\s*graph|remember\s*entity)\b/i,
+  "sequential-thinking": /\b(sequential-thinking|step-by-step\s*reasoning)\b/i,
+  time: /\b(current\s*time|timezone|convert\s*time)\b/i,
+};
+
+const DOMAIN_DEFAULT_MCP_SERVERS = {
+  hardware: ["kicad", "rea", "blender", "cad_cad"],
+  research: ["arxiv", "deepwiki", "exa", "tavily", "scientific-literature_dataset_viewer"],
+  web: ["playwright", "chrome-devtools", "canva", "gmail", "google-drive", "telegram"],
+  code: ["context7", "github", "git", "docker", "cloudflare", "repomix", "agy-fast"],
+};
 
 const sessionSeenMap = new Map();
 const compactionMap = new Map();
@@ -70,10 +129,10 @@ const SECURITY_PROMPT_TRIGGER_RE =
 const HEAVY_DOMAINS = ["hardware", "research", "web"];
 
 const DOMAIN_KEYWORDS = {
-  hardware: /\b(kicad|pcb|schematic|gerber|bom|fpga|verilog|systemverilog|rtl|vhdl|stm32|esp32|firmware|ghidra|radare2|frida|jadx|blender|oscilloscope|i2c|spi|uart)\b/iu,
-  web: /\b(gmail|email|browser|playwright|scrape|css|html|react|next\.js|nextjs|tailwind|frontend|ui|ux|dom|aria|wcag)\b/iu,
-  research: /\b(arxiv|notebooklm|obsidian|wikipedia|literature|citation|tavily|exa|research|paper|survey)\b|nghiên\s*cứu|tài\s*liệu|trích\s*dẫn/iu,
-  code: /\b(code|bug|fix|refactor|build|test|vitest|pytest|eslint|git|github|commit|deploy|docker|api|endpoint|server|database|sqlite|postgres|typescript|python|rust|golang|node)\b|sửa\s*lỗi|triển\s*khai/iu,
+  hardware: /\b(kicad|pcb|schematic|gerber|bom|fpga|verilog|systemverilog|rtl|vhdl|stm32|esp32|firmware|ghidra|radare2|frida|jadx|blender|oscilloscope|i2c|spi|uart|cad|solidworks|freecad|onshape|creo|nx|catia|step|stp|dxf|fea|spice|ngspice|ltspice|mujoco|robotics|urdf|mjcf|franka)\b/iu,
+  web: /\b(gmail|email|browser|playwright|scrape|css|html|react|next\.js|nextjs|tailwind|frontend|ui|ux|dom|aria|wcag|telegram|canva|linkedin|gdrive|google\s*drive|gsheets|chrome-devtools|obscura|cloudflare|cpa[\s_-]?api|tk_register|source_ownership)\b/iu,
+  research: /\b(arxiv|notebooklm|obsidian|wikipedia|literature|citation|tavily|exa|research|paper|survey|chembl|pubchem|uniprot|pdb|ensembl|clinvar|dbsnp|gtex|jaspar|opentargets|biorxiv|europepmc|openalex|colab|deepwiki|rdkit|alphafold)\b|nghiên\s*cứu|tài\s*liệu|trích\s*dẫn/iu,
+  code: /\b(code|bug|fix|refactor|build|test|vitest|pytest|eslint|git|github|commit|deploy|docker|api|endpoint|server|database|sqlite|postgres|typescript|python|rust|golang|node|repomix|agy-fast|agent-board|cloudflare|playwright|context7)\b|sửa\s*lỗi|triển\s*khai/iu,
   eco: /\b(eco|minimal|ponytail|yagni|token\s*saver|rtk)\b|siết\s*token|tiết\s*kiệm/iu,
 };
 
@@ -479,8 +538,25 @@ function scanSkillsCatalog(paths) {
     { dir: path.join(paths.geminiRoot, "skills_pool"), scope: "pool" },
     { dir: path.join(paths.geminiRoot, "skills"), scope: "gemini" },
     { dir: path.join(paths.hermesRoot, "skills"), scope: "hermes" },
+    { dir: path.join(paths.geminiRoot, "antigravity", "builtin", "skills"), scope: "antigravity-builtin" },
     { dir: activeDir, scope: "claude-active" },
   ];
+  const agPluginsRoot = path.join(paths.geminiRoot, "config", "plugins");
+  if (fs.existsSync(agPluginsRoot)) {
+    try {
+      for (const entry of fs.readdirSync(agPluginsRoot, { withFileTypes: true })) {
+        if (!entry.name || entry.name.startsWith(".")) continue;
+        const skillsDir = path.join(agPluginsRoot, entry.name, "skills");
+        try {
+          if (fs.statSync(skillsDir).isDirectory()) {
+            roots.push({ dir: skillsDir, scope: "antigravity-plugin", pluginName: entry.name });
+          }
+        } catch {
+        }
+      }
+    } catch {
+    }
+  }
 
   for (const root of roots) {
     if (!fs.existsSync(root.dir)) continue;
@@ -545,14 +621,14 @@ function scanSkillsCatalog(paths) {
       const meta = fs.existsSync(skillMd)
         ? readMarkdownMeta(skillMd, id)
         : {
-            displayTitle: humanizeSlug(id),
-            description: "",
-            alwaysApply: false,
-            globs: [],
-            fileMatchPattern: [],
-            trigger: "",
-            inclusion: "",
-          };
+          displayTitle: humanizeSlug(id),
+          description: "",
+          alwaysApply: false,
+          globs: [],
+          fileMatchPattern: [],
+          trigger: "",
+          inclusion: "",
+        };
       byId.set(id, {
         id,
         type: "skill",
@@ -561,6 +637,7 @@ function scanSkillsCatalog(paths) {
         subtitle: meta.description,
         title: meta.description || meta.displayTitle,
         category: root.scope,
+        ...(root.pluginName ? { plugin: root.pluginName } : {}),
         status: pinned ? "active" : "pooled",
         pinned,
         alwaysApply: meta.alwaysApply,
@@ -754,6 +831,44 @@ function countDirFiles(dirPath) {
   return { count, bytes };
 }
 
+function countJsonSchemaFiles(dirPath) {
+  let count = 0;
+  let bytes = 0;
+  try {
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const full = path.join(dirPath, entry.name);
+      try {
+        const st = fs.statSync(full);
+        count += 1;
+        bytes += st.size;
+      } catch {
+      }
+    }
+  } catch {
+  }
+  return { count, bytes };
+}
+
+function readAntigravityPluginManifest(pluginDir) {
+  const candidates = [
+    path.join(pluginDir, "plugin.json"),
+    path.join(pluginDir, ".claude-plugin", "plugin.json"),
+    path.join(pluginDir, "manifest.json"),
+  ];
+  for (const file of candidates) {
+    if (!fs.existsSync(file)) continue;
+    const data = readJsonSafe(file, null);
+    if (!data || typeof data !== "object" || Array.isArray(data)) continue;
+    return {
+      name: typeof data.name === "string" ? data.name.trim() : "",
+      version: typeof data.version === "string" ? data.version.trim() : "",
+      description: typeof data.description === "string" ? redactSecrets(data.description.trim()).slice(0, 220) : "",
+    };
+  }
+  return { name: "", version: "", description: "" };
+}
+
 function scanPluginsCatalog(paths) {
   const installed = readJsonSafe(path.join(paths.claudeRoot, "plugins", "installed_plugins.json"), {});
   const settings = readJsonSafe(paths.claudeSettingsPath, {});
@@ -793,7 +908,250 @@ function scanPluginsCatalog(paths) {
     });
   }
 
+  const agPluginsRoot = path.join(paths.geminiRoot, "config", "plugins");
+  const agPluginDataRoot = path.join(paths.geminiRoot, "antigravity", "plugin_data");
+  const agMcpRoot = path.join(paths.geminiRoot, "antigravity", "mcp");
+  const agMcpDirs = [];
+  if (fs.existsSync(agMcpRoot)) {
+    try {
+      for (const entry of fs.readdirSync(agMcpRoot, { withFileTypes: true })) {
+        if (entry.isDirectory() && !entry.name.startsWith(".")) agMcpDirs.push(entry.name);
+      }
+    } catch {
+    }
+  }
+
+  const agSeen = new Set();
+  const agSources = [
+    { root: agPluginsRoot, fallback: false },
+    { root: agPluginDataRoot, fallback: true },
+  ];
+  for (const src of agSources) {
+    if (!fs.existsSync(src.root)) continue;
+    let entries;
+    try {
+      entries = fs.readdirSync(src.root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.name || entry.name.startsWith(".")) continue;
+      if (agSeen.has(entry.name)) continue;
+      const installPath = path.join(src.root, entry.name);
+      let isDir = false;
+      try {
+        isDir = fs.statSync(installPath).isDirectory();
+      } catch {
+        continue;
+      }
+      if (!isDir) continue;
+      agSeen.add(entry.name);
+
+      const manifest = src.fallback ? { name: "", version: "", description: "" } : readAntigravityPluginManifest(installPath);
+      const skillsStat = countDirFiles(path.join(installPath, "skills"));
+      const agentsStat = countDirFiles(path.join(installPath, "agents"));
+      const commandsStat = countDirFiles(path.join(installPath, "commands"));
+      const hooksStat = countDirFiles(path.join(installPath, "hooks"));
+      const rulesStat = countDirFiles(path.join(installPath, "rules"));
+      let mcpTools = 0;
+      let mcpBytes = 0;
+      for (const mcpName of agMcpDirs) {
+        if (mcpName === entry.name || mcpName.startsWith(`${entry.name}_`)) {
+          const ms = countJsonSchemaFiles(path.join(agMcpRoot, mcpName));
+          mcpTools += ms.count;
+          mcpBytes += ms.bytes;
+        }
+      }
+      const totalBytes =
+        skillsStat.bytes + agentsStat.bytes + commandsStat.bytes + hooksStat.bytes + rulesStat.bytes + mcpBytes;
+
+      items.push({
+        id: `antigravity:${entry.name}`,
+        type: "plugin",
+        name: entry.name,
+        title: manifest.name || humanizeSlug(entry.name),
+        subtitle: manifest.description || "",
+        category: "antigravity",
+        status: "enabled",
+        enabled: true,
+        version: manifest.version || "installed",
+        path: installPath,
+        counts: {
+          skills: skillsStat.count,
+          agents: agentsStat.count,
+          commands: commandsStat.count,
+          hooks: hooksStat.count,
+          rules: rulesStat.count,
+          mcpTools,
+        },
+        sizeBytes: totalBytes,
+        estTokens: estTokensFromBytes(totalBytes),
+      });
+    }
+  }
+
   return items.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function normalizeMcpSlug(name) {
+  return String(name || "").trim().toLowerCase().replace(/_/g, "-");
+}
+
+function statMtimeMs(filePath) {
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return -1;
+  }
+}
+
+function isActivePluginMcpDir(dirName, dirMtimeMs, installedPluginNames, cfSlugs) {
+  if (!dirName || dirName.startsWith(".") || dirName === "9router-mcp") return false;
+  if (cfSlugs.has(normalizeMcpSlug(dirName))) return false;
+  if (KNOWN_ACTIVE_PLUGIN_MCP_PREFIXES.some((p) => dirName === p || dirName.startsWith(p))) return true;
+  for (const pName of installedPluginNames) {
+    if (dirName === pName || dirName.startsWith(`${pName}_`)) return true;
+  }
+  return dirMtimeMs > 0 && Date.now() - dirMtimeMs <= ACTIVE_PLUGIN_MCP_MAX_AGE_MS;
+}
+
+function readLocalMcpCatalog(paths) {
+  const homeServersPath = path.join(paths.homeDir, ".9router", "mcp-servers.json");
+  const dataServersPath = path.join(paths.routerDataDir, "mcp-servers.json");
+  const serversPath = fs.existsSync(homeServersPath) ? homeServersPath : dataServersPath;
+  const agMcpRoot = path.join(paths.geminiRoot, "antigravity", "mcp");
+  const agPluginsRoot = path.join(paths.geminiRoot, "config", "plugins");
+  const serversMtime = statMtimeMs(serversPath);
+  const agMcpMtime = statMtimeMs(agMcpRoot);
+  const agPluginsMtime = statMtimeMs(agPluginsRoot);
+  const cacheKey = `${serversPath}|${agMcpRoot}|${agPluginsRoot}`;
+  const cached = localMcpCatalogCache.get(cacheKey);
+  if (
+    cached &&
+    cached.serversMtime === serversMtime &&
+    cached.agMcpMtime === agMcpMtime &&
+    cached.agPluginsMtime === agPluginsMtime &&
+    Date.now() - cached.at < CATALOG_TTL_MS
+  ) {
+    return cached.value;
+  }
+
+  const contextforgeServers = [];
+  const cfSlugs = new Set();
+  const parsed = readJsonSafe(serversPath, null);
+  const rawServers = parsed?.servers;
+  if (rawServers && typeof rawServers === "object" && !Array.isArray(rawServers)) {
+    for (const [name, entry] of Object.entries(rawServers)) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      if (entry.disabled === true || entry.enabled === false) continue;
+      if (typeof entry.command === "string" && path.isAbsolute(entry.command) && !fs.existsSync(entry.command)) {
+        continue;
+      }
+      const slug = normalizeMcpSlug(name);
+      if (!slug || cfSlugs.has(slug)) continue;
+      cfSlugs.add(slug);
+      contextforgeServers.push(slug);
+    }
+  }
+  contextforgeServers.sort();
+
+  const installedPluginNames = new Set();
+  for (const root of [agPluginsRoot, path.join(paths.geminiRoot, "antigravity", "plugin_data")]) {
+    if (!fs.existsSync(root)) continue;
+    try {
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        if (entry.name && !entry.name.startsWith(".")) installedPluginNames.add(entry.name);
+      }
+    } catch {
+    }
+  }
+
+  const pluginMcpServers = [];
+  if (fs.existsSync(agMcpRoot)) {
+    try {
+      for (const entry of fs.readdirSync(agMcpRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const dirPath = path.join(agMcpRoot, entry.name);
+        const mtime = statMtimeMs(dirPath);
+        if (!isActivePluginMcpDir(entry.name, mtime, installedPluginNames, cfSlugs)) continue;
+        const { count } = countJsonSchemaFiles(dirPath);
+        if (count <= 0) continue;
+        pluginMcpServers.push({ name: entry.name, toolCount: count });
+      }
+    } catch {
+    }
+  }
+  pluginMcpServers.sort((a, b) => a.name.localeCompare(b.name));
+
+  const value = { contextforgeServers, pluginMcpServers };
+  localMcpCatalogCache.set(cacheKey, {
+    serversMtime,
+    agMcpMtime,
+    agPluginsMtime,
+    at: Date.now(),
+    value,
+  });
+  return value;
+}
+
+function matchMcpServersForPrompt(trimmedPrompt, tokens, domains, domainScores, mcpCatalog, allowedPresetInfo) {
+  const available = new Map();
+  for (const name of mcpCatalog?.contextforgeServers || []) {
+    available.set(name, { name, source: "contextforge", via: "9router_guide" });
+  }
+  for (const entry of mcpCatalog?.pluginMcpServers || []) {
+    available.set(entry.name, { name: entry.name, source: "antigravity-plugin", via: "native_plugin" });
+  }
+  if (available.size === 0) return [];
+
+  const isAllowed = (serverName) => {
+    if (!allowedPresetInfo) return true;
+    const norm = normalizeMcpSlug(serverName);
+    if (allowedPresetInfo.allowedServers.has(norm)) return true;
+    for (const allowed of allowedPresetInfo.allowedServers) {
+      if (norm.startsWith(`${allowed}-`)) return true;
+    }
+    return false;
+  };
+
+  const scores = new Map();
+  const promptLower = String(trimmedPrompt || "").toLowerCase();
+  for (const [name] of available.entries()) {
+    if (!isAllowed(name)) continue;
+    let score = 0;
+    const triggerRe = MCP_SERVER_TRIGGERS[name];
+    if (triggerRe && triggerRe.test(trimmedPrompt)) score += 6;
+    const norm = normalizeMcpSlug(name);
+    if (norm.length >= 3 && promptLower.includes(norm)) score += 5;
+    for (const tok of tokens) {
+      if (tok.length >= 3 && norm.includes(tok)) score += 2;
+    }
+    if (score > 0) scores.set(name, score);
+  }
+
+  let directCount = 0;
+  for (const s of scores.values()) {
+    if (s >= 5) directCount += 1;
+  }
+
+  if (directCount < 2 && Array.isArray(domains) && domains.length > 0) {
+    const primaryDomain = domains[0];
+    if (directCount > 0 || (domainScores?.[primaryDomain] || 0) >= 2) {
+      const defaults = DOMAIN_DEFAULT_MCP_SERVERS[primaryDomain] || [];
+      for (let i = 0; i < defaults.length; i += 1) {
+        const candidateName = defaults[i];
+        if (!available.has(candidateName) || !isAllowed(candidateName)) continue;
+        if (!scores.has(candidateName)) {
+          scores.set(candidateName, 3 - i * 0.1);
+        }
+      }
+    }
+  }
+
+  return Array.from(scores.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 4)
+    .map(([name]) => available.get(name));
 }
 
 function isAlwaysOnRule(rule) {
@@ -915,9 +1273,9 @@ function getIndexedCatalog(env = process.env) {
     cascadingChains: safeCount(afDb, "cascading_chains"),
   };
 
-  try { agDb?.close(); } catch {}
-  try { phDb?.close(); } catch {}
-  try { afDb?.close(); } catch {}
+  try { agDb?.close(); } catch { }
+  try { phDb?.close(); } catch { }
+  try { afDb?.close(); } catch { }
 
   const staticTokenAudit = computeStaticTokenAudit(paths, rules, skills, agents, plugins);
 
@@ -1229,7 +1587,7 @@ function listMemoryItems(paths, { q, category, status, limit, offset }) {
       },
     };
   } finally {
-    try { db.close(); } catch {}
+    try { db.close(); } catch { }
   }
 }
 
@@ -1321,7 +1679,7 @@ function listPromptItems(paths, { q, category, status, limit, offset }) {
       summary: { quarantinedCount: quarantine.prompt.size },
     };
   } finally {
-    try { db.close(); } catch {}
+    try { db.close(); } catch { }
   }
 }
 
@@ -1422,7 +1780,7 @@ function listFlawItems(paths, { q, category, status = "all", limit, offset }, fl
       summary: { total: items.length },
     };
   } finally {
-    try { db?.close(); } catch {}
+    try { db?.close(); } catch { }
   }
 }
 
@@ -1631,7 +1989,7 @@ function readAssetContentInternal(type, id, { offset = 0, maxChars = 8192 } = {}
         };
       }
     } finally {
-      try { db.close(); } catch {}
+      try { db.close(); } catch { }
     }
     return null;
   }
@@ -1654,7 +2012,7 @@ function readAssetContentInternal(type, id, { offset = 0, maxChars = 8192 } = {}
         meta: { category: row.category, tags: row.tags, contributor: row.contributor },
       };
     } finally {
-      try { db.close(); } catch {}
+      try { db.close(); } catch { }
     }
   }
 
@@ -1733,7 +2091,7 @@ function readAssetContentInternal(type, id, { offset = 0, maxChars = 8192 } = {}
         };
       }
     } finally {
-      try { db.close(); } catch {}
+      try { db.close(); } catch { }
     }
     return null;
   }
@@ -1752,9 +2110,11 @@ function readAssetContentInternal(type, id, { offset = 0, maxChars = 8192 } = {}
 
   let targetFile = item.entryPath || item.path;
   if (type === "plugin") {
-    const pluginJson = path.join(item.path, ".claude-plugin", "plugin.json");
+    const pluginJson = path.join(item.path, "plugin.json");
+    const claudePluginJson = path.join(item.path, ".claude-plugin", "plugin.json");
     const readme = path.join(item.path, "README.md");
-    targetFile = fs.existsSync(pluginJson) ? pluginJson : fs.existsSync(readme) ? readme : "";
+    const rulesAgents = path.join(item.path, "rules", "AGENTS.md");
+    targetFile = [pluginJson, claudePluginJson, readme, rulesAgents].find((f) => fs.existsSync(f)) || "";
     if (!targetFile) {
       const text = JSON.stringify(item.counts, null, 2);
       return {
@@ -1812,7 +2172,7 @@ export function readAssetContent(type, id, optionsOrEnv = {}, maybeEnv) {
     if (type === "skill" || type === "rule") {
       try {
         recordAssetUsage(result.id || id, "read", env);
-      } catch {}
+      } catch { }
     }
     emitMeshSignal("inspect", { assetType: type, assetId: String(id).slice(0, 80) });
   }
@@ -2180,22 +2540,22 @@ export function getFavoritesDualScope(projectDir = "", env = process.env) {
     try {
       const prefRows = safeProjectDir
         ? db
-            .prepare(
-              `SELECT pf.scope, pf.category, pf.key, pf.value, pf.source
+          .prepare(
+            `SELECT pf.scope, pf.category, pf.key, pf.value, pf.source
                FROM preferences pf
                LEFT JOIN projects pr ON pr.id = pf.project_id
                WHERE pf.scope = 'global' OR pr.root_path = ?
                ORDER BY pf.id DESC LIMIT 200`
-            )
-            .all(safeProjectDir)
+          )
+          .all(safeProjectDir)
         : db
-            .prepare(
-              `SELECT scope, category, key, value, source
+          .prepare(
+            `SELECT scope, category, key, value, source
                FROM preferences
                WHERE scope = 'global'
                ORDER BY id DESC LIMIT 200`
-            )
-            .all();
+          )
+          .all();
       for (const r of prefRows) {
         dbPrefs.push({
           scope: r.scope,
@@ -2207,22 +2567,22 @@ export function getFavoritesDualScope(projectDir = "", env = process.env) {
       }
       const dirRows = safeProjectDir
         ? db
-            .prepare(
-              `SELECT ud.scope, ud.category, ud.polarity, ud.directive_text, ud.mention_count
+          .prepare(
+            `SELECT ud.scope, ud.category, ud.polarity, ud.directive_text, ud.mention_count
                FROM user_directives ud
                LEFT JOIN projects pr ON pr.id = ud.project_id
                WHERE ud.scope = 'global' OR pr.root_path = ?
                ORDER BY ud.id DESC LIMIT 100`
-            )
-            .all(safeProjectDir)
+          )
+          .all(safeProjectDir)
         : db
-            .prepare(
-              `SELECT scope, category, polarity, directive_text, mention_count
+          .prepare(
+            `SELECT scope, category, polarity, directive_text, mention_count
                FROM user_directives
                WHERE scope = 'global'
                ORDER BY id DESC LIMIT 100`
-            )
-            .all();
+          )
+          .all();
       for (const r of dirRows) {
         directives.push({
           scope: r.scope,
@@ -2234,7 +2594,7 @@ export function getFavoritesDualScope(projectDir = "", env = process.env) {
       }
     } catch {
     } finally {
-      try { db.close(); } catch {}
+      try { db.close(); } catch { }
     }
   }
 
@@ -2306,7 +2666,7 @@ function syncFavoriteToDb(dbPath, { scope, category, key, value }) {
   } finally {
     try {
       db?.close();
-    } catch {}
+    } catch { }
   }
 }
 
@@ -2328,11 +2688,11 @@ export function upsertFavorite({ scope = "global", category = "general", key, va
     scope === "project" && safeProjectDir
       ? [{ filePath: path.join(safeProjectDir, "FAVORITES.md"), defaultHeader: "# User Favorites\n\n" }]
       : [
-          { filePath: path.join(paths.geminiRoot, "FAVORITES.md"), defaultHeader: "# User Favorites\n\n" },
-          { filePath: path.join(paths.claudeRoot, "FAVORITES.md"), defaultHeader: "# User Favorites\n\n" },
-          { filePath: path.join(paths.geminiRoot, "USER_PREFERENCES.md"), defaultHeader: "# User Preferences\n\n" },
-          { filePath: path.join(paths.claudeRoot, "USER_PREFERENCES.md"), defaultHeader: "# User Preferences\n\n" },
-        ];
+        { filePath: path.join(paths.geminiRoot, "FAVORITES.md"), defaultHeader: "# User Favorites\n\n" },
+        { filePath: path.join(paths.claudeRoot, "FAVORITES.md"), defaultHeader: "# User Favorites\n\n" },
+        { filePath: path.join(paths.geminiRoot, "USER_PREFERENCES.md"), defaultHeader: "# User Preferences\n\n" },
+        { filePath: path.join(paths.claudeRoot, "USER_PREFERENCES.md"), defaultHeader: "# User Preferences\n\n" },
+      ];
 
   for (const { filePath, defaultHeader } of targetFiles) {
     assertSafeFavoritesFile(filePath, paths);
@@ -2579,7 +2939,7 @@ function readKeyProfileSync(keyId, paths) {
   } catch {
     return null;
   } finally {
-    try { db.close(); } catch {}
+    try { db.close(); } catch { }
   }
 }
 
@@ -3041,24 +3401,24 @@ export function routePromptContext({
           try {
             const prefRows = resolvedCwd
               ? agDb
-                  .prepare(
-                    `SELECT pf.id, pf.scope, pf.category, pf.key, pf.value
+                .prepare(
+                  `SELECT pf.id, pf.scope, pf.category, pf.key, pf.value
                      FROM preferences pf
                      LEFT JOIN projects pr ON pr.id = pf.project_id
                      WHERE pf.scope = 'global' OR pr.root_path = ?
                      ORDER BY CASE WHEN pf.category IN ('anti_pattern','forbidden','ban','avoid') THEN 0 ELSE 1 END, pf.updated_at DESC
                      LIMIT 60`
-                  )
-                  .all(resolvedCwd)
+                )
+                .all(resolvedCwd)
               : agDb
-                  .prepare(
-                    `SELECT id, scope, category, key, value
+                .prepare(
+                  `SELECT id, scope, category, key, value
                      FROM preferences
                      WHERE scope = 'global'
                      ORDER BY CASE WHEN category IN ('anti_pattern','forbidden','ban','avoid') THEN 0 ELSE 1 END, updated_at DESC
                      LIMIT 60`
-                  )
-                  .all();
+                )
+                .all();
             for (const row of prefRows) {
               const catLower = String(row.category || "").toLowerCase();
               const isAvoid =
@@ -3083,24 +3443,24 @@ export function routePromptContext({
           try {
             const dirRows = resolvedCwd
               ? agDb
-                  .prepare(
-                    `SELECT ud.id, ud.scope, ud.category, ud.polarity, ud.directive_text
+                .prepare(
+                  `SELECT ud.id, ud.scope, ud.category, ud.polarity, ud.directive_text
                      FROM user_directives ud
                      LEFT JOIN projects pr ON pr.id = ud.project_id
                      WHERE ud.scope = 'global' OR pr.root_path = ?
                      ORDER BY CASE WHEN ud.polarity='avoid' THEN 0 ELSE 1 END, ud.mention_count DESC, ud.updated_at DESC
                      LIMIT 40`
-                  )
-                  .all(resolvedCwd)
+                )
+                .all(resolvedCwd)
               : agDb
-                  .prepare(
-                    `SELECT id, scope, category, polarity, directive_text
+                .prepare(
+                  `SELECT id, scope, category, polarity, directive_text
                      FROM user_directives
                      WHERE scope = 'global'
                      ORDER BY CASE WHEN polarity='avoid' THEN 0 ELSE 1 END, mention_count DESC, updated_at DESC
                      LIMIT 40`
-                  )
-                  .all();
+                )
+                .all();
             for (const row of dirRows) {
               const isAvoid = String(row.polarity || "").toLowerCase() === "avoid";
               const score = scoreFavRow(String(row.directive_text || ""), isAvoid);
@@ -3131,7 +3491,7 @@ export function routePromptContext({
         }
       } catch {
       } finally {
-        try { agDb.close(); } catch {}
+        try { agDb.close(); } catch { }
       }
     }
 
@@ -3162,7 +3522,7 @@ export function routePromptContext({
         }
       } catch {
       } finally {
-        try { phDb.close(); } catch {}
+        try { phDb.close(); } catch { }
       }
     }
 
@@ -3192,9 +3552,38 @@ export function routePromptContext({
         }
       } catch {
       } finally {
-        try { afDb.close(); } catch {}
+        try { afDb.close(); } catch { }
       }
     }
+  }
+
+  const mcpCatalog = readLocalMcpCatalog(paths);
+  const recommendedMcpServers = matchMcpServersForPrompt(
+    trimmed,
+    tokens,
+    domains,
+    scores,
+    mcpCatalog,
+    allowedPresetInfo
+  );
+  if (recommendedMcpServers.length > 0) {
+    const cfNames = recommendedMcpServers.filter((s) => s.via === "9router_guide").map((s) => s.name);
+    const nativeNames = recommendedMcpServers.filter((s) => s.via === "native_plugin").map((s) => s.name);
+    const parts = [];
+    if (cfNames.length > 0) {
+      parts.push(`ContextForge: ${cfNames.join(", ")} (9router_guide)`);
+    }
+    if (nativeNames.length > 0) {
+      parts.push(`Plugin: ${nativeNames.join(", ")} (call_mcp_tool)`);
+    }
+    const mcpCand = prepareCandidate(
+      `mcp-auto:${recommendedMcpServers.map((s) => s.name).join(",")}`,
+      "mcp",
+      `[MCP AUTO-MATCH] ${parts.join("; ")}`,
+      false,
+      9.5
+    );
+    if (mcpCand) candidates.push(mcpCand);
   }
 
   candidates.sort(
@@ -3226,11 +3615,11 @@ export function routePromptContext({
     if (item.source === "skill") {
       try {
         recordAssetUsage(item.id.startsWith("skill:") ? item.id.slice(6) : item.id, "route", env);
-      } catch {}
+      } catch { }
     } else if (item.source === "rule") {
       try {
         recordAssetUsage(item.id.startsWith("rule:") ? item.id.slice(5) : item.id, "route", env);
-      } catch {}
+      } catch { }
     }
   }
 
@@ -3261,6 +3650,7 @@ export function routePromptContext({
     recommendedMode: mode,
     domainConfidence: mode ? (scores[mode] || 0) : 0,
     domains,
+    recommendedMcpServers,
     items: selectedItems,
     injected,
     tokens: usedTokens,
@@ -3399,6 +3789,7 @@ export function getGuideStatus(env = process.env) {
   const overview = getKnowledgeOverview(env);
   const paths = resolveHarnessPaths(env);
   const quarantine = loadQuarantine(paths);
+  const mcpCatalog = readLocalMcpCatalog(paths);
   const totalIndexed =
     overview.skills.total +
     overview.agents.total +
@@ -3416,6 +3807,13 @@ export function getGuideStatus(env = process.env) {
     recentTraces: traceRing.slice(0, MAX_TRACES),
     cacheStats: { ...cacheStats },
     quarantineCount: quarantine.memory.size + quarantine.prompt.size,
+    plugins: overview.plugins,
+    skills: overview.skills,
+    mcpCatalog: {
+      contextforgeCount: mcpCatalog.contextforgeServers.length,
+      pluginMcpCount: mcpCatalog.pluginMcpServers.length,
+      pluginMcpServers: mcpCatalog.pluginMcpServers,
+    },
   };
 }
 
@@ -3520,7 +3918,7 @@ export async function getFullTopologyGraph(env = process.env) {
     const nodeId = `prov:${prov}`;
     const customLabel = /^openai-compatible-(?:chat|responses)-([0-9a-f]{8})/i.test(prov)
       ? list.find((c) => c.name && c.name.trim())?.name?.trim() ||
-        prov.replace(/^openai-compatible-(?:chat|responses)-([0-9a-f]{8}).*$/i, "OpenAI Compat ($1)")
+      prov.replace(/^openai-compatible-(?:chat|responses)-([0-9a-f]{8}).*$/i, "OpenAI Compat ($1)")
       : null;
     pushNode({
       id: nodeId,

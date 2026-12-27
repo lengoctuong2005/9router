@@ -1,0 +1,16 @@
+[Unit]
+Description=AI Ultra Telegram source monitor (read only)
+StartLimitIntervalSec=1h
+StartLimitBurst=3
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I -B %h/.local/lib/9router-aiultra-relay/telegram-relay.py --observe
+Restart=on-failure
+RestartSec=5min
+RestartPreventExitStatus=78
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target
