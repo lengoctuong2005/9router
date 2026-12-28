@@ -128,7 +128,7 @@ describe("Wave-next UI wiring and syntax verification", () => {
     const checks = [
       {
         file: "src/shared/components/EditConnectionModal.js",
-        tokens: ["<EditConnectionForm", "key={connection.id}"],
+        tokens: ["<EditConnectionForm", 'key={`${connection.id || "conn"}:${isOpen ? "1" : "0"}`}'],
         absent: ["useEffect"],
       },
       {

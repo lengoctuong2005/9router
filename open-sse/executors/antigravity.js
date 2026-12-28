@@ -9,8 +9,6 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { cleanJSONSchemaForAntigravity, normalizeGeminiContents } from "../translator/formats/gemini.js";
 import { isGemini4Model } from "../providers/capabilities.js";
 import { cloneGemini4Containers, sanitizeGemini4Request } from "../translator/concerns/gemini4Guard.js";
-import { DEFAULT_THINKING_AG_SIGNATURE, DEFAULT_THINKING_GEMINI_CLI_SIGNATURE } from "../config/defaultThinkingSignature.js";
-import { getGeminiThoughtSignature, getGeminiThoughtSignatureSync } from "../services/thoughtSignatureStore.js";
 import { GEMINI_LONG_DECODE_MAX_OUTPUT, supportsGeminiLongDecode, wantsGeminiLongDecode, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
 import { withCredentialRefreshLock } from "../services/oauthCredentialManager.js";
 import { errorResponse } from "../utils/error.js";
@@ -353,24 +351,6 @@ export class AntigravityExecutor extends BaseExecutor {
   }
 
   async execute(args) {
-    const contents = args.body?.request?.contents;
-    if (Array.isArray(contents) && !isImageModel(args.model)) {
-      const sessionId = args.credentials?._clientSessionId || args.body.request.sessionId;
-      const model = args.body.model || args.model;
-      const lookups = new Map();
-      const restored = await Promise.all(contents.map(async (content) => ({
-        ...content,
-        parts: await Promise.all((content.parts || []).map(async (part) => {
-          const id = part.functionCall?.id;
-          const signature = part.thoughtSignature;
-          if (!id || (signature && signature !== DEFAULT_THINKING_AG_SIGNATURE && signature !== DEFAULT_THINKING_GEMINI_CLI_SIGNATURE)) return part;
-          if (!lookups.has(id)) lookups.set(id, getGeminiThoughtSignature(id, sessionId, model));
-          const saved = await lookups.get(id);
-          return saved ? { ...part, thoughtSignature: saved } : part;
-        })),
-      })));
-      args = { ...args, body: { ...args.body, request: { ...args.body.request, contents: restored } } };
-    }
     let result = await super.execute(args);
     if (result?.response?.status === HTTP_STATUS.RATE_LIMITED && !isImageModel(args.model)) {
       const bodyText = await readBodyOnce(result.response);
@@ -428,9 +408,10 @@ export class AntigravityExecutor extends BaseExecutor {
     if (!transformedBody?.project) {
       return errorResponse(
         422,
-        "Missing Google projectId for this Antigravity account: none was found on the connection or in the request. "
-        + "Reconnect OAuth in Providers → Antigravity, or add the Project ID to the connection (the Google account "
-        + "may also need onboarding, or may be required to bring its own GCP project)."
+        "Missing Google projectId for this Antigravity account: automatic onboarding "
+        + "(loadCodeAssist/onboardUser) did not assign a Cloud Code project. Sign in to the Antigravity IDE once "
+        + "with this Google account, or add the Project ID to the connection (Google may require this account "
+        + "to bring its own GCP project)."
       );
     }
     const active = getActiveAntigravityRefusal(this.refusalKey(transformedBody, credentials));
@@ -609,34 +590,8 @@ export class AntigravityExecutor extends BaseExecutor {
       if (c.parts?.some(p => p.functionResponse)) {
         role = "user";
       }
-      // Strip thought-only parts, keep thoughtSignature on functionCall parts (Gemini 3+ requires it)
-      const parts = c.parts?.filter(p => {
-        if (p.thought && !p.functionCall) return false;
-        if (p.thoughtSignature && !p.functionCall && !p.text) return false;
-        return true;
-      });
-      // Gemini 3+ rejects functionCall parts without thoughtSignature. Clients (Claude Code, IDE)
-      // don't persist thoughtSignature in their history, so backfill from cache or default signature.
-      // In parallel function calls, only the first call needs a signature; siblings stay unsigned.
-      let firstFunctionCallSeen = false;
-      const modifiedParts = parts?.map(p => {
-        if (!p.functionCall) return p;
-        const callId = p.functionCall.id;
-        const cachedSig = callId ? getGeminiThoughtSignatureSync(callId, sessionId, body.model || model) : null;
-        const callSig = p.thoughtSignature || cachedSig || (!firstFunctionCallSeen ? DEFAULT_THINKING_AG_SIGNATURE : undefined);
-        firstFunctionCallSeen = true;
-        if (callSig) {
-          return { ...p, thoughtSignature: callSig };
-        }
-        if (p.thoughtSignature && !cachedSig) {
-          // Unsigned sibling call
-          const { thoughtSignature: _, ...rest } = p;
-          return rest;
-        }
-        return p;
-      });
-
-      const nextParts = modifiedParts || parts || [];
+      // Keep signed parts in their original position; unsigned thought text is not replayable.
+      const nextParts = c.parts?.filter(p => !p.thought || p.functionCall || p.thoughtSignature || p.thought_signature) || [];
       const hasFunctionResponse = nextParts.some(p => p?.functionResponse);
       const hasFunctionCall = nextParts.some(p => p?.functionCall);
       let finalParts = nextParts;
@@ -650,12 +605,7 @@ export class AntigravityExecutor extends BaseExecutor {
         const others = cleaned.filter(p => !p?.functionResponse);
         finalParts = [...responses, ...others];
       }
-
-      return {
-        ...c,
-        role,
-        parts: finalParts,
-      };
+      return { ...c, role, parts: finalParts };
     });
     const nonEmptyRawContents = rawContents.filter(c =>
       c?.role && Array.isArray(c.parts) && c.parts.some(p => p && Object.keys(p).length > 0)

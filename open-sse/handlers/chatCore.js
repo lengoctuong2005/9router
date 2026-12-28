@@ -4,7 +4,7 @@ import { AntigravityInlineDataError } from "../translator/errors.js";
 import { applyThinking, extractThinking, parseSuffix, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { classifyTaskGravity, gearboxLevelToEffort } from "../services/gearbox.js";
 import { FORMATS } from "../translator/formats.js";
-import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
+import { normalizeClaudePassthrough, anchorClaudeCache, addDefaultThinking } from "../translator/formats/claude.js";
 import { createStreamController } from "../utils/streamHandler.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
 import { createRequestLogger } from "../utils/requestLogger.js";
@@ -57,6 +57,16 @@ import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
 import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
 import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translator/concerns/toolCall.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
+import { captureReasoning, prepareReasoningInput } from "../services/codexThinkingStore.js";
+import {
+  captureSignedTurns, cleanChatMessage, completeImportedToolHistory, isolateThinkingBlocks, prepareSignedTurns, reasoningScope,
+} from "../services/thoughtSignatureStore.js";
+import { captureClaudeThinking, prepareClaudeTurns } from "../services/claudeThinkingStore.js";
+
+export function stripContinuityFields(body) {
+  if (Array.isArray(body?.messages)) body.messages = body.messages.map(cleanChatMessage);
+  return body;
+}
 
 /**
  * Core chat handler - shared between SSE and Worker
@@ -64,15 +74,6 @@ import { resolveSessionId } from "../utils/sessionManager.js";
  * @param {object} options.modelInfo - { provider, model }
  * @param {object} options.credentials - Provider credentials
  * @param {string} options.sourceFormatOverride - Override detected source format (e.g. "openai-responses")
- */
-/**
- * Remove translator-internal continuity fields from the outbound upstream
- * body. The Responses→Chat request translator stashes reasoning
- * `encrypted_content` on assistant messages so a later openai→responses
- * round-trip can restore the store=false continuity blob; that stash must
- * never reach an upstream provider. Chat-native proxies reject the unknown
- * assistant-message field and answer every turn with a literal "400" body
- * (observed with multi-turn Codex sessions via OpenAI-compatible nodes).
  */
 const FALLBACK_INPUT_RATE_USD = 3 / 1e6;
 const FALLBACK_CACHE_CREATION_RATE_USD = 3.75 / 1e6;
@@ -323,18 +324,7 @@ export function compactBodyFor413Retry(body, { aggressive = false } = {}) {
   return mutated;
 }
 
-export function stripContinuityFields(body) {
-  if (!body || !Array.isArray(body.messages)) return body;
-  for (const msg of body.messages) {
-    if (msg && typeof msg === "object") {
-      delete msg.encrypted_content;
-      delete msg.reasoning_encrypted_content;
-    }
-  }
-  return body;
-}
-
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, onBeforeRetry, clientRawRequest, sessionId, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, toolPruningEnabled, toolPruningMaxTools, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, antigravityFilterBypassEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, settings = {}, signal: externalSignal }) {
+export async function handleChatCore({ body, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, onBeforeRetry, clientRawRequest, sessionId, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, toolPruningEnabled, toolPruningMaxTools, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, customPromptPairs, reaAllowEnabled, antigravityFilterBypassEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, settings = {}, signal: externalSignal }) {
   const { provider, model } = modelInfo;
   if (provider === "agy-cli") {
     const peerIp = clientRawRequest?.headers?.["x-9r-real-ip"];
@@ -526,6 +516,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     } catch (e) { log?.warn?.("MODALITY", `image prefetch failed: ${e.message}`); }
   }
 
+  const reasoning = reasoningScope({ provider, model: stripThinkingSuffix(upstreamModel), connectionId, credentials,
+    headers: clientRawRequest?.headers, body, apiKey, sourceFormat, targetFormat, accountChanged });
+  const claudeBinding = reasoning.policy.adapter === "claude" && reasoning.capture ? reasoning : null;
+  body = isolateThinkingBlocks(body, reasoning);
   let translatedBody;
   let toolNameMap;
   let customToolNames;
@@ -545,16 +539,15 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       }
     }
     // Normalize newer Cowork/CC beta shapes (adaptive thinking, mid-conversation system) the API rejects
-    if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model, provider);
+    if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model, provider, claudeBinding);
   } else {
     try {
-      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool);
+      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, claudeBinding);
     } catch (error) {
       if (error instanceof AntigravityInlineDataError) return createErrorResult(HTTP_STATUS.BAD_REQUEST, error.message);
       throw error;
     }
     if (!translatedBody) {
-      trackPendingRequest(model, provider, connectionId, false, true);
       return createErrorResult(HTTP_STATUS.BAD_REQUEST, `Failed to translate request for ${sourceFormat} → ${targetFormat}`);
     }
     toolNameMap = translatedBody._toolNameMap;
@@ -562,8 +555,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     customToolNames = translatedBody._customToolNames;
     delete translatedBody._customToolNames;
     translatedBody.model = stripThinkingSuffix(upstreamModel);
-    stripContinuityFields(translatedBody);
   }
+  if (Array.isArray(body.input) || sourceFormat === FORMATS.OPENAI_RESPONSES) stripContinuityFields(translatedBody);
 
   if (!preTranslateToolsDeduped && Array.isArray(translatedBody.tools)) {
     const { tools: deduped, stripped } = dedupeTools(translatedBody.tools, { clientTool, model, messages: translatedBody.messages });
@@ -715,12 +708,19 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     xf.push(`PONYTAIL:${ponytailLevel}`);
   }
 
-  if (customPromptEnabled && typeof customPrompt === "string" && customPrompt.trim()) {
-    if (preserveGemini4StaticPrefix) {
-      injectDynamicTailSystemPrompt(translatedBody, finalFormat, customPrompt);
-      xf.push(`CUSTOMPROMPT:${customPrompt.trim().length}c`);
-    } else if (injectCustomPrompt(translatedBody, finalFormat, customPrompt)) {
-      xf.push(`CUSTOMPROMPT:${customPrompt.trim().length}c`);
+  // Keep examples out of the original request, session detection and compression.
+  if (customPromptEnabled) {
+    const pairs = body.previous_response_id || body.conversation ? null : customPromptPairs;
+    const originalInput = translatedBody.input;
+    const useDynamicTail = preserveGemini4StaticPrefix && typeof customPrompt === "string" && !!customPrompt.trim();
+    if (useDynamicTail) injectDynamicTailSystemPrompt(translatedBody, finalFormat, customPrompt);
+    if (injectCustomPrompt(translatedBody, finalFormat, useDynamicTail ? "" : customPrompt, pairs) || useDynamicTail) {
+      xf.push(`CUSTOMPROMPT:${customPrompt?.trim().length || 0}c${pairs?.length ? `+${pairs.length}pairs` : ""}`);
+      // Codex derives its cache key from the first assistant turn unless given the original session.
+      if (provider === "codex" && pairs?.length && originalInput !== translatedBody.input &&
+          !translatedBody.prompt_cache_key && sessionSeed && sessionSeed !== connectionId) {
+        translatedBody.prompt_cache_key = sessionSeed;
+      }
     }
   }
 
@@ -825,8 +825,20 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   if (xf.length && log?.line) log.line(reqTag, "⚙", xf.join(" · "));
 
+  // Restore after prompt and tool transforms so changed history cannot match an old turn.
+  if (!reasoning.codex && reasoning.policy.adapter === "responses" && Array.isArray(translatedBody.input)) {
+    translatedBody = { ...translatedBody, input: prepareReasoningInput(translatedBody.input, reasoning, translatedBody) };
+  } else if (claudeBinding) {
+    prepareClaudeTurns(translatedBody, claudeBinding);
+  } else if (!isImageGenModel) {
+    prepareSignedTurns(translatedBody, reasoning);
+    completeImportedToolHistory(translatedBody, reasoning);
+  }
+  if (targetFormat === FORMATS.CLAUDE) addDefaultThinking(translatedBody, provider, reasoning.policy);
+
   const executor = getExecutor(provider);
-  trackPendingRequest(model, provider, connectionId, true);
+  const pending = trackPendingRequest(model, provider, connectionId, true);
+  const trackDone = () => pending?.finish();
   appendRequestLog({ model, provider, connectionId, status: "PENDING" }).catch(() => { });
 
   const msgCount = translatedBody.messages?.length || translatedBody.input?.length || translatedBody.contents?.length || translatedBody.request?.contents?.length || 0;
@@ -834,15 +846,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   let detachExternalSignal = () => {};
   const streamController = createStreamController({
-    onDisconnect: (reason) => {
+    onDisconnect,
+    onFinish: () => {
       detachExternalSignal();
-      trackPendingRequest(model, provider, connectionId, false);
-      if (onDisconnect) onDisconnect(reason);
+      trackDone();
     },
-    onError: () => {
-      detachExternalSignal();
-      trackPendingRequest(model, provider, connectionId, false);
-    },
+    onActivity: pending?.touch,
     log, provider, model, reqTag
   });
   const onExternalAbort = () => {
@@ -910,8 +919,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       model,
       body: translatedBody,
       stream,
+      clientRequestedStreaming,
       credentials,
       providerSessionId: sessionSeed,
+      ...(reasoning?.codex && { reasoningScope: reasoning }),
+      ...(claudeBinding && { claudeBinding }),
       clientTool,
       signal: streamController.signal,
       log,
@@ -939,7 +951,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     const failureStatus = error.name === "AbortError"
       ? 499
       : (isHeadersTimeout ? HTTP_STATUS.GATEWAY_TIMEOUT : HTTP_STATUS.BAD_GATEWAY);
-    trackPendingRequest(model, provider, connectionId, false, true);
+    pending?.finish(true);
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${failureStatus}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
@@ -980,8 +992,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         model,
         body: translatedBody,
         stream,
+        clientRequestedStreaming,
         credentials,
         providerSessionId: sessionSeed,
+        ...(reasoning?.codex && { reasoningScope: reasoning }),
+        ...(claudeBinding && { claudeBinding }),
         clientTool,
         signal: streamController.signal,
         log,
@@ -1043,8 +1058,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
             model,
             body: translatedBody,
             stream,
+            clientRequestedStreaming,
             credentials,
             providerSessionId: sessionSeed,
+            ...(reasoning?.codex && { reasoningScope: reasoning }),
+            ...(claudeBinding && { claudeBinding }),
             clientTool,
             signal: streamController.signal,
             log,
@@ -1088,8 +1106,11 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         model,
         body: retryBody,
         stream,
+        clientRequestedStreaming,
         credentials,
         providerSessionId: sessionSeed,
+        ...(reasoning?.codex && { reasoningScope: reasoning }),
+        ...(claudeBinding && { claudeBinding }),
         clientTool,
         signal,
         log,
@@ -1120,7 +1141,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   let effectiveClientRawRequest = clientRawRequest;
   if (!providerResponse.ok) {
-    let parsedErr = await parseUpstreamError(providerResponse, executor);
+    let parsedErr = await parseUpstreamError(providerResponse, executor).catch((error) => {
+      pending?.finish(true);
+      throw error;
+    });
     if (antigravityFilterBypassEnabled && !filterBypassRetried && isFilterInterruptionText(parsedErr.message)) {
       const retryExec = await executeFilterBypassRetry(streamController.signal);
       if (retryExec?.response?.ok && retryExec.reservationId) {
@@ -1134,7 +1158,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       }
     }
     if (!providerResponse.ok) {
-      trackPendingRequest(model, provider, connectionId, false, true);
+      pending?.finish(true);
       const { statusCode, message, resetsAtMs } = parsedErr;
       appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
       saveRequestDetail(buildRequestDetail({
@@ -1164,7 +1188,15 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     consumeSteeringDirectives(steeringSessionId);
   }
 
-  let pendingDone = false;
+  // Claude OAuth and Codex observe their own responses after handling provider-specific retries.
+  const captureTurns = (response, responseFormat) => {
+    if (!(reasoning.capture || reasoning.trackIssuer) || reasoning.policy.captureInExecutor || responseFormat !== targetFormat) return response;
+    if (reasoning.policy.adapter === "responses") return captureReasoning(response, reasoning);
+    if (claudeBinding) return captureClaudeThinking(response, claudeBinding);
+    return captureSignedTurns(response, reasoning);
+  };
+  providerResponse = captureTurns(providerResponse, providerResponseFormat);
+
   const resolvedSessionId = sessionId || clientRawRequest?.sessionId || clientRawRequest?.chronos?.sessionId || null;
   const hasPriorAssistantTurn = (
     (Array.isArray(body?.messages) && body.messages.some((m) => m?.role === "assistant" || m?.role === "model"))
@@ -1197,11 +1229,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   };
   const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest: effectiveClientRawRequest, sessionId: resolvedSessionId, onRequestSuccess, onUsageRecorded: recordRoiFromUsage, pxpipe: pxpipeSummary, reqTag, log };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
-  const trackDone = () => {
-    if (pendingDone) return;
-    pendingDone = true;
-    trackPendingRequest(model, provider, connectionId, false);
-  };
+  pending?.touch();
 
   const maybeRetryJsonResult = async (result, renderFn) => {
     if (!antigravityFilterBypassEnabled || filterBypassRetried || !result?.success || !result.response) return result;
@@ -1216,7 +1244,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     const retryRawReq = retryExec.reservationId
       ? { ...(sharedCtx.clientRawRequest || {}), budgetReservationId: retryExec.reservationId }
       : sharedCtx.clientRawRequest;
-    const recovered = await renderFn(retryExec.response, retryExec.responseFormat || targetFormat, retryExec.transformedBody || finalBody, retryRawReq);
+    const retryFormat = retryExec.responseFormat || targetFormat;
+    const recovered = await renderFn(captureTurns(retryExec.response, retryFormat), retryFormat, retryExec.transformedBody || finalBody, retryRawReq);
     return recovered || result;
   };
 
@@ -1246,7 +1275,18 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     recordRoiFromUsage(usage);
     return baseOnStreamComplete(contentObj, usage, ttftAt);
   };
-  const streamResult = await handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, credentials });
+  let streamResult;
+  try {
+    streamResult = await handleStreamingResponse({
+      ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent,
+      reqLogger, toolNameMap, customToolNames, streamController, streamDetailId, credentials,
+      onStreamComplete, onTerminal: trackDone,
+    });
+  } catch (error) {
+    detachExternalSignal();
+    pending?.finish(true);
+    throw error;
+  }
   const withTtfb = (res) => (
     res && Number.isFinite(upstreamTtfbMs) && res.upstreamTtfbMs === undefined
       ? { ...res, upstreamTtfbMs }
@@ -1281,17 +1321,15 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   detachExternalSignal();
   streamController.handleComplete();
 
+  const retryPending = trackPendingRequest(model, provider, connectionId, true);
   let detachRetryExternalSignal = () => {};
   const retryStreamController = createStreamController({
-    onDisconnect: (reason) => {
+    onDisconnect,
+    onFinish: () => {
       detachRetryExternalSignal();
-      trackDone();
-      if (onDisconnect) onDisconnect(reason);
+      retryPending?.finish();
     },
-    onError: () => {
-      detachRetryExternalSignal();
-      trackDone();
-    },
+    onActivity: retryPending?.touch,
     log, provider, model, reqTag,
   });
   const onRetryExternalAbort = () => {
@@ -1325,19 +1363,25 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       recordRoiFromUsage(usage);
       return baseRetryComplete(contentObj, usage, ttftAt);
     };
+    const retryFormat = retryExec.responseFormat || targetFormat;
     const retryRes = await handleStreamingResponse({
       ...retryCtx,
-      providerResponse: retryExec.response,
+      providerResponse: captureTurns(retryExec.response, retryFormat),
       sourceFormat,
-      targetFormat: retryExec.responseFormat || targetFormat,
+      targetFormat: retryFormat,
       userAgent,
       reqLogger,
       toolNameMap,
       customToolNames,
       streamController: retryStreamController,
       onStreamComplete: retryComplete,
+      onTerminal: () => retryPending?.finish(),
       streamDetailId: retryDetailId,
       credentials,
+    }).catch((error) => {
+      detachRetryExternalSignal();
+      retryPending?.finish(true);
+      throw error;
     });
     if (!retryRes?.success) {
       detachRetryExternalSignal();

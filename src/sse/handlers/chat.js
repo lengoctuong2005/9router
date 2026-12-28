@@ -38,6 +38,7 @@ import { getPricingForModel } from "@/lib/db/repos/pricingRepo.js";
 import { calculateCostFromTokens } from "open-sse/providers/pricing.js";
 import { canonicalizeUsage } from "open-sse/utils/usageTracking.js";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
+import { getCombos } from "@/lib/db/index.js";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
@@ -47,7 +48,10 @@ import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { classifyClaudeError } from "open-sse/utils/claudeCloaking.js";
 import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
 import { handleComboChat, handleFusionChat, handleFusionAgenticChat, detectRequiredCapabilities } from "open-sse/services/combo.js";
-import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
+import {
+  augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy,
+  createCapabilityRanker, CAPABILITY_TIER,
+} from "open-sse/services/capacityAdapter.js";
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
@@ -86,6 +90,8 @@ import {
   resolveAccountSlotWaitMs,
   waitForAccountSlot,
 } from "../services/accountConcurrency.js";
+import { detectClientTool } from "open-sse/utils/clientDetector.js";
+import { CLAUDE_COMPACT_HEADER, CLAUDE_COMPACT_TRIGGERS, isValidClaudeCompactModel } from "@/shared/constants/cliTools.js";
 
 let cachedDbAdapter = null;
 let runtimeDbHydratePromise = null;
@@ -322,6 +328,17 @@ async function attachBudgetSettlementToResponse(response, reservationId, pricing
   return response;
 }
 
+function getClaudeCompactModel({ headers, endpoint }, body) {
+  const model = headers?.[CLAUDE_COMPACT_HEADER];
+  if (!model || !isValidClaudeCompactModel(model)) return null;
+  if (!/^\/(?:api\/)?v1\/(?:v1\/)?messages\/?$/.test(endpoint)) return null;
+  if (detectClientTool(headers, body) !== "claude") return null;
+  if (!CLAUDE_COMPACT_TRIGGERS.includes(headers["x-claude-code-compaction"])) return null;
+  const requestClass = headers["x-claude-code-request-class"];
+  if (requestClass && requestClass !== "compaction") return null;
+  return model.trim();
+}
+
 function computeSessionStickyKey(request, body, apiKey) {
   const h = request?.headers;
   const explicit = h?.get?.("x-9r-session-id")
@@ -379,9 +396,18 @@ export async function handleChat(request, clientRawRequest = null) {
   // Claude Code marks a 1M-context request as `<model>[1m]`; the marker matches
   // no combo, alias or provider/model pair, so it must not reach resolution.
   // The capability travels in the anthropic-beta header, forwarded as-is.
-  const { model: modelStr, contextMarker, gearMarker, smartMarker } = parseModelMarkers(body.model);
-  if (contextMarker || gearMarker || smartMarker) body.model = modelStr;
+  const requested = parseModelMarkers(body.model);
+  const originalModel = requested.model;
+  if (requested.contextMarker || requested.gearMarker || requested.smartMarker) body.model = originalModel;
 
+  const compactModel = getClaudeCompactModel(clientRawRequest, body);
+  // This per-client preference is private to the gateway, including on normal turns.
+  if (clientRawRequest.headers?.[CLAUDE_COMPACT_HEADER] !== undefined) {
+    const headers = { ...clientRawRequest.headers };
+    delete headers[CLAUDE_COMPACT_HEADER];
+    clientRawRequest = { ...clientRawRequest, headers };
+    requestTimings.set(clientRawRequest, timing);
+  }
   const session = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
   const sessionId = session?.sessionId || null;
   if (sessionId && clientRawRequest && !clientRawRequest.sessionId) {
@@ -418,17 +444,24 @@ export async function handleChat(request, clientRawRequest = null) {
     }
   }
 
-  if (!modelStr) {
+  if (!originalModel) {
     log.warn("CHAT", "Missing model");
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
   }
 
-  // Per-key access control: a restricted key may call only its listed combos and
-  // models. Checked once on the requested target, before bypass, combo expansion
-  // and any credential lookup; an allowed combo grants the members it routes to.
+  // Both targets must be authorized before bypass, combo expansion or credential lookup.
   const keyAccess = await getKeyAccessContext(request);
-  const keyAccessDenied = await enforceKeyAccess(keyAccess, modelStr);
+  const keyAccessDenied = await enforceKeyAccess(keyAccess, originalModel);
   if (keyAccessDenied) return keyAccessDenied;
+
+  const { model: modelStr, contextMarker, gearMarker, smartMarker } = compactModel
+    ? parseModelMarkers(compactModel)
+    : requested;
+  if (modelStr !== originalModel) {
+    const compactDenied = await enforceKeyAccess(keyAccess, modelStr);
+    if (compactDenied) return compactDenied;
+    body.model = modelStr;
+  }
 
   // Bypass naming/warmup requests before combo rotation to avoid wasting rotation slots
   const userAgent = request?.headers?.get("user-agent") || "";
@@ -624,116 +657,10 @@ export async function handleChat(request, clientRawRequest = null) {
     return attachServerTimingHeader(tapResponseRingBuffer(res), timing);
   };
 
-  // Check if model is a combo (has multiple models with fallback)
+  const context = { clientRawRequest, request, apiKey, settings, keyAccess, sessionId, gearMarker, smartMarker };
   const comboModels = await getComboModels(effectiveModelStr);
   timing.ingressMs = performance.now() - reqT0;
-  if (comboModels) {
-    const weightedComboModels = await applyChronosComboWeights(comboModels);
-    const comboStrategies = settings.comboStrategies || {};
-    const comboSpecificStrategy = comboStrategies[effectiveModelStr]?.fallbackStrategy;
-    const comboStrategy = comboSpecificStrategy || settings.comboStrategy || "fallback";
-    const augmentedModels = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter(weightedComboModels, requiredCapabilities, settings), weightedComboModels);
-    const adapterAdded = augmentedModels.filter((m) => !weightedComboModels.includes(m));
-
-    if (comboStrategy === "fusion-agentic") {
-      const comboCfg = comboStrategies[effectiveModelStr] || {};
-      log.info("CHAT", `Combo "${effectiveModelStr}" with ${weightedComboModels.length} models (strategy: fusion-agentic)`);
-      return finalizeChatResponse(await handleFusionAgenticChat({
-        body,
-        models: weightedComboModels,
-        handleSingleModel: (b, m, isPanel, meta) => {
-          let cleanRawReq = clientRawRequest;
-          if (isPanel && clientRawRequest) {
-            const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-            cleanRawReq = { ...clientRawRequest, body: cleanBody };
-          }
-          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, meta);
-        },
-        log,
-        comboName: effectiveModelStr,
-        judgeModel: comboCfg.judgeModel,
-        repoRoot: comboCfg.repoRoot || null,
-        worktreeBaseDir: comboCfg.worktreeBaseDir || null,
-        tuning: comboCfg.fusionTuning,
-      }));
-    }
-
-    if (comboStrategy === "fusion") {
-      log.info("CHAT", `Combo "${effectiveModelStr}" with ${weightedComboModels.length} models (strategy: fusion)`);
-      return finalizeChatResponse(await handleFusionChat({
-        body,
-        models: weightedComboModels,
-        handleSingleModel: (b, m, isPanel) => {
-          let cleanRawReq = clientRawRequest;
-          if (isPanel && clientRawRequest) {
-            const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-            cleanRawReq = { ...clientRawRequest, body: cleanBody };
-          }
-          return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
-        },
-        log,
-        comboName: effectiveModelStr,
-        judgeModel: comboStrategies[effectiveModelStr]?.judgeModel,
-        tuning: comboStrategies[effectiveModelStr]?.fusionTuning,
-      }));
-    }
-
-    const comboStickyLimit = settings.comboStickyRoundRobinLimit;
-    const comboCfg = comboStrategies[effectiveModelStr] || {};
-    const activeComboStrategy = smartMarker && comboStrategy !== "fusion" ? "smart" : comboStrategy;
-    log.info("CHAT", `Combo "${effectiveModelStr}" with ${augmentedModels.length} models (strategy: ${activeComboStrategy}, sticky: ${comboStickyLimit})`);
-    return finalizeChatResponse(await handleComboChat({
-      body,
-      models: augmentedModels,
-      handleSingleModel: withCapacityAdapterStripping(
-        (b, m, opts) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, opts),
-        adapterAdded
-      ),
-      log,
-      comboName: effectiveModelStr,
-      comboStrategy: activeComboStrategy,
-      comboStickyLimit,
-      sessionId,
-      headers: clientRawRequest?.headers,
-      gearMarker,
-      gearboxAuto: Boolean(comboCfg?.gearboxAuto || settings?.gearboxAuto),
-      hedgedRacing: Boolean(comboCfg.hedgedRacing),
-      hedgeDelayMs: Number.isFinite(Number(comboCfg.hedgeDelayMs)) ? Number(comboCfg.hedgeDelayMs) : 450,
-      streamStitching: comboCfg.streamStitching !== false,
-      clientSignal: request?.signal || null,
-      smartPolicy: comboCfg.smartPolicy || "smart",
-      sessionSticky: comboCfg.sessionSticky !== false,
-      confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
-      enableDedupCache: Boolean(comboCfg.enableDedupCache),
-      cacheScope: apiKey || sessionId || "local",
-      slaAware: comboCfg.slaAware !== false,
-      banditRouting: Boolean(comboCfg.banditRouting || settings.banditRouting || activeComboStrategy === "bandit"),
-      banditDb: cachedDbAdapter,
-      driftChecker: (item) => {
-        const s = String(item || "");
-        const idx = s.indexOf("/");
-        return idx > 0
-          ? shouldPenalizeModelForRequest(s.slice(0, idx), s.slice(idx + 1), {
-              requiredCapabilities: [...requiredCapabilities],
-              estimatedTokens: estimateTokens(JSON.stringify(body?.messages || body?.input || body?.contents || "")) + (body?.max_tokens || 0),
-            })
-          : false;
-      },
-      resolveSmartChoice: activeComboStrategy === "smart"
-        ? (b, m) => resolveSmartChoice({
-            body: b,
-            models: m,
-            routerModel: comboCfg.routerModel,
-            log,
-            headers: clientRawRequest?.headers,
-            sessionId,
-            gearMarker,
-            settings,
-            apiKey,
-          })
-        : null,
-    }));
-  }
+  if (comboModels) return finalizeChatResponse(await handleChatCombo(body, effectiveModelStr, comboModels, context));
 
   // Single model request — may still switch to a capacity-adapter model if the
   // target lacks a capability the request needs (e.g. no vision, request has an image).
@@ -745,7 +672,7 @@ export async function handleChat(request, clientRawRequest = null) {
       body,
       models: soloAugmented,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        (b, m) => handleSingleModelChat(b, m, context),
         adapterAdded
       ),
       log,
@@ -754,132 +681,162 @@ export async function handleChat(request, clientRawRequest = null) {
     }));
   }
 
-  return finalizeChatResponse(await handleSingleModelChat(body, effectiveModelStr, clientRawRequest, request, apiKey, effectiveModelStr === modelStr && contextMarker ? `${effectiveModelStr.slice(effectiveModelStr.indexOf("/") + 1)}[${contextMarker}]` : null));
+  return finalizeChatResponse(await handleSingleModelChat(body, effectiveModelStr, context, effectiveModelStr === modelStr && contextMarker ? `${effectiveModelStr.slice(effectiveModelStr.indexOf("/") + 1)}[${contextMarker}]` : null));
 }
 
-/**
- * Handle single model chat request
- */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, singleOpts = null) {
+// Top-level and nested combos share one request snapshot, but never share an active path.
+async function handleChatCombo(body, modelStr, comboModels, context) {
+  const { clientRawRequest, request, apiKey, settings, keyAccess, sessionId, deferUnsupported, gearMarker = null, smartMarker = false } = context;
+  if (!Array.isArray(comboModels)) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid combo members");
+  const path = new Set(context.path).add(modelStr);
+  const reachable = comboModels.filter((m) => typeof m === "string" && m && !path.has(m));
+  if (!reachable.length) return errorResponse(HTTP_STATUS.BAD_REQUEST, "No reachable combo members");
+  const members = await applyChronosComboWeights(reachable);
+
+  const comboCfg = settings.comboStrategies?.[modelStr] || {};
+  const configuredStrategy = comboCfg.fallbackStrategy || settings.comboStrategy || "fallback";
+  const comboStrategy = smartMarker && !configuredStrategy.startsWith("fusion") ? "smart" : configuredStrategy;
+  const required = detectRequiredCapabilities(body);
+  let comboLookup = context.comboLookup;
+  if (!comboLookup && required.size && members.some((m) => !m.includes("/"))) {
+    comboLookup = Object.fromEntries((await getCombos()).map((c) => [c.name, c.models]));
+  }
+  const capabilityRank = required.size ? createCapabilityRanker(required, comboLookup, path) : null;
+  const child = { ...context, path, comboLookup, deferUnsupported: null, gearMarker: null, smartMarker: false };
+  const panelContext = (next, isPanel) => {
+    if (!isPanel || !clientRawRequest) return next;
+    const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
+    return { ...next, clientRawRequest: { ...clientRawRequest, body: cleanBody } };
+  };
+
+  if (comboStrategy === "fusion-agentic") {
+    log.info("CHAT", `Combo "${modelStr}" with ${members.length} models (strategy: fusion-agentic)`);
+    return handleFusionAgenticChat({
+      body,
+      models: members,
+      handleSingleModel: (b, m, isPanel, meta) => handleSingleModelChat(b, m, panelContext(child, isPanel), null, meta),
+      log,
+      comboName: modelStr,
+      judgeModel: comboCfg.judgeModel,
+      repoRoot: comboCfg.repoRoot || null,
+      worktreeBaseDir: comboCfg.worktreeBaseDir || null,
+      tuning: comboCfg.fusionTuning,
+    });
+  }
+
+  if (comboStrategy === "fusion") {
+    const panel = [];
+    const remaining = [];
+    for (const member of members) {
+      if (deferUnsupported && capabilityRank?.(member) === CAPABILITY_TIER.UNSUPPORTED) remaining.push(member);
+      else panel.push(member);
+    }
+
+    // Buffer by seat: parallel replies, retries and late arrivals must not reorder the parent queue.
+    const deferred = new Map(panel.map((m) => [m, null]));
+    log.info("CHAT", `Combo "${modelStr}" with ${panel.length} models (strategy: fusion)`);
+    try {
+      return await handleFusionChat({
+        body,
+        models: panel,
+        handleSingleModel: (b, m, isPanel) => {
+          const next = deferUnsupported && deferred.has(m)
+            ? { ...child, deferUnsupported: (attempts) => deferred.set(m, attempts) }
+            : child;
+          return handleSingleModelChat(b, m, panelContext(next, isPanel));
+        },
+        log,
+        comboName: modelStr,
+        judgeModel: comboCfg.judgeModel,
+        tuning: comboCfg.fusionTuning,
+      });
+    } finally {
+      // Send one batch per panel so the outer seat retains both child and local fallbacks.
+      const later = [...deferred.values()].filter(Boolean).flat();
+      if (remaining.length) {
+        later.push({
+          model: modelStr,
+          lastResort: true,
+          run: (b) => handleChatCombo(b, modelStr, remaining, { ...context, comboLookup, deferUnsupported: null }),
+        });
+      }
+      if (later.length) deferUnsupported(later);
+    }
+  }
+
+  const augmented = augmentModelsWithCapacityAdapter(members, required, settings, capabilityRank);
+  // The outer key grants original members only; adapter additions still need explicit access.
+  const models = await filterAdapterModels(keyAccess, augmented, members);
+  const adapterAdded = models.filter((m) => !members.includes(m));
+  const comboStickyLimit = settings.comboStickyRoundRobinLimit;
+  log.info("CHAT", `Combo "${modelStr}" with ${models.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
+  return handleComboChat({
+    body, models, comboLookup, capabilityRank, deferUnsupported,
+    handleSingleModel: withCapacityAdapterStripping(
+      (b, m, opts, defer) => handleSingleModelChat(b, m, defer ? { ...child, deferUnsupported: defer } : child, null, opts),
+      adapterAdded
+    ),
+    log,
+    comboName: modelStr,
+    comboStrategy,
+    comboStickyLimit,
+    sessionId,
+    headers: clientRawRequest?.headers,
+    gearMarker,
+    gearboxAuto: Boolean(comboCfg.gearboxAuto || settings.gearboxAuto),
+    hedgedRacing: Boolean(comboCfg.hedgedRacing),
+    hedgeDelayMs: Number.isFinite(Number(comboCfg.hedgeDelayMs)) ? Number(comboCfg.hedgeDelayMs) : 450,
+    streamStitching: comboCfg.streamStitching !== false,
+    clientSignal: request?.signal || null,
+    smartPolicy: comboCfg.smartPolicy || "smart",
+    sessionSticky: comboCfg.sessionSticky !== false,
+    confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
+    enableDedupCache: Boolean(comboCfg.enableDedupCache) && !deferUnsupported,
+    cacheScope: apiKey || sessionId || "local",
+    slaAware: comboCfg.slaAware !== false,
+    banditRouting: Boolean(comboCfg.banditRouting || settings.banditRouting || comboStrategy === "bandit"),
+    banditDb: cachedDbAdapter,
+    driftChecker: (item) => {
+      const s = String(item || "");
+      const idx = s.indexOf("/");
+      return idx > 0
+        ? shouldPenalizeModelForRequest(s.slice(0, idx), s.slice(idx + 1), {
+            requiredCapabilities: [...required],
+            estimatedTokens: estimateTokens(JSON.stringify(body?.messages || body?.input || body?.contents || "")) + (body?.max_tokens || 0),
+          })
+        : false;
+    },
+    resolveSmartChoice: comboStrategy === "smart"
+      ? (b, m) => resolveSmartChoice({
+          body: b,
+          models: m,
+          routerModel: comboCfg.routerModel,
+          log,
+          headers: clientRawRequest?.headers,
+          sessionId,
+          gearMarker,
+          settings,
+          apiKey,
+        })
+      : null,
+  });
+}
+
+async function handleSingleModelChat(body, modelStr, context, requestedModel = null, singleOpts = null) {
+  const { clientRawRequest, request, apiKey, comboLookup, path } = context;
+  if (path?.has(modelStr)) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Circular combo reference");
+  if (comboLookup && Object.hasOwn(comboLookup, modelStr) && !modelStr.includes("/")) {
+    return handleChatCombo(body, modelStr, comboLookup[modelStr], context);
+  }
   if (!cachedDbAdapter) {
     try {
       await ensureRuntimeDbHydrated();
     } catch {}
   }
   const modelInfo = await getModelInfo(modelStr);
-
-  // If provider is null, this might be a combo name - check and handle
   if (!modelInfo.provider) {
     const comboModels = await getComboModels(modelStr);
-    if (comboModels) {
-      const weightedComboModels = await applyChronosComboWeights(comboModels);
-      const chatSettings = await getSettings();
-      const comboStrategies = chatSettings.comboStrategies || {};
-      const comboSpecificStrategy = comboStrategies[modelStr]?.fallbackStrategy;
-      const comboStrategy = comboSpecificStrategy || chatSettings.comboStrategy || "fallback";
-      const requiredCapabilities = detectRequiredCapabilities(body);
-      const keyAccess = await getKeyAccessContext(request);
-      const augmentedModels = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter(weightedComboModels, requiredCapabilities, chatSettings), weightedComboModels);
-      const adapterAdded = augmentedModels.filter((m) => !weightedComboModels.includes(m));
-
-      if (comboStrategy === "fusion-agentic") {
-        const comboCfg = comboStrategies[modelStr] || {};
-        log.info("CHAT", `Combo "${modelStr}" with ${weightedComboModels.length} models (strategy: fusion-agentic)`);
-        return handleFusionAgenticChat({
-          body,
-          models: weightedComboModels,
-          handleSingleModel: (b, m, isPanel, meta) => {
-            let cleanRawReq = clientRawRequest;
-            if (isPanel && clientRawRequest) {
-              const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-              cleanRawReq = { ...clientRawRequest, body: cleanBody };
-            }
-            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, meta);
-          },
-          log,
-          comboName: modelStr,
-          judgeModel: comboCfg.judgeModel,
-          repoRoot: comboCfg.repoRoot || null,
-          worktreeBaseDir: comboCfg.worktreeBaseDir || null,
-          tuning: comboCfg.fusionTuning,
-        });
-      }
-
-      if (comboStrategy === "fusion") {
-        log.info("CHAT", `Combo "${modelStr}" with ${weightedComboModels.length} models (strategy: fusion)`);
-        return handleFusionChat({
-          body,
-          models: weightedComboModels,
-          handleSingleModel: (b, m, isPanel) => {
-            let cleanRawReq = clientRawRequest;
-            if (isPanel && clientRawRequest) {
-              const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
-              cleanRawReq = { ...clientRawRequest, body: cleanBody };
-            }
-            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
-          },
-          log,
-          comboName: modelStr,
-          judgeModel: comboStrategies[modelStr]?.judgeModel,
-          tuning: comboStrategies[modelStr]?.fusionTuning,
-        });
-      }
-
-      const comboStickyLimit = chatSettings.comboStickyRoundRobinLimit;
-      const comboCfg = comboStrategies[modelStr] || {};
-      const nestedSession = resolveSessionIdentity({ headers: clientRawRequest?.headers, body });
-      const nestedSessionId = nestedSession?.sessionId || null;
-      log.info("CHAT", `Combo "${modelStr}" with ${augmentedModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
-      return handleComboChat({
-        body,
-        models: augmentedModels,
-        handleSingleModel: withCapacityAdapterStripping(
-          (b, m, opts) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, opts),
-          adapterAdded
-        ),
-        log,
-        comboName: modelStr,
-        comboStrategy,
-        comboStickyLimit,
-        sessionId: nestedSessionId,
-        headers: clientRawRequest?.headers,
-        gearboxAuto: Boolean(comboCfg?.gearboxAuto || chatSettings?.gearboxAuto),
-        hedgedRacing: Boolean(comboCfg.hedgedRacing),
-        hedgeDelayMs: Number.isFinite(Number(comboCfg.hedgeDelayMs)) ? Number(comboCfg.hedgeDelayMs) : 450,
-        streamStitching: comboCfg.streamStitching !== false,
-        clientSignal: request?.signal || null,
-        smartPolicy: comboCfg.smartPolicy || "smart",
-        sessionSticky: comboCfg.sessionSticky !== false,
-        confidenceThreshold: typeof comboCfg.confidenceThreshold === "number" ? comboCfg.confidenceThreshold : 0.8,
-        enableDedupCache: Boolean(comboCfg.enableDedupCache),
-        cacheScope: apiKey || nestedSessionId || "local",
-        slaAware: comboCfg.slaAware !== false,
-        banditRouting: Boolean(comboCfg.banditRouting || chatSettings.banditRouting || comboStrategy === "bandit"),
-        banditDb: cachedDbAdapter,
-        driftChecker: (item) => {
-          const s = String(item || "");
-          const idx = s.indexOf("/");
-          return idx > 0
-            ? shouldPenalizeModelForRequest(s.slice(0, idx), s.slice(idx + 1), {
-                requiredCapabilities: [...requiredCapabilities],
-                estimatedTokens: estimateTokens(JSON.stringify(body?.messages || body?.input || body?.contents || "")) + (body?.max_tokens || 0),
-              })
-            : false;
-        },
-        resolveSmartChoice: comboStrategy === "smart"
-          ? (b, m) => resolveSmartChoice({
-              body: b,
-              models: m,
-              routerModel: comboCfg.routerModel,
-              log,
-              headers: clientRawRequest?.headers,
-              sessionId: nestedSessionId,
-              settings: chatSettings,
-              apiKey,
-            })
-          : null,
-      });
-    }
+    if (comboModels) return handleChatCombo(body, modelStr, comboModels, context);
     log.warn("CHAT", "Invalid model format", { model: modelStr });
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
   }
@@ -925,6 +882,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   const requestSignal = singleOpts?.signal || request?.signal || null;
   const saturatedCandidates = new Map();
   let queuedCandidate = null;
+  let firstConnectionId = null;
 
   while (true) {
     if (requestSignal?.aborted) {
@@ -1024,6 +982,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     }
 
     if (!chatSettings) chatSettings = await getSettings();
+    firstConnectionId ??= credentials.connectionId;
     const qState = credentials.connectionId && credentials.connectionId !== "noauth"
       ? quarantineMap?.[credentials.connectionId]
       : null;
@@ -1182,11 +1141,14 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
           }
         : null;
 
+      const { active, presets } = chatSettings.customPromptConfig || {};
+      const promptPreset = chatSettings.customPromptEnabled && presets?.find((p) => p.name === active);
       const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
       const coreT0 = performance.now();
       result = await handleChatCore({
         body: { ...body, model: `${provider}/${model}` },
         modelInfo: { provider, model },
+        accountChanged: credentials.connectionId !== firstConnectionId,
         credentials: refreshedCredentials,
         log,
         clientRawRequest: attemptRawRequest,
@@ -1207,7 +1169,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         ponytailEnabled: !!chatSettings.ponytailEnabled,
         ponytailLevel: chatSettings.ponytailLevel || "full",
         customPromptEnabled: !!chatSettings.customPromptEnabled,
-        customPrompt: chatSettings.customPrompt || "",
+        customPrompt: promptPreset?.system ?? chatSettings.customPrompt ?? "",
+        customPromptPairs: promptPreset?.pairs,
         reaAllowEnabled: !!chatSettings.reaAllowEnabled,
         antigravityFilterBypassEnabled: chatSettings.antigravityFilterBypassEnabled !== false,
         pxpipeEnabled: !!chatSettings.pxpipeEnabled,

@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
+import { useDialogBehavior } from "./Modal";
 
 const NINE_REMOTE_URL = "https://9remote.cc";
 
@@ -45,7 +46,6 @@ export default function NineRemotePromoModal({ isOpen, onClose }) {
 
   useEffect(() => {
     if (!isOpen) return;
-    document.body.style.overflow = "hidden";
     let cancelled = false;
     (async () => {
       try {
@@ -65,16 +65,13 @@ export default function NineRemotePromoModal({ isOpen, onClose }) {
         if (!cancelled) setLoadError("Network error loading 9Remote status.");
       }
     })();
-    const onEsc = (e) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", onEsc);
     return () => {
       cancelled = true;
-      document.body.style.overflow = "";
-      document.removeEventListener("keydown", onEsc);
     };
-  }, [isOpen, onClose]);
+  }, [isOpen]);
+
+  const panelRef = useRef(null);
+  useDialogBehavior({ isOpen, onClose, panelRef });
 
   const sendCommand = async (payload, okText, key) => {
     setBusyId(key);
@@ -112,12 +109,19 @@ export default function NineRemotePromoModal({ isOpen, onClose }) {
 
   return createPortal(
     <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-black/50 backdrop-blur-[2px] fade-in" onClick={onClose} />
+      <div className="absolute inset-0 lg-scrim fade-in" onClick={onClose} />
 
-      <div className="relative w-full max-w-lg max-h-[85vh] rounded-[14px] overflow-hidden shadow-[var(--shadow-elev)] fade-in flex flex-col bg-surface border border-border-subtle">
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="9Remote"
+        tabIndex={-1}
+        className="relative w-full max-w-lg max-h-[85vh] rounded-[28px] overflow-hidden lg-glass-strong lg-materialize flex flex-col"
+      >
         <div className="flex items-center justify-between px-5 py-3 border-b border-border-subtle">
           <div className="flex items-center gap-3">
-            <div className="w-7 h-7 rounded-[8px] flex items-center justify-center bg-primary">
+            <div className="w-7 h-7 rounded-[8px] flex items-center justify-center bg-[#e56a4a]">
               <span className="material-symbols-outlined text-white text-base">terminal</span>
             </div>
             <div>
@@ -140,8 +144,10 @@ export default function NineRemotePromoModal({ isOpen, onClose }) {
               <span className="material-symbols-outlined text-base">refresh</span>
             </button>
             <button
+              type="button"
               onClick={onClose}
-              className="p-1.5 rounded-[10px] text-text-muted hover:bg-surface-2 hover:text-text-main transition-colors"
+              aria-label="Close"
+              className="p-2.5 rounded-[10px] text-text-muted hover:bg-surface-2 hover:text-text-main transition-colors"
             >
               <span className="material-symbols-outlined text-base">close</span>
             </button>
@@ -441,7 +447,7 @@ export default function NineRemotePromoModal({ isOpen, onClose }) {
             </Link>
             <button
               onClick={() => window.open(NINE_REMOTE_URL, "_blank", "noopener,noreferrer")}
-              className="px-3 py-1.5 flex items-center gap-1.5 text-xs font-semibold text-white rounded-[8px] bg-primary hover:bg-primary-hover"
+              className="px-3 py-1.5 flex items-center gap-1.5 text-xs font-semibold text-white rounded-[8px] bg-[#e56a4a] hover:bg-[#c24a2f]"
             >
               <span className="material-symbols-outlined text-sm">open_in_new</span>
               Pair 9Remote App

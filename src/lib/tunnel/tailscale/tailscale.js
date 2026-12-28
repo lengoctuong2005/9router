@@ -538,6 +538,9 @@ async function ensureUserOwnedDir(dir) {
 /** Check if running daemon uses TUN mode (Funnel TLS requires TUN). */
 function isDaemonTunMode() {
   try {
+    // No shell: execSync(string) runs via /bin/sh -c, whose own command line
+    // contains the pattern, so pgrep matched the wrapper itself and this
+    // probe never came back empty on dash systems (#5988).
     const ps = execFileSync("pgrep", ["-af", `tailscaled.*${TAILSCALE_SOCKET}`], { encoding: "utf8", timeout: 2000, env: childEnv() }).trim();
     if (!ps) return null;
     return !ps.includes("--tun=userspace-networking");

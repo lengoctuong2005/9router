@@ -22,6 +22,7 @@ export function toProviderConnectionResponse(connection) {
   const {
     sessionToken,
     opendesignControlKey,
+    dpopJwk,
     mimoPassToken,
     copilotToken,
     zaiBusinessToken,

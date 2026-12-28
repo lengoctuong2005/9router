@@ -161,6 +161,9 @@ import p164 from "./novita.js";
 import p165 from "./deepinfra.js";
 import p166 from "./requesty.js";
 import p167 from "./agy.js";
+import p168 from "./desearch.js";
+import p169 from "./google-ai-plan.js";
+import p170 from "./chatgpt.js";
 export default [
   p0,
   p1,
@@ -322,4 +325,7 @@ export default [
   p165,
   p166,
   p167,
+  p168,
+  p169,
+  p170,
 ];

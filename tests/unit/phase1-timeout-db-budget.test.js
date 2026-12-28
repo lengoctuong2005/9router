@@ -57,28 +57,30 @@ describe("kvStore.pruneExpiredAndCap", () => {
   });
 });
 
-describe("thoughtSignatureStore constants and startup prune", () => {
-  it("uses 1000 cap, 24h TTL, and triggers prune on first write", async () => {
-    const pruneMock = vi.fn(async () => {});
-    const setMock = vi.fn(async () => {});
-    vi.doMock("@/lib/db/helpers/kvStore.js", () => ({
-      makeKv: () => ({
-        get: async () => null,
-        set: setMock,
-        remove: async () => {},
-        getAll: async () => ({}),
-        pruneExpiredAndCap: pruneMock,
-      }),
-    }));
+describe("thinking replay store limits and persistence", () => {
+  it("keeps limits finite and positive, round-trips, deletes on null, hides expired rows, and never stores plaintext", async () => {
+    const { THINKING_LIMITS } = await import("../../open-sse/config/runtimeConfig.js");
+    for (const value of Object.values(THINKING_LIMITS)) {
+      expect(Number.isFinite(value)).toBe(true);
+      expect(value).toBeGreaterThan(0);
+    }
 
-    const store = await import("../../open-sse/services/thoughtSignatureStore.js");
-    expect(store.MAX_PERSISTED_SIGNATURES).toBe(1000);
-    expect(store.PERSISTED_TTL_MS).toBe(24 * 60 * 60 * 1000);
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    const { readThinking, writeThinking } = await import("@/lib/db/repos/thinkingRepo.js");
+    const db = await getAdapter();
+    const plain = "PLAIN_THINKING_MARKER_7431";
 
-    store.storeGeminiThoughtSignature("call_1", "SIG_1", "sess_1", "gemini-2.5-flash");
-    await new Promise((r) => setTimeout(r, 10));
-    expect(pruneMock).toHaveBeenCalledTimes(1);
-    expect(pruneMock.mock.calls[0][1]).toBe(1000);
+    expect(writeThinking([{ kind: "gemini", id: "call_t", value: { text: plain } }])).toBe(true);
+    expect(readThinking("gemini", "call_t")).toEqual({ text: plain });
+    const stored = db.get("SELECT payload FROM thinkingCache", []);
+    expect(stored.payload.includes(plain)).toBe(false);
+
+    expect(writeThinking([{ kind: "gemini", id: "call_t", value: null }])).toBe(true);
+    expect(readThinking("gemini", "call_t")).toBeNull();
+
+    expect(writeThinking([{ kind: "gemini", id: "call_e", value: { text: plain } }])).toBe(true);
+    db.run("UPDATE thinkingCache SET expiresAt = ?", [Date.now() - 1000]);
+    expect(readThinking("gemini", "call_e")).toBeNull();
   });
 });
 

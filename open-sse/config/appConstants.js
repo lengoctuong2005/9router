@@ -186,6 +186,11 @@ export const ANTIGRAVITY_CLI_LOAD_CODE_ASSIST_HEADERS = {
 export const ANTIGRAVITY_CLI_LOAD_CODE_ASSIST_METADATA = {
   ideType: "ANTIGRAVITY",
 };
+// onboardUser is a long-running operation: Google answers {"done": false} until the
+// project exists and expects the same request again, so callers poll it.
+export const ANTIGRAVITY_ONBOARD_ATTEMPTS = 5;
+export const ANTIGRAVITY_ONBOARD_POLL_MS = 2000;
+export const ANTIGRAVITY_ONBOARD_TIMEOUT_MS = 15000;
 
 export const LOAD_CODE_ASSIST_METADATA = {
   ideType: IDE_TYPE.ANTIGRAVITY,

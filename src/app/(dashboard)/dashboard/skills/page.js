@@ -107,12 +107,13 @@ function CopyButton({ value, label = "Copy", size = "sm" }) {
     <button
       type="button"
       onClick={() => copy(value)}
+      aria-label={`${label}: ${value}`}
       className={`rounded-md bg-primary text-white font-medium hover:bg-primary/90 transition-colors cursor-pointer shrink-0 inline-flex items-center gap-1 ${
         size === "xs" ? "px-2 py-1 text-[11px]" : "px-2.5 py-1.5 text-xs"
       }`}
       title={value}
     >
-      <span className="material-symbols-outlined text-[13px]">
+      <span aria-hidden="true" className="material-symbols-outlined text-[13px]">
         {copied ? "check" : "content_copy"}
       </span>
       {copied ? "Copied!" : label}
@@ -125,14 +126,14 @@ function BuiltinSkillRow({ skill }) {
   return (
     <div
       style={{ borderLeftColor: "var(--vault-endpoints)" }}
-      className={`flex items-start gap-3 p-4 rounded-[12px] border border-l-[3px] shadow-[var(--shadow-soft)] transition-all hover:shadow-[var(--shadow-elevated)] min-w-0 ${
+      className={`lg-surface flex items-start gap-3 p-4 rounded-[14px] border border-l-[3px] shadow-[var(--shadow-soft)] transition-all hover:shadow-[var(--shadow-elevated)] min-w-0 ${
         skill.isEntry
           ? "border-brand-500/40 bg-brand-500/5"
           : "border-border-subtle bg-surface hover:bg-surface-2/60"
       }`}
     >
       <div
-        className={`size-9 rounded-lg flex items-center justify-center shrink-0 ${
+        className={`size-9 rounded-[10px] flex items-center justify-center shrink-0 ${
           skill.isEntry ? "bg-primary text-white" : "bg-primary/10 text-primary"
         }`}
       >

@@ -1,6 +1,7 @@
 import { redactSecretText, redactSecretsInValue, sanitizeSensitiveHeaders } from "open-sse/utils/secretRedactor.js";
 import { extractCausalEnvelope } from "open-sse/utils/sessionManager.js";
 import { getAdapter } from "../driver.js";
+import { redactReasoning } from "../../../../open-sse/utils/requestLogger.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 
 const DEFAULT_MAX_RECORDS = 200;
@@ -118,11 +119,16 @@ function truncateField(obj, maxSize) {
   if (!obj || typeof obj !== "object") return {};
   const redacted = redactSecretsInValue(obj);
   if (redacted?.headers) redacted.headers = sanitizeHeaders(redacted.headers);
-  const str = JSON.stringify(redacted);
+  let reasoningRedacted = false;
+  const str = JSON.stringify(redacted, function (key, value) {
+    const safe = redactReasoning.call(this, key, value);
+    if (safe !== value) reasoningRedacted = true;
+    return safe;
+  });
   if (str.length > maxSize) {
     return { _truncated: true, _originalSize: str.length, _preview: redactSecretText(str.substring(0, 200)) };
   }
-  return redacted;
+  return reasoningRedacted ? JSON.parse(str) : redacted;
 }
 
 function writeBatchSync(db, config, items) {
