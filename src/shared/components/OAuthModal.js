@@ -4,6 +4,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import PropTypes from "prop-types";
 import { Modal, Button, Input } from "@/shared/components";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
+import { isOwnOAuthCallback } from "@/shared/utils/oauthCallback";
 
 // Providers using the dynamic-port local callback proxy.
 // Browser OAuth: popup → auto callback → auto exchange → poll-status.
@@ -653,7 +654,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
 
     const handleCallback = async (data) => {
       if (callbackProcessedRef.current) return;
-      if (!authData?.state || !data?.state || data.state !== authData.state) return;
+      if (!isOwnOAuthCallback(provider, authData.state, data?.state)) return;
 
       const { code, token, state, error: callbackError, errorDescription } = data;
 
@@ -696,7 +697,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       if (event.key === "oauth_callback" && event.newValue) {
         try {
           const data = JSON.parse(event.newValue);
-          if (!authData?.state || !data?.state || data.state !== authData.state) return;
+          if (!isOwnOAuthCallback(provider, authData.state, data?.state)) return;
           handleCallback(data);
           localStorage.removeItem("oauth_callback");
         } catch (e) {
@@ -710,7 +711,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       const stored = localStorage.getItem("oauth_callback");
       if (stored) {
         const data = JSON.parse(stored);
-        if (data.timestamp && Date.now() - data.timestamp < 30000 && authData?.state && data?.state && data.state === authData.state) {
+        if (data.timestamp && Date.now() - data.timestamp < 30000 && isOwnOAuthCallback(provider, authData.state, data?.state)) {
           handleCallback(data);
           localStorage.removeItem("oauth_callback");
         } else if (!data.timestamp || Date.now() - data.timestamp >= 30000) {

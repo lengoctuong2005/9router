@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 
 const BWRAP_BIN = "/usr/bin/bwrap";
 const SYSTEM_RO_PATHS = ["/usr", "/lib", "/lib64", "/bin", "/etc/alternatives"];
-const USERNS_PERMISSION_RE = /(?:setting up uid map|No permissions to create new namespace|unprivileged_userns_clone|Operation not permitted|EPERM|Permission denied)/i;
+const USERNS_PERMISSION_RE = /(?:setting up uid map|No permissions to create (?:a )?new namespace|unprivileged_userns_clone|Operation not permitted|EPERM|Permission denied)/i;
 
 export function isBwrapAvailable() {
   try {

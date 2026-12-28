@@ -112,47 +112,11 @@ function resolveStandaloneBuild(appDir, buildDistDir) {
   return { standaloneApp, standaloneRoot };
 }
 
-function findTracedNodeModules(standaloneRoot, standaloneApp) {
-  const rootNm = path.join(standaloneRoot, "node_modules");
-  if (fs.existsSync(rootNm) && !fs.lstatSync(rootNm).isSymbolicLink()) {
-    return rootNm;
-  }
-  const appBase = path.basename(standaloneApp);
-  for (const entry of fs.readdirSync(standaloneRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory() || entry.name === appBase) continue;
-    const candidate = path.join(standaloneRoot, entry.name, "node_modules");
-    if (fs.existsSync(candidate) && !fs.lstatSync(candidate).isSymbolicLink()) {
-      return candidate;
-    }
-  }
-  return null;
-}
-
 function copyStandaloneBuild(appDir, buildDistDir, cliAppDir) {
   const { standaloneApp, standaloneRoot } = resolveStandaloneBuild(appDir, buildDistDir);
-  const appNm = path.join(standaloneApp, "node_modules");
-  const isSymlinkedAppNm = fs.existsSync(appNm) && fs.lstatSync(appNm).isSymbolicLink();
-  const outerStandalone = path.join(buildDistDir, "standalone");
-  const tracedNm = isSymlinkedAppNm ? findTracedNodeModules(outerStandalone, standaloneApp) : null;
-
-  if (isSymlinkedAppNm && tracedNm) {
-    fs.mkdirSync(cliAppDir, { recursive: true });
-    for (const entry of fs.readdirSync(standaloneApp, { withFileTypes: true })) {
-      if (entry.name === "node_modules" || shouldExclude(entry.name)) continue;
-      const srcPath = path.join(standaloneApp, entry.name);
-      const destPath = path.join(cliAppDir, entry.name);
-      if (entry.isDirectory()) {
-        copyRecursive(srcPath, destPath);
-      } else if (entry.isFile()) {
-        fs.copyFileSync(srcPath, destPath);
-      }
-    }
-    copyRecursive(tracedNm, path.join(cliAppDir, "node_modules"));
-    return;
-  }
-
   copyRecursive(standaloneApp, cliAppDir);
 
+  // Older nested-app layout stores traced node_modules at standalone root.
   const standaloneNodeModules = path.join(standaloneRoot, "node_modules");
   if (standaloneApp !== standaloneRoot && fs.existsSync(standaloneNodeModules)) {
     copyRecursive(standaloneNodeModules, path.join(cliAppDir, "node_modules"));
@@ -325,8 +289,6 @@ function buildCliPackage() {
   // available as a no-install middle tier.
   console.log("3️⃣ c Configuring SQLite drivers...");
   ensureModuleInBundle("sql.js", { appDir, cliAppDir, requiredFile: "dist/sql-wasm.wasm" });
-  ensureModuleInBundle("confbox", { appDir, cliAppDir });
-  ensureModuleInBundle("undici", { appDir, cliAppDir });
   // `open` is external (see serverExternalPackages in next.config.mjs), so it must exist in
   // the bundle's node_modules or every importer throws MODULE_NOT_FOUND at runtime. Output
   // tracing normally copies it; this is the same belt-and-braces guard used for sql.js.
@@ -404,10 +366,15 @@ function buildCliPackage() {
 
   console.log("7️⃣ c Copying 3-process IPC & isolated worker runtime files...");
   const runtimeDirs = [
-    ["src/lib", "src/lib"],
-    ["src/sse", "src/sse"],
-    ["src/shared", "src/shared"],
-    ["open-sse", "open-sse"],
+    ["src/lib/ipc", "src/lib/ipc"],
+    ["src/lib/workers", "src/lib/workers"],
+    ["src/lib/pxpipe", "src/lib/pxpipe"],
+    ["src/lib/headroom", "src/lib/headroom"],
+    ["src/lib/mcp", "src/lib/mcp"],
+    ["open-sse/config", "open-sse/config"],
+    ["open-sse/rtk", "open-sse/rtk"],
+    ["open-sse/translator", "open-sse/translator"],
+    ["open-sse/utils", "open-sse/utils"],
   ];
   for (const [srcRel, destRel] of runtimeDirs) {
     const src = path.join(appDir, srcRel);
@@ -418,14 +385,8 @@ function buildCliPackage() {
   }
   const runtimeFiles = [
     ["src/lib/dataDir.js", "src/lib/dataDir.js"],
-    ["src/lib/localDb.js", "src/lib/localDb.js"],
-    ["src/lib/usageDb.js", "src/lib/usageDb.js"],
-    ["open-sse/services/systemoneRouter.js", "open-sse/services/systemoneRouter.js"],
-    ["open-sse/services/banditRouter.js", "open-sse/services/banditRouter.js"],
-    ["open-sse/services/gearbox.js", "open-sse/services/gearbox.js"],
-    ["open-sse/services/localDedupCache.js", "open-sse/services/localDedupCache.js"],
-    ["open-sse/services/runtimeSteering.js", "open-sse/services/runtimeSteering.js"],
-    ["open-sse/rtk/cacheRoi.js", "open-sse/rtk/cacheRoi.js"],
+    ["src/shared/constants/coworkPlugins.js", "src/shared/constants/coworkPlugins.js"],
+    ["src/shared/utils/ssrfGuard.js", "src/shared/utils/ssrfGuard.js"],
     ["open-sse/executors/browserExecutableCheck.js", "open-sse/executors/browserExecutableCheck.js"],
     ["scripts/release-snapshot.mjs", "scripts/release-snapshot.mjs"],
     ["scripts/canary-health-guard.mjs", "scripts/canary-health-guard.mjs"],

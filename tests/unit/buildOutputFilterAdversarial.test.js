@@ -1,7 +1,7 @@
 // Adversarial / edge-case tests for PR #1175
 // Goals: find corruption, boundary bugs, false positives, integration regressions
 import { describe, it, expect } from "vitest";
-import { autoDetectFilter, detectFilter } from "../../open-sse/rtk/autodetect.js";
+import { autoDetectFilter } from "../../open-sse/rtk/autodetect.js";
 import { buildOutput } from "../../open-sse/rtk/filters/buildOutput.js";
 import { gitDiff } from "../../open-sse/rtk/filters/gitDiff.js";
 import { gitLog } from "../../open-sse/rtk/filters/gitLog.js";
@@ -25,8 +25,7 @@ describe("PR #1175 - priority with overlapping patterns", () => {
       "+version = \"0.2.0\"",
       "   Compiling foo v0.1.0"
     ].join("\n");
-    expect(detectFilter(input)).toBe(gitDiff);
-    expect(autoDetectFilter(input)).toBeNull();
+    expect(autoDetectFilter(input)).toBe(gitDiff);
   });
 
   it("git-status (long form) wins over buildOutput", () => {
@@ -300,8 +299,7 @@ describe("git-log priority", () => {
       "@@ -1 +1 @@",
       "+new line"
     ].join("\n");
-    expect(detectFilter(input)).toBe(gitLog);
-    expect(autoDetectFilter(input)).toBeNull();
+    expect(autoDetectFilter(input)).toBe(gitLog);
   });
 
   it("pure git diff still stays git-diff", () => {
@@ -313,8 +311,7 @@ describe("git-log priority", () => {
       "@@ -1 +1 @@",
       "+new line"
     ].join("\n");
-    expect(detectFilter(input)).toBe(gitDiff);
-    expect(autoDetectFilter(input)).toBeNull();
+    expect(autoDetectFilter(input)).toBe(gitDiff);
   });
 });
 

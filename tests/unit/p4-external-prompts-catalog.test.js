@@ -56,12 +56,12 @@ describe("P4-X external prompts & tool catalog", () => {
     expect(listExternalSources({ target: "P4-4" }).length).toBeGreaterThanOrEqual(8);
   });
 
-  it("includes all 8 pasted operator prompts marked untrusted: false and secret-free", () => {
-    expect(PASTED_OPERATOR_PROMPTS).toHaveLength(8);
+  it("includes all 7 pasted operator prompts marked untrusted: false and secret-free", () => {
+    expect(PASTED_OPERATOR_PROMPTS).toHaveLength(7);
     const truncated = PASTED_OPERATOR_PROMPTS.filter((p) => p.truncated);
     const full = PASTED_OPERATOR_PROMPTS.filter((p) => !p.truncated);
     expect(truncated).toHaveLength(3);
-    expect(full).toHaveLength(5);
+    expect(full).toHaveLength(4);
 
     const team = PASTED_OPERATOR_PROMPTS.find((p) => p.id === "gemini-neon-fable-ai-team");
     expect(team?.repoRef).toBe("https://github.com/Sibodile/claude-gemini-gpt-together");

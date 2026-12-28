@@ -11,11 +11,6 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
 const { AntigravityExecutor, isAntigravityPromptRejection, moveSystemInstructionToContents, ANTIGRAVITY_PROMPT_REJECTED_MESSAGE } = await import("../../open-sse/executors/antigravity.js");
 const { parseUpstreamError } = await import("../../open-sse/utils/error.js");
 const { checkFallbackError } = await import("../../open-sse/services/accountFallback.js");
-const {
-  fingerprintAntigravityRequest,
-  getActiveAntigravityRefusal,
-  resetAntigravity429GuardForTests,
-} = await import("../../open-sse/services/antigravity429Guard.js");
 
 // Exact upstream body from the failing request log.
 const BARE = JSON.stringify({ error: { code: 429, message: "Resource has been exhausted (e.g. check quota).", status: "RESOURCE_EXHAUSTED" } });
@@ -41,10 +36,7 @@ const bypassResponse = (status, body) => {
   return res;
 };
 
-beforeEach(() => {
-  fetchMock.mockReset();
-  resetAntigravity429GuardForTests();
-});
+beforeEach(() => fetchMock.mockReset());
 
 describe("isAntigravityPromptRejection", () => {
   it("matches the bare RESOURCE_EXHAUSTED body", () => {
@@ -201,74 +193,6 @@ describe("retry with the system prompt in the first user turn", () => {
     expect(sentBody(2).request.continuationToken).toBe("tok1");
     expect((sentBody(2).request.systemInstruction?.parts || []).map((p) => p.text)).not.toContain(SYSTEM);
     expect(sentBody(2).request.contents[0].parts[0]).toEqual({ text: SYSTEM });
-  });
-
-  it("retries with moved system prompt on repeated request when original hits local refusal replay", async () => {
-    fetchMock
-      .mockResolvedValueOnce(response(429, BARE))
-      .mockResolvedValueOnce(ok())
-      .mockResolvedValueOnce(ok());
-
-    const first = await run();
-    expect(first.response.status).toBe(200);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-
-    const originalKey = fingerprintAntigravityRequest("c", sentBody(0));
-    expect(getActiveAntigravityRefusal(originalKey)?.strikes).toBe(1);
-
-    const second = await run();
-    expect(second.response.status).toBe(200);
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect((sentBody(2).request.systemInstruction?.parts || []).map((p) => p.text)).not.toContain(SYSTEM);
-    expect(sentBody(2).request.contents).toEqual([{ role: "user", parts: [{ text: SYSTEM }, { text: "hi" }] }]);
-    expect(getActiveAntigravityRefusal(originalKey)?.strikes).toBe(1);
-  });
-
-  it("does not escalate strikes or hit upstream when both original and moved payloads are in refusal cache", async () => {
-    fetchMock
-      .mockResolvedValueOnce(response(429, BARE))
-      .mockResolvedValueOnce(response(429, BARE));
-
-    const first = await run();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect((await parseUpstreamError(first.response, ag)).statusCode).toBe(400);
-
-    const originalKey = fingerprintAntigravityRequest("c", sentBody(0));
-    const movedKey = fingerprintAntigravityRequest("c", sentBody(1));
-    expect(getActiveAntigravityRefusal(originalKey)?.strikes).toBe(1);
-    expect(getActiveAntigravityRefusal(movedKey)?.strikes).toBe(1);
-
-    const second = await run();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect((await parseUpstreamError(second.response, ag)).statusCode).toBe(400);
-    expect(getActiveAntigravityRefusal(originalKey)?.strikes).toBe(1);
-    expect(getActiveAntigravityRefusal(movedKey)?.strikes).toBe(1);
-  });
-});
-
-describe("missing Google projectId 422 account failover", () => {
-  it("triggers account-wide failover for antigravity and agy missing projectId 422", async () => {
-    const ag = new AntigravityExecutor();
-    const { response: res } = await ag.execute({
-      model: "gemini-4-hydrogen",
-      body: { model: "gemini-4-hydrogen-high", request: { contents: [{ role: "user", parts: [{ text: "hi" }] }], generationConfig: {} } },
-      stream: false,
-      credentials: { accessToken: "t", connectionId: "c" },
-    });
-    expect(res.status).toBe(422);
-    const parsed = await parseUpstreamError(res, ag);
-    expect(checkFallbackError(parsed.statusCode, parsed.message, 0, "antigravity")).toEqual({
-      shouldFallback: true,
-      cooldownMs: 2 * 60 * 1000,
-      modelScoped: false,
-      accountWide: true,
-    });
-    expect(checkFallbackError(parsed.statusCode, parsed.message, 0, "agy")).toEqual({
-      shouldFallback: true,
-      cooldownMs: 2 * 60 * 1000,
-      modelScoped: false,
-      accountWide: true,
-    });
   });
 });
 

@@ -69,7 +69,7 @@ describe("P1-3 Structured Summary Bridge in capacityAdapter", () => {
         ),
         ...makeTurnPair(
           5,
-          "Fix TypeError in tests/unit/p1-capacity-summary-bridge.test.js" + "\n" + "x".repeat(7000),
+          "Fix TypeError in tests/unit/p1-capacity-summary-bridge.test.js",
           "Switched to fail-open archiving; Authorization: Bearer my-secret-token-12345"
         ),
         { role: "user", content: "Current media turn" },
@@ -122,7 +122,7 @@ describe("P1-3 Structured Summary Bridge in capacityAdapter", () => {
         { role: "model", parts: [{ text: "M2" }] },
         { role: "user", parts: [{ text: "U3" }] },
         { role: "model", parts: [{ text: "M3" }] },
-        { role: "user", parts: [{ text: "Need to update open-sse/services/combo.js" + "\n" + "x".repeat(7000) }] },
+        { role: "user", parts: [{ text: "Need to update open-sse/services/combo.js" }] },
         { role: "model", parts: [{ text: "Decided to keep fallback order" }] },
         { role: "user", parts: [{ text: "Final prompt" }] },
       ],
@@ -142,7 +142,7 @@ describe("P1-3 Structured Summary Bridge in capacityAdapter", () => {
         ...makeTurnPair(1),
         ...makeTurnPair(2),
         ...makeTurnPair(3),
-        ...makeTurnPair(4, "Fix error in open-sse/utils/secretRedactor.js" + "\n" + "x".repeat(7000), "Decided to redact"),
+        ...makeTurnPair(4, "Fix error in open-sse/utils/secretRedactor.js", "Decided to redact"),
         { role: "user", content: "Tail input" },
       ],
     };
@@ -167,7 +167,7 @@ describe("P1-3 Structured Summary Bridge in capacityAdapter", () => {
         ...makeTurnPair(1),
         ...makeTurnPair(2),
         ...makeTurnPair(3),
-        ...makeTurnPair(4, "Secret key sk-live-abcdef123456" + "\n" + "x".repeat(7000), "Error: failed"),
+        ...makeTurnPair(4, "Secret key sk-live-abcdef123456", "Error: failed"),
         { role: "user", content: "Tail" },
       ],
     };
@@ -240,7 +240,7 @@ describe("P1-3 Structured Summary Bridge in capacityAdapter", () => {
         ...makeTurnPair(1),
         ...makeTurnPair(2),
         ...makeTurnPair(3),
-        ...makeTurnPair(4, "Fix issue in open-sse/services/capacityAdapter.js" + "\n" + "x".repeat(3_400_000), "Decided to forward opts"),
+        ...makeTurnPair(4, "Fix issue in open-sse/services/capacityAdapter.js", "Decided to forward opts"),
         { role: "user", content: "Current turn" },
       ],
     };
@@ -275,7 +275,7 @@ describe("P1-3 Structured Summary Bridge in capacityAdapter", () => {
         { role: "tool", tool_call_id: "c1", content: "r1" },
         { role: "tool", tool_call_id: "c2", content: "r2" },
         { role: "tool", tool_call_id: "c3", content: "r3" },
-        ...makeTurnPair(4, "Middle user" + "\n" + "x".repeat(7000), "Middle assistant"),
+        ...makeTurnPair(4, "Middle user", "Middle assistant"),
         { role: "user", content: "Final turn" },
       ],
     };
@@ -291,7 +291,7 @@ describe("P1-3 Structured Summary Bridge in capacityAdapter", () => {
         ...makeTurnPair(1),
         ...makeTurnPair(2),
         ...makeTurnPair(3),
-        ...makeTurnPair(4, "Middle user" + "\n" + "x".repeat(7000), "Middle assistant"),
+        ...makeTurnPair(4, "Middle user", "Middle assistant"),
         {
           role: "assistant",
           content: null,
@@ -315,9 +315,8 @@ describe("P1-3 Structured Summary Bridge in capacityAdapter", () => {
     );
     expect(bridgeIdx).toBeGreaterThan(-1);
     const tailAfterBridge = resTail.messages.slice(bridgeIdx + 1);
-    const toolTurn = tailAfterBridge.findIndex((m) => m.tool_calls);
-    expect(tailAfterBridge[toolTurn].role).toBe("assistant");
-    expect(tailAfterBridge[toolTurn].tool_calls).toHaveLength(3);
-    expect(tailAfterBridge.slice(toolTurn + 1).map((m) => m.tool_call_id)).toEqual(["t1", "t2", "t3"]);
+    expect(tailAfterBridge[0].role).toBe("assistant");
+    expect(tailAfterBridge[0].tool_calls).toHaveLength(3);
+    expect(tailAfterBridge.slice(1).map((m) => m.tool_call_id)).toEqual(["t1", "t2", "t3"]);
   });
 });

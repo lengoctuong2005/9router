@@ -61,7 +61,7 @@ export class PersistentClaudeBridge {
   }
 
   isRunning() {
-    return !!(this.proc && this.proc.exitCode == null && this.proc.signalCode == null);
+    return !!(this.proc && !this.proc.killed && this.proc.exitCode === null);
   }
 
   getStatus() {
@@ -107,9 +107,7 @@ export class PersistentClaudeBridge {
 
     this.proc = child;
     this.startedAt = new Date().toISOString();
-    this.lastActivityAt = this.startedAt;
 
-    child.stdin?.on?.("error", () => {});
     child.stdout.on("data", (chunk) => { if (this.proc === child) this.#onStdout(chunk); });
     child.stderr.on("data", (chunk) => {
       if (this.proc !== child) return;
@@ -119,7 +117,6 @@ export class PersistentClaudeBridge {
 
     child.on("error", (err) => {
       if (this.proc !== child) return;
-      this.proc = null;
       this.lastError = redactSecretText(err?.message || "Failed to spawn claude");
       this.#failActiveTurn(new Error(this.lastError));
     });
@@ -136,7 +133,7 @@ export class PersistentClaudeBridge {
     });
   }
 
-  stop({ immediateKill = false } = {}) {
+  stop() {
     this.stopping = true;
     while (this.queue.length > 0) {
       const item = this.queue.shift();
@@ -144,15 +141,12 @@ export class PersistentClaudeBridge {
     }
     this.#failActiveTurn(new Error("Claude session stopped"));
     if (this.proc) {
+      try { this.proc.kill("SIGTERM"); } catch {}
       const ref = this.proc;
+      setTimeout(() => {
+        try { if (ref.exitCode === null) ref.kill("SIGKILL"); } catch {}
+      }, 2000).unref?.();
       this.proc = null;
-      try { ref.stdin?.end(); } catch {}
-      try { ref.kill(immediateKill ? "SIGKILL" : "SIGTERM"); } catch {}
-      if (!immediateKill) {
-        setTimeout(() => {
-          try { if (ref.exitCode == null && ref.signalCode == null) ref.kill("SIGKILL"); } catch {}
-        }, 2000).unref?.();
-      }
     }
   }
 
@@ -166,7 +160,7 @@ export class PersistentClaudeBridge {
 
   interrupt() {
     if (!this.activeTurn) return false;
-    if (this.isRunning()) {
+    if (this.proc && this.proc.exitCode === null) {
       try {
         this.proc.kill("SIGINT");
         return true;
@@ -178,6 +172,7 @@ export class PersistentClaudeBridge {
   sendPrompt(prompt, onProgress) {
     const text = String(prompt ?? "").trim();
     if (!text) return Promise.reject(new Error("Empty prompt"));
+    if (this.activeTurn || this.queue.length) return Promise.reject(new Error("Claude is busy"));
 
     return new Promise((resolve, reject) => {
       this.queue.push({ text, onProgress, resolve, reject });
@@ -191,11 +186,8 @@ export class PersistentClaudeBridge {
       this.start({ resume: !!this.sessionId });
     }
     if (!this.proc?.stdin?.writable) {
-      const err = new Error(this.lastError || "Claude stdin is not writable");
-      while (this.queue.length > 0) {
-        const item = this.queue.shift();
-        item.reject(err);
-      }
+      const item = this.queue.shift();
+      item.reject(new Error(this.lastError || "Claude stdin is not writable"));
       return;
     }
 
@@ -250,7 +242,6 @@ export class PersistentClaudeBridge {
     if (!turn) return;
 
     if (event.type === "assistant") {
-      this.lastActivityAt = new Date().toISOString();
       const raw = extractTextFromMessageContent(event.message?.content);
       if (raw) {
         const cleaned = redactSecretText(raw);

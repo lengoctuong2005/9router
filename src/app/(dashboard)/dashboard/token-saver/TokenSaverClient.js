@@ -932,7 +932,7 @@ export default function TokenSaverClient() {
           <div className="min-w-0 flex-1">
             <p className="font-medium">Dynamic per-turn tool pruning</p>
             <p className="text-sm text-text-muted">
-              Keep history-used, forced, built-in, and top-K relevant tools per turn instead of resending 40+ schemas
+              Keep history-used, forced, built-in, and top-K relevant tools per turn instead of resending 40+ schemas. Claude models always get the full list.
             </p>
           </div>
           <div className="flex items-center gap-3">

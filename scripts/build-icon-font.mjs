@@ -11,6 +11,7 @@ const OUTPUT_FONT = join(ROOT, "src/app/fonts/material-symbols-outlined.woff2");
 const SCAN_DIRS = ["src", "open-sse/providers/registry", "open-sse/config"];
 const FALLBACK_TEXT = "abcdefghijklmnopqrstuvwxyz_0123456789";
 const ICON_CLASS = "material-symbols-outlined";
+const INDIRECT_ICONS = ["circle", "folder_shared", "home", "power", "work"];
 
 async function listFiles(dir) {
   const entries = await readdir(dir, { withFileTypes: true });
@@ -61,7 +62,7 @@ async function main() {
     glyphToCodepoints.get(glyph).push(codepoint);
   }
 
-  const candidates = new Set();
+  const candidates = new Set(INDIRECT_ICONS);
   for (const dir of SCAN_DIRS) {
     for (const file of await listFiles(join(ROOT, dir))) {
       if (file.endsWith(".json")) continue;

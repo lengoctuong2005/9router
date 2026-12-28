@@ -56,38 +56,24 @@ describe("Cursor AgentService strict-proxy policy guard", () => {
     expect(connect).not.toHaveBeenCalled();
   });
 
-  it("opens the h2 session through the resolved proxy when strict and a url is set", async () => {
+  it("fails closed when strict is set via enabled+url", async () => {
     const executor = new CursorExecutor();
     const { connect } = stubSession(executor);
     await expect(runAgent(executor, {
       strictProxy: true,
       enabled: true,
       url: "http://127.0.0.1:9",
-    })).resolves.toBeTruthy();
-    expect(connect).toHaveBeenCalledTimes(1);
-    expect(connect.mock.calls[0][3]).toBe("http://127.0.0.1:9");
+    })).rejects.toThrow(/strict proxy/u);
+    expect(connect).not.toHaveBeenCalled();
   });
 
-  it("opens the h2 session through connectionProxyUrl when that pool is strict", async () => {
-    const executor = new CursorExecutor();
-    const { connect } = stubSession(executor);
-    await expect(runAgent(executor, {
-      strictProxy: true,
-      connectionProxyEnabled: true,
-      connectionProxyUrl: "http://user:secret@10.0.128.91:8891",
-    })).resolves.toBeTruthy();
-    expect(connect).toHaveBeenCalledTimes(1);
-    expect(connect.mock.calls[0][3]).toBe("http://user:secret@10.0.128.91:8891");
-  });
-
-  it("fails closed when noProxy excludes the agent host", async () => {
+  it("fails closed when strict is set via connectionProxyEnabled+connectionProxyUrl", async () => {
     const executor = new CursorExecutor();
     const { connect } = stubSession(executor);
     await expect(runAgent(executor, {
       strictProxy: true,
       connectionProxyEnabled: true,
       connectionProxyUrl: "http://127.0.0.1:9",
-      connectionNoProxy: "*",
     })).rejects.toThrow(/strict proxy/u);
     expect(connect).not.toHaveBeenCalled();
   });
@@ -102,7 +88,6 @@ describe("Cursor AgentService strict-proxy policy guard", () => {
       connectionProxyUrl: "http://127.0.0.1:9",
     })).resolves.toBeTruthy();
     expect(connect).toHaveBeenCalledTimes(1);
-    expect(connect.mock.calls[0][3] ?? null).toBeNull();
   });
 
   it("no proxy options at all keeps the direct h2 path", async () => {
@@ -110,7 +95,6 @@ describe("Cursor AgentService strict-proxy policy guard", () => {
     const { connect } = stubSession(executor);
     await expect(runAgent(executor, null)).resolves.toBeTruthy();
     expect(connect).toHaveBeenCalledTimes(1);
-    expect(connect.mock.calls[0][3] ?? null).toBeNull();
   });
 
   it("strict without any proxy intent is not blocked (nothing to honor)", async () => {
@@ -118,7 +102,6 @@ describe("Cursor AgentService strict-proxy policy guard", () => {
     const { connect } = stubSession(executor);
     await expect(runAgent(executor, { strictProxy: true })).resolves.toBeTruthy();
     expect(connect).toHaveBeenCalledTimes(1);
-    expect(connect.mock.calls[0][3] ?? null).toBeNull();
   });
 
   it("a vercel-style relay is exempt: it rides fetch, not the h2 duplex", async () => {
@@ -130,7 +113,6 @@ describe("Cursor AgentService strict-proxy policy guard", () => {
       vercelRelayUrl: "https://relay.example/",
     })).resolves.toBeTruthy();
     expect(connect).toHaveBeenCalledTimes(1);
-    expect(connect.mock.calls[0][3] ?? null).toBeNull();
   });
 
   it("execute() routes the failure through its connection_error envelope", async () => {

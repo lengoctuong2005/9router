@@ -285,6 +285,15 @@ const PROVIDER_MODELS_CONFIG = {
     headers: { Accept: "application/json", originator: "codex_cli_rs" },
     parseResponse: parseCodexModels,
   },
+  agy: {
+    url: "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:models",
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    authHeader: "Authorization",
+    authPrefix: "Bearer ",
+    body: {},
+    parseResponse: (data) => data.models || [],
+  },
   antigravity: {
     url: `${ANTIGRAVITY_IDE_BASE_URL}/v1internal:fetchAvailableModels`,
     method: "POST",

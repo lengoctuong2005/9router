@@ -1,10 +1,8 @@
 import { redactSecretText } from "open-sse/utils/secretRedactor.js";
+import { sanitizeTelegramOutput } from "./security";
 
 const TELEGRAM_API_BASE = "https://api.telegram.org";
 const MAX_MESSAGE_LEN = 3900;
-const MAX_RETRY_AFTER_SEC = 30;
-const SAFE_TOKEN_SEGMENT_RE = /^[A-Za-z0-9:_-]+$/;
-const SAFE_METHOD_RE = /^[A-Za-z0-9_]+$/;
 
 export function escapeHtml(text) {
   return String(text ?? "")
@@ -13,64 +11,23 @@ export function escapeHtml(text) {
     .replace(/>/g, "&gt;");
 }
 
-export function trimSafeHtml(html, maxLen = MAX_MESSAGE_LEN) {
-  const str = String(html ?? "");
-  if (str.length <= maxLen) return str;
-  const reserve = Math.min(32, Math.floor(maxLen / 4));
-  let cut = str.slice(0, Math.max(1, maxLen - reserve));
-  cut = cut.replace(/<[^>]*$/, "").replace(/&[A-Za-z0-9#]*$/, "");
-  const stack = [];
-  const tagRe = /<\/?([a-zA-Z0-9]+)(?:\s[^>]*)?>/g;
-  let match;
-  while ((match = tagRe.exec(cut)) !== null) {
-    const full = match[0];
-    const tag = match[1].toLowerCase();
-    if (full.startsWith("</")) {
-      const idx = stack.lastIndexOf(tag);
-      if (idx !== -1) stack.splice(idx, 1);
-    } else if (!full.endsWith("/>")) {
-      stack.push(tag);
-    }
-  }
-  const closing = stack.reverse().map((t) => `</${t}>`).join("");
-  return (cut + closing).slice(0, maxLen);
-}
-
-function rebalancePreTags(chunks) {
-  let insidePre = false;
-  return chunks.map((chunk) => {
-    let text = insidePre ? `<pre>${chunk}` : chunk;
-    const opens = (text.match(/<pre>/g) || []).length;
-    const closes = (text.match(/<\/pre>/g) || []).length;
-    insidePre = opens > closes;
-    if (insidePre) text += "</pre>";
-    return text;
-  });
-}
-
 export function chunkMessage(text, maxLen = MAX_MESSAGE_LEN) {
   const str = String(text ?? "");
   if (str.length <= maxLen) return [str];
-  const rawChunks = [];
-  const stepLimit = Math.max(64, maxLen - 16);
+  const chunks = [];
   let remaining = str;
-  while (remaining.length > stepLimit) {
-    let splitAt = remaining.lastIndexOf("\n", stepLimit);
-    if (splitAt < stepLimit * 0.4) splitAt = stepLimit;
-    rawChunks.push(remaining.slice(0, splitAt));
+  while (remaining.length > maxLen) {
+    let splitAt = remaining.lastIndexOf("\n", maxLen);
+    if (splitAt < maxLen * 0.4) splitAt = maxLen;
+    chunks.push(remaining.slice(0, splitAt));
     remaining = remaining.slice(splitAt).replace(/^\n/, "");
   }
-  if (remaining.length > 0) rawChunks.push(remaining);
-  return rebalancePreTags(rawChunks);
+  if (remaining.length > 0) chunks.push(remaining);
+  return chunks;
 }
 
 export async function callTelegramApi(token, method, payload = {}, opts = {}) {
-  const trimmedToken = String(token || "").trim();
-  const trimmedMethod = String(method || "").trim();
-  if (!SAFE_TOKEN_SEGMENT_RE.test(trimmedToken) || !SAFE_METHOD_RE.test(trimmedMethod)) {
-    throw new Error("Invalid Telegram API parameters");
-  }
-  const url = `${TELEGRAM_API_BASE}/bot${trimmedToken}/${trimmedMethod}`;
+  const url = `${TELEGRAM_API_BASE}/bot${token}/${method}`;
   let res;
   try {
     res = await fetch(url, {
@@ -100,10 +57,9 @@ export async function callTelegramApi(token, method, payload = {}, opts = {}) {
 export async function sendMessageSafe(token, chatId, text, options = {}) {
   const parseMode = options.parseMode ?? "HTML";
   const replyMarkup = options.replyMarkup;
-  const chunks = chunkMessage(text);
+  const chunks = chunkMessage(sanitizeTelegramOutput(text, token));
   let lastResult = null;
   for (let i = 0; i < chunks.length; i += 1) {
-    if (options.authorize && !await options.authorize()) return lastResult;
     const isLast = i === chunks.length - 1;
     const body = {
       chat_id: chatId,
@@ -115,13 +71,7 @@ export async function sendMessageSafe(token, chatId, text, options = {}) {
     try {
       lastResult = await callTelegramApi(token, "sendMessage", body);
     } catch (err) {
-      if (err?.status === 429 && err?.retryAfter) {
-        const waitMs = Math.min(MAX_RETRY_AFTER_SEC, Math.max(1, Number(err.retryAfter) || 1)) * 1000;
-        await new Promise((r) => setTimeout(r, waitMs));
-        if (options.authorize && !await options.authorize()) return lastResult;
-        lastResult = await callTelegramApi(token, "sendMessage", body);
-      } else if (parseMode && /can't parse entities|parse/i.test(err.message)) {
-        if (options.authorize && !await options.authorize()) return lastResult;
+      if (parseMode && /can't parse entities|parse/i.test(err.message)) {
         const plainBody = {
           chat_id: chatId,
           text: chunks[i].replace(/<[^>]+>/g, ""),
@@ -140,7 +90,7 @@ export async function sendMessageSafe(token, chatId, text, options = {}) {
 export async function editMessageSafe(token, chatId, messageId, text, options = {}) {
   const parseMode = options.parseMode ?? "HTML";
   const replyMarkup = options.replyMarkup;
-  const safeText = parseMode ? trimSafeHtml(text, MAX_MESSAGE_LEN) : String(text ?? "").slice(0, MAX_MESSAGE_LEN);
+  const safeText = sanitizeTelegramOutput(text, token).slice(0, MAX_MESSAGE_LEN);
   const body = {
     chat_id: chatId,
     message_id: messageId,
@@ -149,20 +99,11 @@ export async function editMessageSafe(token, chatId, messageId, text, options = 
     ...(parseMode ? { parse_mode: parseMode } : {}),
     ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
   };
-  if (options.authorize && !await options.authorize()) return null;
   try {
     return await callTelegramApi(token, "editMessageText", body);
   } catch (err) {
     if (/message is not modified/i.test(err.message)) return null;
-    if (err?.status === 429 && err?.retryAfter) {
-      if (options.skipRetryOn429) throw err;
-      const waitMs = Math.min(MAX_RETRY_AFTER_SEC, Math.max(1, Number(err.retryAfter) || 1)) * 1000;
-      await new Promise((r) => setTimeout(r, waitMs));
-      if (options.authorize && !await options.authorize()) return null;
-      return await callTelegramApi(token, "editMessageText", body);
-    }
     if (parseMode && /can't parse entities|parse/i.test(err.message)) {
-      if (options.authorize && !await options.authorize()) return null;
       return await callTelegramApi(token, "editMessageText", {
         chat_id: chatId,
         message_id: messageId,

@@ -12,7 +12,6 @@ import {
   getStatusEmoji,
   getConnectionLabel,
 } from "@/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils";
-import { redactSecretText } from "open-sse/utils/secretRedactor.js";
 import { escapeHtml } from "./api";
 
 const VALID_PERIODS = ["today", "24h", "7d", "30d", "all"];
@@ -68,7 +67,6 @@ export function buildUsageKeyboard(activePeriod) {
         { text: "Details", callback_data: `details:${activePeriod}` },
         { text: "Requests", callback_data: "req:1" },
         { text: "Quota", callback_data: "quota:all:1" },
-        { text: "Menu", callback_data: "menu:main" },
       ],
     ],
   };
@@ -186,15 +184,15 @@ export async function formatRequestLogs({ page = 1, pageSize = 8, provider = "",
     if (!logs.length) {
       return {
         text: "<b>Request History</b>\nNo requests recorded yet.",
-        replyMarkup: { inline_keyboard: [[{ text: "Usage", callback_data: "usage:today" }, { text: "Refresh", callback_data: "req:1" }, { text: "Menu", callback_data: "menu:main" }]] },
+        replyMarkup: { inline_keyboard: [[{ text: "Usage", callback_data: "usage:today" }, { text: "Refresh", callback_data: "req:1" }]] },
       };
     }
     const lines = ["<b>Recent Gateway Logs:</b>", "<pre>"];
-    for (const line of logs.slice(0, 15)) lines.push(escapeHtml(redactSecretText(line)));
+    for (const line of logs.slice(0, 15)) lines.push(escapeHtml(line));
     lines.push("</pre>");
     return {
       text: lines.join("\n"),
-      replyMarkup: { inline_keyboard: [[{ text: "Usage", callback_data: "usage:today" }, { text: "Refresh", callback_data: "req:1" }, { text: "Menu", callback_data: "menu:main" }]] },
+      replyMarkup: { inline_keyboard: [[{ text: "Usage", callback_data: "usage:today" }, { text: "Refresh", callback_data: "req:1" }]] },
     };
   }
 
@@ -218,9 +216,8 @@ export async function formatRequestLogs({ page = 1, pageSize = 8, provider = "",
       `${icon} <b>${i + 1}.</b> <code>${escapeHtml(d.model || "-")}</code> [${escapeHtml(d.provider || "-")}]\n` +
       `   ${fmtTimeShort(d.timestamp)} | ${fmtNum(inTok)}↑ ${fmtNum(cachedTok)}⚡ ${fmtNum(outTok)}↓ | ${latencyStr} | ${fmtUsd(d.cost)}`
     );
-    if (detailId) {
-      const cb = Buffer.byteLength(`reqid:${detailId}`, "utf8") <= 64 ? `reqid:${detailId}` : `reqid:${detailId.slice(0, 22)}`;
-      detailButtons.push({ text: `#${i + 1}`, callback_data: cb });
+    if (detailId && Buffer.byteLength(`reqid:${detailId}`, "utf8") <= 64) {
+      detailButtons.push({ text: `#${i + 1}`, callback_data: `reqid:${detailId}` });
     }
   }
 
@@ -231,7 +228,6 @@ export async function formatRequestLogs({ page = 1, pageSize = 8, provider = "",
   if (pagination.hasPrev) navRow.push({ text: "Prev", callback_data: `req:${pagination.page - 1}` });
   navRow.push({ text: "Refresh", callback_data: `req:${pagination.page}` });
   if (pagination.hasNext) navRow.push({ text: "Next", callback_data: `req:${pagination.page + 1}` });
-  navRow.push({ text: "Menu", callback_data: "menu:main" });
 
   const keyboard = [];
   if (detailButtons.length > 0) keyboard.push(detailButtons.slice(0, 4));
@@ -273,24 +269,12 @@ export async function formatRequestById(idOrPrefix) {
     lines.push(`Latency: TTFT ${escapeHtml(String(ttft))}ms | Total ${escapeHtml(String(total))}ms`);
   }
   if (detail.connectionId) lines.push(`Connection: <code>${escapeHtml(detail.connectionId)}</code>`);
-  if (detail.error) lines.push(`Error: <pre>${escapeHtml(redactSecretText(String(detail.error)).slice(0, 600))}</pre>`);
+  if (detail.error) lines.push(`Error: <pre>${escapeHtml(String(detail.error).slice(0, 600))}</pre>`);
 
   return {
     text: lines.join("\n"),
-    replyMarkup: { inline_keyboard: [[{ text: "Back to Requests", callback_data: "req:1" }, { text: "Menu", callback_data: "menu:main" }]] },
+    replyMarkup: { inline_keyboard: [[{ text: "Back to Requests", callback_data: "req:1" }]] },
   };
-}
-
-const QUOTA_CACHE_TTL_MS = 20000;
-const QUOTA_ERROR_CACHE_TTL_MS = 5000;
-const QUOTA_TIMEOUT_MS = 5000;
-const quotaCache = new Map();
-const quotaInFlight = new Map();
-
-export function pruneExpiredQuotaCache(now = Date.now()) {
-  for (const [key, entry] of quotaCache.entries()) {
-    if (!entry || entry.expiresAt <= now) quotaCache.delete(key);
-  }
 }
 
 function isQuotaEligible(connection) {
@@ -327,92 +311,58 @@ async function fetchSingleConnectionQuota(conn, force) {
 
   let current = conn;
   if (current.authType === "oauth") {
-    const refreshed = await refreshAndUpdateCredentials(current, false, proxyOptions);
+    const refreshed = await withTimeout(
+      refreshAndUpdateCredentials(current, false, proxyOptions),
+      8000,
+      "Refresh"
+    );
     current = refreshed.connection;
   }
 
-  const usage = await getUsageForProvider(current, proxyOptions, { force });
+  const usage = await withTimeout(
+    getUsageForProvider(current, proxyOptions, { force }),
+    10000,
+    "Quota"
+  );
   const parsed = parseQuotaData(current.provider, usage);
   return { usage, parsed };
 }
 
-async function fetchSingleConnectionQuotaCached(conn, force) {
-  const cacheKey = String(conn.id || "");
-  if (!force && cacheKey) {
-    const cached = quotaCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.value;
-    }
-  }
-  if (cacheKey && quotaInFlight.has(cacheKey)) {
-    return await quotaInFlight.get(cacheKey);
-  }
-  const run = (async () => {
-    try {
-      const value = { ok: true, ...(await withTimeout(fetchSingleConnectionQuota(conn, force), QUOTA_TIMEOUT_MS, "Quota")) };
-      if (cacheKey) {
-        quotaCache.set(cacheKey, { expiresAt: Date.now() + QUOTA_CACHE_TTL_MS, value });
-      }
-      return value;
-    } catch (err) {
-      const value = { ok: false, error: err?.message || "Quota fetch failed" };
-      if (cacheKey) {
-        quotaCache.set(cacheKey, { expiresAt: Date.now() + QUOTA_ERROR_CACHE_TTL_MS, value });
-      }
-      return value;
-    } finally {
-      if (cacheKey && quotaInFlight.get(cacheKey) === run) {
-        quotaInFlight.delete(cacheKey);
-      }
-    }
-  })();
-  if (cacheKey) quotaInFlight.set(cacheKey, run);
-  return await run;
-}
-
-async function resolveQuotaSelection(providerFilter = "all", page = 1) {
+export async function formatQuotaReport({ providerFilter = "all", page = 1, force = false } = {}) {
   const allConnections = await getProviderConnections();
   const eligible = allConnections
     .filter(isQuotaEligible)
     .sort((a, b) => (a.priority ?? 9999) - (b.priority ?? 9999) || (a.provider || "").localeCompare(b.provider || ""));
-  const providers = Array.from(new Set(eligible.map((c) => c.provider))).sort();
-  const activeFilter = providerFilter !== "all" && providers.includes(providerFilter) ? providerFilter : "all";
-  const filtered = activeFilter === "all" ? eligible : eligible.filter((c) => c.provider === activeFilter);
-  const pageSize = 6;
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const safePage = Math.max(1, Math.min(Number(page) || 1, totalPages));
-  const slice = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
-  return { eligible, providers, activeFilter, totalPages, safePage, slice };
-}
-
-export async function hasFreshQuotaSlice(providerFilter = "all", page = 1) {
-  const { slice } = await resolveQuotaSelection(providerFilter, page);
-  if (slice.length === 0) return true;
-  const now = Date.now();
-  return slice.every((conn) => {
-    const cached = quotaCache.get(String(conn.id || ""));
-    return Boolean(cached && cached.expiresAt > now);
-  });
-}
-
-export async function formatQuotaReport({ providerFilter = "all", page = 1, force = false } = {}) {
-  const { eligible, providers, activeFilter, totalPages, safePage, slice } = await resolveQuotaSelection(providerFilter, page);
 
   if (eligible.length === 0) {
     return {
       text: "<b>Quota Tracker</b>\nNo OAuth or quota-supported providers connected.",
-      replyMarkup: { inline_keyboard: [[{ text: "Usage", callback_data: "usage:today" }, { text: "Menu", callback_data: "menu:main" }]] },
+      replyMarkup: { inline_keyboard: [[{ text: "Usage", callback_data: "usage:today" }]] },
     };
   }
 
+  const providers = Array.from(new Set(eligible.map((c) => c.provider))).sort();
+  const activeFilter = providerFilter !== "all" && providers.includes(providerFilter) ? providerFilter : "all";
+  const filtered = activeFilter === "all" ? eligible : eligible.filter((c) => c.provider === activeFilter);
+
+  const pageSize = 6;
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.max(1, Math.min(Number(page) || 1, totalPages));
+  const slice = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+
   const results = new Array(slice.length);
   let cursor = 0;
-  const workerCount = Math.min(6, slice.length);
+  const workerCount = Math.min(4, slice.length);
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
       while (cursor < slice.length) {
         const idx = cursor++;
-        results[idx] = await fetchSingleConnectionQuotaCached(slice[idx], force);
+        const conn = slice[idx];
+        try {
+          results[idx] = { ok: true, ...(await fetchSingleConnectionQuota(conn, force)) };
+        } catch (err) {
+          results[idx] = { ok: false, error: err?.message || "Quota fetch failed" };
+        }
       }
     })
   );
@@ -431,12 +381,12 @@ export async function formatQuotaReport({ providerFilter = "all", page = 1, forc
     lines.push(`<b>${escapeHtml(pName)}</b> — ${escapeHtml(label)}${activeBadge}`);
 
     if (!res.ok) {
-      lines.push(`  🔴 ${escapeHtml(redactSecretText(String(res.error)).slice(0, 140))}`);
+      lines.push(`  🔴 ${escapeHtml(String(res.error).slice(0, 140))}`);
       continue;
     }
 
     if (res.parsed.length === 0) {
-      const msg = res.usage?.message ? redactSecretText(String(res.usage.message)) : (res.usage?.plan ? `Plan: ${res.usage.plan}` : "No quota windows");
+      const msg = res.usage?.message || (res.usage?.plan ? `Plan: ${res.usage.plan}` : "No quota windows");
       lines.push(`  ℹ️ ${escapeHtml(msg)}`);
       continue;
     }
@@ -467,7 +417,6 @@ export async function formatQuotaReport({ providerFilter = "all", page = 1, forc
   if (safePage > 1) navRow.push({ text: "Prev", callback_data: `quota:${activeFilter}:${safePage - 1}` });
   navRow.push({ text: "Refresh", callback_data: `quota:${activeFilter}:${safePage}:force` });
   if (safePage < totalPages) navRow.push({ text: "Next", callback_data: `quota:${activeFilter}:${safePage + 1}` });
-  navRow.push({ text: "Menu", callback_data: "menu:main" });
   keyboard.push(navRow);
 
   return { text: lines.join("\n"), replyMarkup: { inline_keyboard: keyboard } };

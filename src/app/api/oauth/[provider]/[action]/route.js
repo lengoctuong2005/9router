@@ -58,6 +58,7 @@ import {
 } from "@/lib/oauth/utils/server";
 import { detectIdeInstalled } from "@/lib/oauth/utils/ideDetect";
 import { ZED_HOSTED_CONFIG } from "@/lib/oauth/constants/oauth";
+import { STATELESS_EXCHANGE_PROVIDERS } from "@/shared/utils/oauthCallback";
 
 async function completeXaiManualCode(code, state) {
   const session = state ? getXaiSessionStatus(state) : null;
@@ -100,7 +101,6 @@ async function completeXaiManualCode(code, state) {
 
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const OAUTH_STATE_MAX_ENTRIES = 500;
-const STATELESS_EXCHANGE_PROVIDERS = new Set(["cline", "clinepass"]);
 const RECONNECT_PRESERVED_PROVIDER_DATA_KEYS = [
   "proxyPoolId",
   "connectionProxyEnabled",

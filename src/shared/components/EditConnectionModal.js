@@ -371,7 +371,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
   return (
     <Modal isOpen={isOpen} title="Edit Connection" onClose={onClose}>
       <EditConnectionForm
-        key={`${connection.id || "conn"}:${isOpen ? "1" : "0"}`}
+        key={connection.id}
         connection={connection}
         proxyPools={proxyPools}
         onSave={onSave}

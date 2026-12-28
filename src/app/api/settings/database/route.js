@@ -35,27 +35,15 @@ export async function POST(request) {
     if (!(await isCliRequest(request)) && !(await verifyDashboardPassword(password))) {
       return NextResponse.json({ error: "Invalid password" }, { status: 401 });
     }
-    const { withTelegramSettingsLock } = await import("@/lib/telegram/security");
-    const { restartTelegramBot, stopTelegramBot } = await import("@/lib/telegram/botManager");
-    await withTelegramSettingsLock(async () => {
-      const st = globalThis.__9routerTelegramBot;
-      if (st) st.maintenance = true;
-      stopTelegramBot();
-      try {
-        await importDb(payload);
-      } finally {
-        if (globalThis.__9routerTelegramBot) globalThis.__9routerTelegramBot.maintenance = false;
-        try {
-          const settings = await getSettings();
-          applyOutboundProxyEnv(settings);
-          if (settings.telegramEnabled && (settings.telegramBotToken || process.env.TELEGRAM_BOT_TOKEN)) {
-            await restartTelegramBot();
-          }
-        } catch (err) {
-          console.warn("[Settings][DatabaseImport] Failed to re-apply runtime state:", err?.message || err);
-        }
-      }
-    });
+    await importDb(payload);
+
+    // Ensure proxy settings take effect immediately after a DB import.
+    try {
+      const settings = await getSettings();
+      applyOutboundProxyEnv(settings);
+    } catch (err) {
+      console.warn("[Settings][DatabaseImport] Failed to re-apply outbound proxy env:", err);
+    }
 
     return NextResponse.json({ success: true });
   } catch (error) {

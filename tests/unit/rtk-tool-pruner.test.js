@@ -88,7 +88,7 @@ describe("Cloudflare-pattern RTK tool pruner & error log extractor", () => {
       ],
     };
 
-    const stats = compressMessages(body, true);
+    const stats = compressMessages(body, true, { errorExtract: true });
     expect(body.messages[0].content[0].content).toBe(shortTrace);
     const compressed = body.messages[0].content[1].content;
     expect(compressed.length).toBeLessThan(hugeLog.length * 0.15);

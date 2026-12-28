@@ -3121,6 +3121,7 @@ function fallbackPlainSearch(root, pattern, maxMatches) {
     } catch {
       continue;
     }
+    if (isLikelyBinary(raw)) continue;
     let text;
     try {
       text = decodeTextBytes(raw, cur).text;

@@ -101,4 +101,23 @@ describe("apiKeys access columns: upgrade from the previous schema", () => {
     // The failed import rolled back: the previous rows are still there.
     expect((await db.getApiKeys()).length).toBe(2);
   });
+
+  it("export/import keeps the usage limit and expiry of a key; a malformed limit is refused", async () => {
+    writeLegacyDb(tempDir);
+    const { db } = await boot();
+    const limit = { type: "usd", value: 5, reset: "monthly" };
+    const expiresAt = "2026-01-01T00:00:00.000Z";
+    await db.updateApiKey("k1", { limit, expiresAt });
+    expect(await db.validateApiKey("sk-legacy-one")).toBe(false);
+
+    const dump = await db.exportDb();
+    await db.importDb(dump);
+    expect(await db.getApiKeyById("k1")).toMatchObject({ limit, expiresAt });
+    expect(await db.getApiKeyById("k2")).toMatchObject({ limit: null, expiresAt: null });
+    expect(await db.validateApiKey("sk-legacy-one")).toBe(false);
+
+    const bad = { ...dump, apiKeys: [{ ...dump.apiKeys[0], limit: { type: "usd", value: -1, reset: "monthly" } }] };
+    await expect(db.importDb(bad)).rejects.toThrow(/Limit/);
+    expect((await db.getApiKeys()).length).toBe(2);
+  });
 });

@@ -2,8 +2,6 @@ import { AG_HELIUM_DEFAULT, AG_HELIUM_MODELS } from "../../config/models.js";
 import { ANTIGRAVITY_IDE_BASE_URL, ANTIGRAVITY_IDE_USER_AGENT, ANTIGRAVITY_OAUTH_CLIENT } from "../shared.js";
 import { antigravityToolFallback } from "../../config/defaultThinkingSignature.js";
 
-export const ANTIGRAVITY_AICODE_SCOPE = "https://www.googleapis.com/auth/aicode";
-
 export default {
   id: "antigravity",
   priority: 20,
@@ -42,10 +40,8 @@ export default {
       "503": {
         attempts: 3,
       },
-      // No same-url retry on a gateway timeout: Cloud Code already consumed the upstream
-      // budget, and the first-event watchdog reports it as 504 too.
       "504": {
-        attempts: 0,
+        attempts: 2,
       },
     },
     usage: {
@@ -115,14 +111,11 @@ export default {
   oauth: {
     authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
     tokenUrl: "https://oauth2.googleapis.com/token",
-    userInfoUrl: "https://www.googleapis.com/oauth2/v2/userinfo",
-    codeChallengeMethod: "S256",
-    eligibilityMode: "FULL_ELIGIBILITY_CHECK",
+    userInfoUrl: "https://www.googleapis.com/oauth2/v1/userinfo",
     scopes: [
       "https://www.googleapis.com/auth/cloud-platform",
       "https://www.googleapis.com/auth/userinfo.email",
       "https://www.googleapis.com/auth/userinfo.profile",
-      ANTIGRAVITY_AICODE_SCOPE,
       "https://www.googleapis.com/auth/cclog",
       "https://www.googleapis.com/auth/experimentsandconfigs",
     ],

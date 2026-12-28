@@ -17,114 +17,59 @@ import {
   formatRequestLogs,
   formatRequestById,
   formatQuotaReport,
-  hasFreshQuotaSlice,
-  pruneExpiredQuotaCache,
 } from "./reports";
 import { PersistentClaudeBridge } from "./claudeBridge";
 import { PersistentTerminalManager } from "./terminalManager";
-import {
-  isPrivateSender,
-  isValidTelegramBotToken,
-  sanitizeTelegramOutput,
-  withTelegramSettingsLock,
-} from "./security";
+import { withTelegramSettingsLock } from "./security";
 
 const PAIR_TTL_MS = 10 * 60 * 1000;
 const PAIR_MAX_ATTEMPTS = 5;
-const TERM_FIRST_FLUSH_MS = 150;
-const TERM_STEADY_FLUSH_MS = 450;
-const CLAUDE_STREAM_MS = 1000;
-const IDLE_SESSION_TTL_MS = 20 * 60 * 1000;
-const IDLE_REAP_INTERVAL_MS = 60 * 1000;
-const MAX_CALLBACK_SEQ_ENTRIES = 500;
-
-const BOT_COMMANDS = [
-  { command: "menu", description: "Show control menu" },
-  { command: "usage", description: "Usage overview (today|24h|7d|30d|all)" },
-  { command: "details", description: "Account, key & endpoint breakdown" },
-  { command: "quota", description: "Live provider quota" },
-  { command: "req", description: "Request history & details" },
-  { command: "logs", description: "Recent gateway log lines" },
-  { command: "status", description: "Bot, Claude & Terminal status" },
-  { command: "help", description: "Show all commands" },
-  { command: "claude", description: "Switch to always-on Claude chat" },
-  { command: "c", description: "Run single prompt in Claude" },
-  { command: "claude_stop", description: "Interrupt active Claude turn" },
-  { command: "claude_kill", description: "Stop Claude CLI process" },
-  { command: "claude_reset", description: "Reset Claude session" },
-  { command: "term", description: "Switch to persistent terminal" },
-  { command: "sh", description: "Run shell command in terminal" },
-  { command: "ctrlc", description: "Send Ctrl+C to terminal" },
-  { command: "ctrld", description: "Send Ctrl+D to terminal" },
-  { command: "term_stop", description: "Stop terminal process" },
-  { command: "term_reset", description: "Restart terminal session" },
-];
+const TERM_FLUSH_MS = 700;
+const CLAUDE_EDIT_MS = 1200;
 
 function getState() {
   if (!globalThis.__9routerTelegramBot) {
     globalThis.__9routerTelegramBot = {
       running: false,
       starting: false,
-      startPromise: null,
       generation: 0,
       abortController: null,
-      startAbortController: null,
       offset: 0,
       botInfo: null,
       lastError: null,
       startedAt: null,
-      startedAtMs: 0,
-      maintenance: false,
       chatModes: new Map(),
       pairing: null,
-      claudeChats: new Map(),
-      terminalChats: new Map(),
-      chatQueues: new Map(),
-      chatLanes: new Map(),
-      claudeEpochs: new Map(),
-      termEpochs: new Map(),
-      callbackSeqs: new Map(),
-      callbackEditQueues: new Map(),
-      reaperTimer: null,
+      claude: new PersistentClaudeBridge(),
+      terminal: new PersistentTerminalManager(),
+      termUnsub: null,
+      termFlushTimer: null,
+      termPendingText: "",
+      termActiveChatId: null,
+      termOwnerChatId: null,
+      termLiveMsgId: null,
+      termLiveSnapshot: "",
     };
   }
-  const st = globalThis.__9routerTelegramBot;
-  if (!st.claudeChats) st.claudeChats = new Map();
-  if (!st.terminalChats) st.terminalChats = new Map();
-  if (!st.chatModes) st.chatModes = new Map();
-  if (!st.chatQueues) st.chatQueues = new Map();
-  if (!st.chatLanes) st.chatLanes = new Map();
-  if (!st.claudeEpochs) st.claudeEpochs = new Map();
-  if (!st.termEpochs) st.termEpochs = new Map();
-  if (!st.callbackSeqs) st.callbackSeqs = new Map();
-  if (!st.callbackEditQueues) st.callbackEditQueues = new Map();
-  return st;
+  return globalThis.__9routerTelegramBot;
 }
 
-function getEpoch(map, chatId) {
-  return map.get(String(chatId)) || 0;
-}
-
-function bumpEpoch(map, chatId) {
-  const key = String(chatId);
-  const next = (map.get(key) || 0) + 1;
-  map.set(key, next);
-  return next;
+export function isPrivateSender(chat, sender) {
+  return chat?.type === "private" && Boolean(chat.id) && String(sender?.id || "") === String(chat.id);
 }
 
 function normalizeChatIdList(raw) {
   if (!Array.isArray(raw)) return [];
-  return Array.from(new Set(raw.map((v) => String(v).trim()).filter((v) => /^\d+$/.test(v))));
+  return Array.from(new Set(raw.map((v) => String(v).trim()).filter(Boolean)));
 }
 
 function getAllowedChatIds(settings) {
-  return new Set(normalizeChatIdList(settings?.telegramAllowedChatIds));
-}
-
-function resolveWorkDir(settings) {
-  return settings?.telegramWorkDir && fs.existsSync(settings.telegramWorkDir)
-    ? settings.telegramWorkDir
-    : process.cwd();
+  const fromDb = normalizeChatIdList(settings?.telegramAllowedChatIds);
+  const fromEnv = String(process.env.TELEGRAM_ALLOWED_CHAT_IDS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return new Set([...fromDb, ...fromEnv]);
 }
 
 function resolveBotToken(settings) {
@@ -140,23 +85,11 @@ function timingSafeMatch(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-async function isChatAuthorized(chatId, generation, { requireClaude = false, requireTerminal = false } = {}) {
-  const st = getState();
-  if (st.generation !== generation) return false;
-  const current = await getSettings();
-  if (st.generation !== generation) return false;
-  if (!getAllowedChatIds(current).has(String(chatId))) return false;
-  if (requireClaude && current.telegramClaudeEnabled === false) return false;
-  if (requireTerminal && current.telegramTerminalEnabled === false) return false;
-  return true;
-}
-
 export function generatePairingCode() {
   const st = getState();
   const code = crypto.randomBytes(16).toString("hex").toUpperCase();
   st.pairing = {
     code,
-    attempts: 0,
     expiresAt: Date.now() + PAIR_TTL_MS,
   };
   return st.pairing;
@@ -182,21 +115,11 @@ function buildMainMenuMarkup(mode) {
       ],
       [
         { text: "Requests", callback_data: "req:1" },
-        { text: "Logs", callback_data: "logs:15" },
         { text: "Status", callback_data: "sys:status" },
       ],
       [
         { text: mode === "claude" ? "[Claude: ON]" : "Claude Mode", callback_data: "mode:claude" },
         { text: mode === "terminal" ? "[Terminal: ON]" : "Terminal Mode", callback_data: "mode:terminal" },
-      ],
-      [
-        { text: "Interrupt Claude", callback_data: "claude:stop" },
-        { text: "Stop Claude CLI", callback_data: "claude:kill" },
-      ],
-      [
-        { text: "Ctrl+C", callback_data: "term:ctrlc" },
-        { text: "Stop Terminal", callback_data: "term:stop" },
-        { text: "Reset Terminal", callback_data: "term:reset" },
       ],
     ],
   };
@@ -204,420 +127,218 @@ function buildMainMenuMarkup(mode) {
 
 function buildHelpText(mode) {
   return [
-    "<b>9Router Telegram Control</b>",
-    `Active mode: <b>${escapeHtml(mode.toUpperCase())}</b> (quick menu available at left of chat bar)`,
+    `<b>9Router Telegram Control</b>`,
+    `Active mode: <b>${escapeHtml(mode.toUpperCase())}</b>`,
     "",
     "<b>Monitoring:</b>",
-    "<code>/usage [today|24h|7d|30d|all]</code> - Usage overview",
-    "<code>/details [today|7d|30d]</code> - Account, key &amp; endpoint breakdown",
-    "<code>/quota [provider]</code> - Live provider quota",
-    "<code>/req [page|id]</code> - Request history &amp; single request detail",
-    "<code>/logs [n]</code> - Recent gateway log lines",
-    "<code>/status</code> - Bot, Claude &amp; Terminal status",
+    "<code>/usage [today|24h|7d|30d|all]</code> — Usage overview",
+    "<code>/details [today|7d|30d]</code> — Account, key &amp; endpoint breakdown",
+    "<code>/quota [provider]</code> — Live provider quota",
+    "<code>/req [page|id]</code> — Request history &amp; single request detail",
+    "<code>/logs [n]</code> — Recent gateway log lines",
+    "<code>/status</code> — Bot, Claude &amp; Terminal status",
     "",
     "<b>Always-On Claude:</b>",
-    "<code>/claude [prompt]</code> - Switch to Claude chat mode (or run prompt)",
-    "<code>/c &lt;prompt&gt;</code> - Send prompt to persistent Claude",
-    "<code>/claude_stop</code> | <code>/claude_kill</code> | <code>/claude_reset</code> | <code>/claude_status</code>",
+    "<code>/claude [prompt]</code> — Switch to Claude chat mode (or run prompt)",
+    "<code>/c &lt;prompt&gt;</code> — Send prompt to persistent Claude",
+    "<code>/claude_stop</code> | <code>/claude_reset</code> | <code>/claude_status</code>",
     "",
-    "<b>Persistent Terminal:</b>",
-    "<code>/term [cmd]</code> - Switch to Terminal mode (or run command)",
-    "<code>/sh &lt;cmd&gt;</code> - Send command to persistent shell",
-    "<code>/ctrlc</code> | <code>/ctrld</code> | <code>/term_stop</code> | <code>/term_reset</code>",
+    "<b>Interactive Terminal:</b>",
+    "<code>/term [cmd]</code> — Switch to Terminal input mode (or run command)",
+    "<code>/sh &lt;cmd&gt;</code> — Run command in persistent terminal",
+    "<code>/ctrlc</code> | <code>/ctrld</code> | <code>/term_reset</code> | <code>/term_status</code>",
   ].join("\n");
 }
 
-function getChatClaude(chatId, settings) {
+function ensureTerminalListener(token) {
   const st = getState();
-  const key = String(chatId);
-  const workDir = resolveWorkDir(settings);
-  if (!st.claudeChats.has(key)) {
-    st.claudeChats.set(key, new PersistentClaudeBridge({
-      workDir,
-      model: settings.telegramClaudeModel,
-      permissionMode: settings.telegramClaudePermissionMode,
-    }));
-  } else {
-    const existing = st.claudeChats.get(key);
-    if (typeof existing?.configure === "function") {
-      existing.configure({
-        workDir,
-        model: settings.telegramClaudeModel,
-        permissionMode: settings.telegramClaudePermissionMode,
-      });
-    }
-  }
-  return st.claudeChats.get(key);
+  if (st.termUnsub) return;
+  st.termUnsub = st.terminal.onOutput((chunk) => {
+    if (!st.termActiveChatId) return;
+    st.termPendingText += chunk;
+    if (st.termFlushTimer) return;
+    st.termFlushTimer = setTimeout(() => {
+      flushTerminalOutput(token).catch(() => {});
+    }, TERM_FLUSH_MS);
+  });
 }
 
-export function stopChatClaude(chatId) {
+async function flushTerminalOutput(token) {
   const st = getState();
-  const key = String(chatId);
-  bumpEpoch(st.claudeEpochs, key);
-  const bridge = st.claudeChats.get(key);
-  if (bridge) {
-    st.claudeChats.delete(key);
-    bridge.stop();
-  }
-}
-
-export function stopChatTerminal(chatId) {
-  const st = getState();
-  const key = String(chatId);
-  bumpEpoch(st.termEpochs, key);
-  const entry = st.terminalChats.get(key);
-  if (!entry) return;
-  st.terminalChats.delete(key);
-  if (entry.flushTimer) {
-    clearTimeout(entry.flushTimer);
-    entry.flushTimer = null;
-  }
-  if (entry.unsub) {
-    try { entry.unsub(); } catch {}
-    entry.unsub = null;
-  }
-  entry.pendingText = "";
-  entry.dirty = false;
-  entry.terminal?.stop?.();
-}
-
-export function stopChatSessions(chatId) {
-  const st = getState();
-  const key = String(chatId);
-  stopChatClaude(key);
-  stopChatTerminal(key);
-  st.chatModes.delete(key);
-}
-
-function scheduleTerminalFlush(token, chatId, entry, generation) {
-  const st = getState();
-  if (entry.flushTimer || entry.inFlight) return;
-  if (st.terminalChats.get(String(chatId)) !== entry || st.generation !== generation) return;
-  const now = Date.now();
-  let delayMs;
-  if (entry.backoffUntil > now) {
-    delayMs = entry.backoffUntil - now;
-  } else if (entry.isFirstFlush || now - entry.lastFlushAt > 1500) {
-    delayMs = TERM_FIRST_FLUSH_MS;
-  } else {
-    delayMs = TERM_STEADY_FLUSH_MS;
-  }
-  entry.flushTimer = setTimeout(() => {
-    flushTerminalOutput(token, String(chatId), entry, generation).catch(() => {});
-  }, delayMs);
-}
-
-async function flushTerminalOutput(token, chatId, entry, generation) {
-  const st = getState();
-  entry.flushTimer = null;
-  if (entry.inFlight) {
-    entry.dirty = true;
+  st.termFlushTimer = null;
+  const chatId = st.termActiveChatId;
+  const generation = st.generation;
+  if (!chatId || !st.termPendingText) return;
+  const settings = await getSettings();
+  if (!st.running || st.generation !== generation || st.termActiveChatId !== chatId || settings.telegramTerminalEnabled === false || !getAllowedChatIds(settings).has(chatId)) {
+    st.termPendingText = "";
     return;
   }
-  const chunk = entry.pendingText;
-  entry.pendingText = "";
-  entry.dirty = false;
-  if (!chunk) return;
+  const tail = st.terminal.getTail(3300);
+  st.termPendingText = "";
+  const formatted = `<b>Terminal</b>\n<pre>${escapeHtml(tail || "(empty)")}</pre>`;
+  if (formatted === st.termLiveSnapshot) return;
+  st.termLiveSnapshot = formatted;
 
-  const authorized = async () => {
-    const ok = st.terminalChats.get(String(chatId)) === entry &&
-      await isChatAuthorized(chatId, generation, { requireTerminal: true });
-    if (!ok && st.terminalChats.get(String(chatId)) === entry) stopChatTerminal(chatId);
-    return ok;
+  const markup = {
+    inline_keyboard: [[
+      { text: "Ctrl+C", callback_data: "term:ctrlc" },
+      { text: "Reset", callback_data: "term:reset" },
+      { text: "Claude Mode", callback_data: "mode:claude" },
+    ]],
   };
-  if (!await authorized()) return;
 
-  entry.inFlight = true;
-  try {
-    const safeChunk = sanitizeTelegramOutput(chunk, token);
-    const nextSnapshot = sanitizeTelegramOutput((entry.liveSnapshot + safeChunk).slice(-3200), token);
-    entry.liveSnapshot = nextSnapshot;
-    const body = `<b>Terminal</b>\n<pre>${escapeHtml(nextSnapshot)}</pre>`;
-
+  if (st.termLiveMsgId) {
     try {
-      if (entry.liveMsgId) {
-        await editMessageSafe(token, chatId, entry.liveMsgId, body, { authorize: authorized, skipRetryOn429: true });
-      } else {
-        const sent = await sendMessageSafe(token, chatId, body, { authorize: authorized });
-        if (sent?.message_id) entry.liveMsgId = sent.message_id;
-      }
-      entry.lastFlushAt = Date.now();
-      entry.isFirstFlush = false;
-    } catch (err) {
-      if (err?.status === 429 && err?.retryAfter) {
-        const waitMs = Math.min(30, Math.max(1, Number(err.retryAfter) || 1)) * 1000;
-        entry.backoffUntil = Date.now() + waitMs;
-        entry.pendingText = (chunk + entry.pendingText).slice(-3500);
-        entry.dirty = true;
-      } else if (await authorized()) {
-        const sent = await sendMessageSafe(token, chatId, body, { authorize: authorized }).catch(() => null);
-        if (sent?.message_id) entry.liveMsgId = sent.message_id;
-        entry.lastFlushAt = Date.now();
-        entry.isFirstFlush = false;
-      }
-    }
-  } finally {
-    entry.inFlight = false;
-    if ((entry.dirty || entry.pendingText) && st.terminalChats.get(String(chatId)) === entry && st.generation === generation) {
-      scheduleTerminalFlush(token, chatId, entry, generation);
+      await editMessageSafe(token, chatId, st.termLiveMsgId, formatted, { replyMarkup: markup });
+      return;
+    } catch {
+      st.termLiveMsgId = null;
     }
   }
-}
-
-function getChatTerminal(token, chatId, settings, generation) {
-  const st = getState();
-  const key = String(chatId);
-  const workDir = resolveWorkDir(settings);
-  let entry = st.terminalChats.get(key);
-  if (!entry) {
-    const terminal = new PersistentTerminalManager({ workDir });
-    entry = {
-      terminal,
-      unsub: null,
-      flushTimer: null,
-      pendingText: "",
-      liveMsgId: null,
-      liveSnapshot: "",
-      inFlight: false,
-      dirty: false,
-      lastFlushAt: 0,
-      backoffUntil: 0,
-      isFirstFlush: true,
-    };
-    entry.unsub = terminal.onOutput((chunk) => {
-      if (st.terminalChats.get(key) !== entry || st.generation !== generation) return;
-      entry.pendingText += chunk;
-      if (entry.pendingText.length > 3500) {
-        entry.pendingText = entry.pendingText.slice(-3500);
-      }
-      if (entry.inFlight) {
-        entry.dirty = true;
-      } else {
-        scheduleTerminalFlush(token, key, entry, generation);
-      }
-    });
-    st.terminalChats.set(key, entry);
-  } else {
-    entry.terminal.configure({ workDir });
-  }
-  return entry;
-}
-
-function formatStreamPreview(header, rawText, token) {
-  const clean = sanitizeTelegramOutput(rawText, token).trim();
-  if (!clean) return `${header}<i>Claude is thinking...</i>`;
-  const clipped = clean.length > 3100 ? `...\n${clean.slice(-3100)}` : clean;
-  return `${header}<pre>${escapeHtml(clipped)}</pre>\n<i>Streaming...</i>`;
+  const sent = await sendMessageSafe(token, chatId, formatted, { replyMarkup: markup });
+  if (sent?.message_id) st.termLiveMsgId = sent.message_id;
 }
 
 async function handleClaudePrompt(token, chatId, promptText) {
   const st = getState();
   const generation = st.generation;
-  const entryEpoch = getEpoch(st.claudeEpochs, chatId);
   const settings = await getSettings();
   if (settings.telegramClaudeEnabled === false) {
-    await sendMessageSafe(token, chatId, "Claude bridge is disabled in settings.", {
-      authorize: () => isChatAuthorized(chatId, generation),
-    });
+    await sendMessageSafe(token, chatId, "Claude bridge is disabled in settings.");
     return;
   }
 
-  const bridge = getChatClaude(chatId, settings);
-  const authorized = async () => {
-    const ok = st.claudeChats.get(String(chatId)) === bridge &&
-      getEpoch(st.claudeEpochs, chatId) === entryEpoch &&
-      await isChatAuthorized(chatId, generation, { requireClaude: true });
-    if (!ok && st.claudeChats.get(String(chatId)) === bridge) stopChatClaude(chatId);
-    return ok;
-  };
-  if (!await authorized()) return;
-  void sendChatActionSafe(token, chatId, "typing");
-  const placeholder = await sendMessageSafe(token, chatId, "<i>Claude is thinking...</i>", { authorize: authorized });
+  await sendChatActionSafe(token, chatId, "typing");
+  const placeholder = await sendMessageSafe(token, chatId, "<i>Claude is thinking...</i>");
   const msgId = placeholder?.message_id || null;
 
-  let finished = false;
-  let streamTimer = null;
-  let streamInFlight = Promise.resolve();
-  let latestPartial = "";
-  let lastRendered = "";
   let lastEditAt = 0;
+  let latestPreview = "";
+  let editTimer = null;
 
-  const flushProgress = () => {
-    streamTimer = null;
-    if (finished || !msgId) return;
-    const body = formatStreamPreview("<b>Claude</b>\n", latestPartial, token);
-    if (body === lastRendered) return;
-    lastRendered = body;
-    lastEditAt = Date.now();
-    streamInFlight = streamInFlight.then(async () => {
-      if (finished || !await authorized()) return;
-      await editMessageSafe(token, chatId, msgId, body, { authorize: authorized, skipRetryOn429: true }).catch(() => {});
-    });
-  };
-
-  const onProgress = (partial) => {
-    if (finished || !msgId || !partial) return;
-    latestPartial = partial;
-    const elapsed = Date.now() - lastEditAt;
-    if (elapsed >= CLAUDE_STREAM_MS && !streamTimer) {
-      flushProgress();
-    } else if (!streamTimer) {
-      streamTimer = setTimeout(flushProgress, Math.max(80, CLAUDE_STREAM_MS - elapsed));
+  const pushPreview = async (force = false) => {
+    if (!msgId || !latestPreview) return;
+    const now = Date.now();
+    if (!force && now - lastEditAt < CLAUDE_EDIT_MS) {
+      if (!editTimer) {
+        editTimer = setTimeout(() => {
+          editTimer = null;
+          pushPreview(true).catch(() => {});
+        }, CLAUDE_EDIT_MS);
+      }
+      return;
     }
+    lastEditAt = now;
+    const clipped = latestPreview.length > 3600 ? `${latestPreview.slice(0, 3600)}...` : latestPreview;
+    await editMessageSafe(token, chatId, msgId, `<b>Claude</b>\n${escapeHtml(clipped)}`).catch(() => {});
   };
 
   try {
-    if (!await authorized()) return;
-    const result = await bridge.sendPrompt(promptText, onProgress);
-    finished = true;
-    if (streamTimer) {
-      clearTimeout(streamTimer);
-      streamTimer = null;
-    }
-    await streamInFlight;
-
-    const costPart = typeof result.costUsd === "number" ? ` | $${result.costUsd.toFixed(4)}` : "";
-    const secPart = typeof result.durationMs === "number" ? ` | ${(result.durationMs / 1000).toFixed(1)}s` : "";
+    const currentSettings = await getSettings();
+    if (!st.running || st.generation !== generation || currentSettings.telegramClaudeEnabled === false || !getAllowedChatIds(currentSettings).has(chatId)) return;
+    const result = await st.claude.sendPrompt(promptText, (partial) => {
+      latestPreview = partial;
+      pushPreview(false).catch(() => {});
+    });
+    if (editTimer) { clearTimeout(editTimer); editTimer = null; }
+    const costPart = typeof result.costUsd === "number" ? ` • $${result.costUsd.toFixed(4)}` : "";
+    const secPart = typeof result.durationMs === "number" ? ` • ${(result.durationMs / 1000).toFixed(1)}s` : "";
     const header = `<b>Claude</b><code>${escapeHtml(costPart + secPart)}</code>\n`;
-    const body = escapeHtml(sanitizeTelegramOutput(result.text, token));
+    const body = escapeHtml(result.text);
 
-    if (!await authorized()) return;
     if (msgId && (header.length + body.length) <= 3850) {
-      await editMessageSafe(token, chatId, msgId, header + body, { authorize: authorized });
+      await editMessageSafe(token, chatId, msgId, header + body);
     } else {
       if (msgId) {
-        await editMessageSafe(token, chatId, msgId, `${header}<i>Streaming long output below...</i>`, { authorize: authorized }).catch(() => {});
+        await editMessageSafe(token, chatId, msgId, `${header}<i>Streaming long output below...</i>`).catch(() => {});
       }
-      if (await authorized()) await sendMessageSafe(token, chatId, header + body, { authorize: authorized });
+      await sendMessageSafe(token, chatId, header + body);
     }
   } catch (err) {
-    finished = true;
-    if (streamTimer) {
-      clearTimeout(streamTimer);
-      streamTimer = null;
-    }
-    await streamInFlight;
-    if (!await authorized()) return;
-    const errText = `<b>Claude Error</b>\n<pre>${escapeHtml(sanitizeTelegramOutput(err?.message || "Claude request failed", token))}</pre>`;
+    if (editTimer) { clearTimeout(editTimer); editTimer = null; }
+    const errText = `<b>Claude Error:</b>\n<pre>${escapeHtml(redactSecretText(err?.message || "Unknown error"))}</pre>`;
     if (msgId) {
-      await editMessageSafe(token, chatId, msgId, errText, { authorize: authorized }).catch(async () => {
-        if (await authorized()) await sendMessageSafe(token, chatId, errText, { authorize: authorized });
-      });
+      await editMessageSafe(token, chatId, msgId, errText).catch(() => sendMessageSafe(token, chatId, errText));
     } else {
-      await sendMessageSafe(token, chatId, errText, { authorize: authorized });
+      await sendMessageSafe(token, chatId, errText);
     }
   }
 }
 
-async function handleTerminalInput(token, chatId, input, generation) {
+export async function handleTerminalInput(token, chatId, input, settings) {
   const st = getState();
-  const entryEpoch = getEpoch(st.termEpochs, chatId);
-  const settings = await getSettings();
+  const generation = st.generation;
   if (settings.telegramTerminalEnabled === false) {
-    await sendMessageSafe(token, chatId, "Terminal is disabled in settings.", {
-      authorize: () => isChatAuthorized(chatId, generation),
-    });
+    await sendMessageSafe(token, chatId, "Terminal is disabled in settings.");
     return;
   }
-  const entry = getChatTerminal(token, chatId, settings, generation);
-  const authorized = async () => {
-    const ok = st.terminalChats.get(String(chatId)) === entry &&
-      getEpoch(st.termEpochs, chatId) === entryEpoch &&
-      await isChatAuthorized(chatId, generation, { requireTerminal: true });
-    if (!ok && st.terminalChats.get(String(chatId)) === entry) stopChatTerminal(chatId);
-    return ok;
-  };
-  if (!await authorized()) return;
-  entry.liveMsgId = null;
-  entry.liveSnapshot = "";
-  entry.isFirstFlush = true;
-  const safeInput = sanitizeTelegramOutput(input, token);
-  const sent = await sendMessageSafe(token, chatId, `<b>Terminal</b>\n<pre>$ ${escapeHtml(safeInput)}\n...</pre>`, {
-    authorize: authorized,
-  });
-  if (!await authorized()) return;
-  if (sent?.message_id) entry.liveMsgId = sent.message_id;
-  try {
-    entry.terminal.writeLine(input);
-  } catch (err) {
-    if (await authorized()) {
-      await sendMessageSafe(
-        token,
-        chatId,
-        `<b>Terminal Error</b>\n<pre>${escapeHtml(sanitizeTelegramOutput(err?.message || "Terminal write failed", token))}</pre>`,
-        { authorize: authorized }
-      ).catch(() => {});
-    }
+  if (st.termOwnerChatId && st.termOwnerChatId !== chatId) {
+    await sendMessageSafe(token, chatId, "Terminal is owned by another chat. Stop the bot before changing owners.");
+    return;
   }
+  st.termOwnerChatId = chatId;
+  ensureTerminalListener(token);
+  st.termActiveChatId = chatId;
+  st.termLiveMsgId = null;
+  st.termLiveSnapshot = "";
+  const sent = await sendMessageSafe(token, chatId, `<b>Terminal</b>\n<pre>$ ${escapeHtml(input)}\n...</pre>`);
+  const currentSettings = await getSettings();
+  if (!st.running || st.generation !== generation || currentSettings.telegramTerminalEnabled === false || !getAllowedChatIds(currentSettings).has(chatId)) return;
+  if (sent?.message_id) st.termLiveMsgId = sent.message_id;
+  st.terminal.writeLine(input);
 }
 
 async function handlePairCommand(token, chatId, codeArg) {
   const st = getState();
+  const generation = st.generation;
   const pairing = getActivePairingCode();
   if (!pairing) {
     await sendMessageSafe(token, chatId, "No active pairing code. Generate one in the 9Router dashboard.");
     return;
   }
-  const candidate = String(codeArg || "").trim().toUpperCase();
-  if (!candidate || !timingSafeMatch(candidate, pairing.code)) {
+  if (!timingSafeMatch(codeArg.trim().toUpperCase(), pairing.code)) {
     pairing.attempts = (pairing.attempts || 0) + 1;
     if (pairing.attempts >= PAIR_MAX_ATTEMPTS) st.pairing = null;
     await sendMessageSafe(token, chatId, "Invalid pairing code.");
     return;
   }
-
   st.pairing = null;
   const added = await withTelegramSettingsLock(async () => {
     const settings = await getSettings();
+    if (!st.running || st.generation !== generation) return false;
     const nextIds = normalizeChatIdList([...(settings.telegramAllowedChatIds || []), String(chatId)]);
     await updateSettings({ telegramAllowedChatIds: nextIds });
     return true;
   });
-
-  if (added) {
-    await sendMessageSafe(
-      token,
-      chatId,
-      `Paired successfully. Chat ID <code>${escapeHtml(chatId)}</code> is now authorized.`,
-      { replyMarkup: buildMainMenuMarkup("menu") }
-    );
-  }
+  if (!added) return;
+  await sendMessageSafe(
+    token,
+    chatId,
+    `Paired successfully. Chat ID <code>${escapeHtml(String(chatId))}</code> is now authorized.`,
+    { replyMarkup: buildMainMenuMarkup("menu") }
+  );
 }
 
-async function formatSystemStatus(chatId, settings) {
+async function formatSystemStatus() {
   const st = getState();
-  const existingClaude = st.claudeChats.get(String(chatId));
-  const claude = existingClaude
-    ? existingClaude.getStatus()
-    : {
-        running: false,
-        pid: null,
-        busy: false,
-        turnCount: 0,
-        workDir: resolveWorkDir(settings),
-        permissionMode: settings?.telegramClaudePermissionMode || "acceptEdits",
-      };
-  const termEntry = st.terminalChats.get(String(chatId));
-  const terminal = termEntry
-    ? termEntry.terminal.getStatus()
-    : { running: false, pid: null, mode: "pty", workDir: resolveWorkDir(settings) };
+  const claude = st.claude.getStatus();
+  const term = st.terminal.getStatus();
   return [
-    "<b>System Status</b>",
+    `<b>System Status</b>`,
     `Bot: @${escapeHtml(st.botInfo?.username || "unknown")} (running since ${escapeHtml(st.startedAt || "-")})`,
     `Claude: ${claude.running ? `🟢 PID ${claude.pid}` : "⚪ stopped (auto-starts on prompt)"} | Busy: ${claude.busy ? "yes" : "no"} | Turns: ${claude.turnCount}`,
     `Claude CWD: <code>${escapeHtml(claude.workDir)}</code> | Mode: <code>${escapeHtml(claude.permissionMode)}</code>`,
-    `Terminal: ${terminal.running ? `🟢 PID ${terminal.pid} (${escapeHtml(terminal.mode)})` : "⚪ stopped (auto-starts on cmd)"}`,
-    `Terminal CWD: <code>${escapeHtml(terminal.workDir)}</code>`,
+    `Terminal: ${term.running ? `🟢 PID ${term.pid} (${term.mode})` : "⚪ stopped (auto-starts on input)"} | CWD: <code>${escapeHtml(term.workDir)}</code>`,
   ].join("\n");
 }
 
-async function handleAuthorizedText(token, chatId, text, settings, generation, options = {}) {
+async function handleAuthorizedText(token, chatId, text, settings) {
   const st = getState();
   const trimmed = String(text || "").trim();
-  if (!trimmed || st.generation !== generation) return;
+  if (!trimmed) return;
 
-  const authorize = () => isChatAuthorized(chatId, generation);
-  const mode = options.capturedMode || st.chatModes.get(chatId) || "menu";
+  const mode = st.chatModes.get(chatId) || "menu";
 
   if (!trimmed.startsWith("/")) {
     if (mode === "claude") {
@@ -625,10 +346,10 @@ async function handleAuthorizedText(token, chatId, text, settings, generation, o
       return;
     }
     if (mode === "terminal") {
-      await handleTerminalInput(token, chatId, trimmed, generation);
+      await handleTerminalInput(token, chatId, trimmed, settings);
       return;
     }
-    await sendMessageSafe(token, chatId, buildHelpText(mode), { replyMarkup: buildMainMenuMarkup(mode), authorize });
+    await sendMessageSafe(token, chatId, buildHelpText(mode), { replyMarkup: buildMainMenuMarkup(mode) });
     return;
   }
 
@@ -637,41 +358,35 @@ async function handleAuthorizedText(token, chatId, text, settings, generation, o
   const cmd = rawCmd.split("@")[0];
   const arg = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
 
+  if (["/term", "/sh", "/ctrlc", "/ctrld", "/term_reset"].includes(cmd) && st.termOwnerChatId && st.termOwnerChatId !== chatId) {
+    await sendMessageSafe(token, chatId, "Terminal is owned by another chat.");
+    return;
+  }
+
   switch (cmd) {
     case "/start":
     case "/help":
     case "/menu":
       st.chatModes.set(chatId, "menu");
-      await sendMessageSafe(token, chatId, buildHelpText("menu"), { replyMarkup: buildMainMenuMarkup("menu"), authorize });
+      await sendMessageSafe(token, chatId, buildHelpText("menu"), { replyMarkup: buildMainMenuMarkup("menu") });
       break;
 
     case "/usage": {
       const report = await formatUsageOverview(arg || "today");
-      await sendMessageSafe(token, chatId, report.text, { replyMarkup: report.replyMarkup, authorize });
+      await sendMessageSafe(token, chatId, report.text, { replyMarkup: report.replyMarkup });
       break;
     }
 
     case "/details": {
       const report = await formatUsageDetails(arg || "7d");
-      await sendMessageSafe(token, chatId, report.text, { replyMarkup: report.replyMarkup, authorize });
+      await sendMessageSafe(token, chatId, report.text, { replyMarkup: report.replyMarkup });
       break;
     }
 
     case "/quota": {
-      const providerFilter = arg || "all";
-      const warm = await hasFreshQuotaSlice(providerFilter, 1);
-      let placeholderId = null;
-      if (!warm) {
-        void sendChatActionSafe(token, chatId, "typing");
-        const sent = await sendMessageSafe(token, chatId, "<i>Fetching quota...</i>", { authorize });
-        placeholderId = sent?.message_id || null;
-      }
-      const report = await formatQuotaReport({ providerFilter, page: 1 });
-      if (placeholderId && report.text.length <= 3850) {
-        await editMessageSafe(token, chatId, placeholderId, report.text, { replyMarkup: report.replyMarkup, authorize });
-      } else {
-        await sendMessageSafe(token, chatId, report.text, { replyMarkup: report.replyMarkup, authorize });
-      }
+      await sendChatActionSafe(token, chatId, "typing");
+      const report = await formatQuotaReport({ providerFilter: arg || "all", page: 1 });
+      await sendMessageSafe(token, chatId, report.text, { replyMarkup: report.replyMarkup });
       break;
     }
 
@@ -679,11 +394,11 @@ async function handleAuthorizedText(token, chatId, text, settings, generation, o
     case "/req": {
       if (arg && !/^\d+$/.test(arg)) {
         const detail = await formatRequestById(arg);
-        await sendMessageSafe(token, chatId, detail.text, { replyMarkup: detail.replyMarkup, authorize });
+        await sendMessageSafe(token, chatId, detail.text, { replyMarkup: detail.replyMarkup });
       } else {
         const page = arg ? parseInt(arg, 10) : 1;
         const report = await formatRequestLogs({ page });
-        await sendMessageSafe(token, chatId, report.text, { replyMarkup: report.replyMarkup, authorize });
+        await sendMessageSafe(token, chatId, report.text, { replyMarkup: report.replyMarkup });
       }
       break;
     }
@@ -692,179 +407,114 @@ async function handleAuthorizedText(token, chatId, text, settings, generation, o
       const count = Math.min(30, Math.max(1, parseInt(arg, 10) || 15));
       const logs = await getRecentLogs(count);
       const body = logs.length
-        ? `<b>Recent Logs (${logs.length})</b>\n<pre>${escapeHtml(sanitizeTelegramOutput(logs.join("\n"), token))}</pre>`
+        ? `<b>Recent Logs (${logs.length})</b>\n<pre>${escapeHtml(logs.join("\n"))}</pre>`
         : "No recent logs.";
-      await sendMessageSafe(token, chatId, body, { authorize });
+      await sendMessageSafe(token, chatId, body);
       break;
     }
 
     case "/status":
     case "/claude_status":
-    case "/term_status": {
-      const statusHtml = await formatSystemStatus(chatId, settings);
-      await sendMessageSafe(token, chatId, statusHtml, { replyMarkup: buildMainMenuMarkup(mode), authorize });
+    case "/term_status":
+      await sendMessageSafe(token, chatId, await formatSystemStatus(), { replyMarkup: buildMainMenuMarkup(mode) });
       break;
-    }
 
-    case "/claude": {
-      const current = await getSettings();
-      if (st.generation !== generation || !getAllowedChatIds(current).has(chatId)) return;
-      if (current.telegramClaudeEnabled === false) {
-        await sendMessageSafe(token, chatId, "Claude bridge is disabled in settings.", { authorize });
-        return;
-      }
+    case "/claude":
       st.chatModes.set(chatId, "claude");
       if (arg) {
         await handleClaudePrompt(token, chatId, arg);
       } else {
-        const bridge = getChatClaude(chatId, current);
-        if (!bridge.isRunning()) bridge.start({ resume: !!bridge.sessionId });
+        if (settings.telegramClaudeEnabled !== false && !st.claude.isRunning()) {
+          st.claude.start({ resume: !!st.claude.sessionId });
+        }
         await sendMessageSafe(
           token,
           chatId,
-          "Switched to <b>Claude Mode</b>. Every message you send now goes directly to your persistent Claude session.",
-          { replyMarkup: buildMainMenuMarkup("claude"), authorize }
+          "Switched to <b>Claude Mode</b>. Every message you send now goes directly to the persistent Claude session.",
+          { replyMarkup: buildMainMenuMarkup("claude") }
         );
       }
       break;
-    }
 
     case "/c":
       if (!arg) {
-        await sendMessageSafe(token, chatId, "Usage: <code>/c &lt;prompt&gt;</code>", { authorize });
+        await sendMessageSafe(token, chatId, "Usage: <code>/c &lt;prompt&gt;</code>");
       } else {
         await handleClaudePrompt(token, chatId, arg);
       }
       break;
 
     case "/claude_stop": {
-      const current = await getSettings();
-      if (st.generation !== generation || !getAllowedChatIds(current).has(chatId)) return;
-      if (current.telegramClaudeEnabled === false) {
-        await sendMessageSafe(token, chatId, "Claude bridge is disabled in settings.", { authorize });
-        return;
-      }
-      bumpEpoch(st.claudeEpochs, chatId);
-      const interrupted = st.claudeChats.get(chatId)?.interrupt() || false;
-      await sendMessageSafe(token, chatId, interrupted ? "Sent interrupt to Claude." : "Claude is not currently running a turn.", { authorize });
+      const interrupted = st.claude.interrupt();
+      await sendMessageSafe(token, chatId, interrupted ? "Sent interrupt to Claude." : "Claude is not currently running a turn.");
       break;
     }
 
-    case "/claude_kill": {
-      const current = await getSettings();
-      if (st.generation !== generation || !getAllowedChatIds(current).has(chatId)) return;
-      const hadClaude = st.claudeChats.has(chatId);
-      stopChatClaude(chatId);
-      if (st.chatModes.get(chatId) === "claude") st.chatModes.set(chatId, "menu");
-      await sendMessageSafe(token, chatId, hadClaude ? "Stopped Claude CLI session." : "Claude CLI is not running.", { authorize });
-      break;
-    }
-
-    case "/claude_reset": {
-      const current = await getSettings();
-      if (st.generation !== generation || !getAllowedChatIds(current).has(chatId)) return;
-      if (current.telegramClaudeEnabled === false) {
-        await sendMessageSafe(token, chatId, "Claude bridge is disabled in settings.", { authorize });
-        return;
+    case "/claude_reset":
+      if (settings.telegramClaudeEnabled === false) {
+        await sendMessageSafe(token, chatId, "Claude bridge is disabled in settings.");
+        break;
       }
-      bumpEpoch(st.claudeEpochs, chatId);
-      getChatClaude(chatId, current).restart({ resume: false });
-      await sendMessageSafe(token, chatId, "Claude session reset and restarted fresh.", { authorize });
+      st.claude.restart({ resume: false });
+      await sendMessageSafe(token, chatId, "Claude session reset and restarted fresh.");
       break;
-    }
 
-    case "/term": {
-      const current = await getSettings();
-      if (st.generation !== generation || !getAllowedChatIds(current).has(chatId)) return;
-      if (current.telegramTerminalEnabled === false) {
-        await sendMessageSafe(token, chatId, "Terminal is disabled in settings.", { authorize });
-        return;
-      }
+    case "/term":
       st.chatModes.set(chatId, "terminal");
-      const entry = getChatTerminal(token, chatId, current, generation);
-      if (!entry.terminal.isRunning()) entry.terminal.start();
+      if (settings.telegramTerminalEnabled !== false && !st.terminal.isRunning()) {
+        ensureTerminalListener(token);
+        st.terminal.start();
+      }
       if (arg) {
-        await handleTerminalInput(token, chatId, arg, generation);
+        await handleTerminalInput(token, chatId, arg, settings);
       } else {
         await sendMessageSafe(
           token,
           chatId,
-          `Switched to <b>Terminal Mode</b> (<code>${escapeHtml(entry.terminal.workDir)}</code>). Every message you type is sent to your shell stdin.`,
-          { replyMarkup: buildMainMenuMarkup("terminal"), authorize }
+          `Switched to <b>Terminal Mode</b> (${escapeHtml(st.terminal.workDir)}). Every message you type is sent to the shell stdin.`,
+          { replyMarkup: buildMainMenuMarkup("terminal") }
         );
       }
       break;
-    }
 
     case "/sh":
       if (!arg) {
-        await sendMessageSafe(token, chatId, "Usage: <code>/sh &lt;command&gt;</code>", { authorize });
+        await sendMessageSafe(token, chatId, "Usage: <code>/sh &lt;command&gt;</code>");
       } else {
-        await handleTerminalInput(token, chatId, arg, generation);
+        await handleTerminalInput(token, chatId, arg, settings);
       }
       break;
 
-    case "/ctrlc": {
-      const current = await getSettings();
-      if (st.generation !== generation || !getAllowedChatIds(current).has(chatId)) return;
-      if (current.telegramTerminalEnabled === false) {
-        await sendMessageSafe(token, chatId, "Terminal is disabled in settings.", { authorize });
-        return;
-      }
-      bumpEpoch(st.termEpochs, chatId);
-      const entry = st.terminalChats.get(chatId);
-      await sendMessageSafe(token, chatId, entry?.terminal?.sendCtrlC() ? "Sent Ctrl+C to terminal." : "Terminal is not running.", { authorize });
+    case "/ctrlc":
+      if (!st.termOwnerChatId) break;
+      st.termActiveChatId = chatId;
+      await sendMessageSafe(token, chatId, st.terminal.sendCtrlC() ? "Sent Ctrl+C to terminal." : "Terminal is not running.");
       break;
-    }
 
-    case "/ctrld": {
-      const current = await getSettings();
-      if (st.generation !== generation || !getAllowedChatIds(current).has(chatId)) return;
-      if (current.telegramTerminalEnabled === false) {
-        await sendMessageSafe(token, chatId, "Terminal is disabled in settings.", { authorize });
-        return;
-      }
-      const entry = st.terminalChats.get(chatId);
-      await sendMessageSafe(token, chatId, entry?.terminal?.sendCtrlD() ? "Sent Ctrl+D to terminal." : "Terminal is not running.", { authorize });
+    case "/ctrld":
+      if (!st.termOwnerChatId) break;
+      st.termActiveChatId = chatId;
+      await sendMessageSafe(token, chatId, st.terminal.sendCtrlD() ? "Sent Ctrl+D to terminal." : "Terminal is not running.");
       break;
-    }
 
-    case "/term_stop": {
-      const current = await getSettings();
-      if (st.generation !== generation || !getAllowedChatIds(current).has(chatId)) return;
-      const hadTerm = st.terminalChats.has(chatId);
-      stopChatTerminal(chatId);
-      if (st.chatModes.get(chatId) === "terminal") st.chatModes.set(chatId, "menu");
-      await sendMessageSafe(token, chatId, hadTerm ? "Stopped terminal session." : "Terminal is not running.", { authorize });
-      break;
-    }
-
-    case "/term_reset": {
-      const current = await getSettings();
-      if (st.generation !== generation || !getAllowedChatIds(current).has(chatId)) return;
-      if (current.telegramTerminalEnabled === false) {
-        await sendMessageSafe(token, chatId, "Terminal is disabled in settings.", { authorize });
-        return;
+    case "/term_reset":
+      if (settings.telegramTerminalEnabled === false) {
+        await sendMessageSafe(token, chatId, "Terminal is disabled in settings.");
+        break;
       }
-      stopChatTerminal(chatId);
-      const entry = getChatTerminal(token, chatId, current, generation);
-      entry.terminal.start();
-      await sendMessageSafe(token, chatId, "Terminal restarted.", { authorize });
+      st.termLiveMsgId = null;
+      st.termLiveSnapshot = "";
+      st.terminal.restart();
+      await sendMessageSafe(token, chatId, "Terminal restarted.");
       break;
-    }
 
     default:
-      await sendMessageSafe(token, chatId, `Unknown command: <code>${escapeHtml(cmd)}</code>\nSend /help for commands.`, { authorize });
+      await sendMessageSafe(token, chatId, `Unknown command: <code>${escapeHtml(cmd)}</code>\nSend /help for commands.`);
   }
 }
 
-async function handleCallbackQuery(token, query, settings, generation) {
+async function handleCallbackQuery(token, query, settings) {
   const st = getState();
-  if (st.generation !== generation || st.maintenance) return;
-  if (!query.message || query.message.date === 0) {
-    await answerCallbackSafe(token, query.id, "Message expired");
-    return;
-  }
   const chatId = String(query.message?.chat?.id || "");
   const messageId = query.message?.message_id;
   const data = String(query.data || "");
@@ -875,79 +525,33 @@ async function handleCallbackQuery(token, query, settings, generation) {
     return;
   }
 
-  const authorize = () => isChatAuthorized(chatId, generation);
-  void answerCallbackSafe(token, query.id);
-
-  const msgKey = `${chatId}:${messageId}`;
-  const seq = (st.callbackSeqs.get(msgKey) || 0) + 1;
-  if (st.callbackSeqs.has(msgKey)) st.callbackSeqs.delete(msgKey);
-  while (st.callbackSeqs.size >= MAX_CALLBACK_SEQ_ENTRIES) {
-    const oldestKey = st.callbackSeqs.keys().next().value;
-    if (oldestKey === undefined) break;
-    st.callbackSeqs.delete(oldestKey);
-  }
-  st.callbackSeqs.set(msgKey, seq);
-
-  const editCallbackMessage = (text, replyMarkup) => {
-    if (st.callbackSeqs.get(msgKey) !== seq) return Promise.resolve();
-    const prev = st.callbackEditQueues.get(msgKey) || Promise.resolve();
-    const next = prev
-      .then(async () => {
-        if (st.callbackSeqs.get(msgKey) !== seq || st.generation !== generation) return;
-        if (text.length > 3850) {
-          await sendMessageSafe(token, chatId, text, { replyMarkup, authorize });
-        } else {
-          await editMessageSafe(token, chatId, messageId, text, { replyMarkup, authorize });
-        }
-      })
-      .finally(() => {
-        if (st.callbackEditQueues.get(msgKey) === next) st.callbackEditQueues.delete(msgKey);
-      });
-    st.callbackEditQueues.set(msgKey, next);
-    return next;
-  };
-
-  if (data === "menu:main") {
-    const mode = st.chatModes.get(chatId) || "menu";
-    await editCallbackMessage(buildHelpText(mode), buildMainMenuMarkup(mode));
-    return;
-  }
+  await answerCallbackSafe(token, query.id);
 
   if (data.startsWith("usage:")) {
     const period = data.split(":")[1] || "today";
     const report = await formatUsageOverview(period);
-    await editCallbackMessage(report.text, report.replyMarkup);
+    await editMessageSafe(token, chatId, messageId, report.text, { replyMarkup: report.replyMarkup });
     return;
   }
 
   if (data.startsWith("details:")) {
     const period = data.split(":")[1] || "7d";
     const report = await formatUsageDetails(period);
-    await editCallbackMessage(report.text, report.replyMarkup);
+    await editMessageSafe(token, chatId, messageId, report.text, { replyMarkup: report.replyMarkup });
     return;
   }
 
   if (data.startsWith("req:")) {
     const page = parseInt(data.split(":")[1], 10) || 1;
     const report = await formatRequestLogs({ page });
-    await editCallbackMessage(report.text, report.replyMarkup);
+    await editMessageSafe(token, chatId, messageId, report.text, { replyMarkup: report.replyMarkup });
     return;
   }
 
   if (data.startsWith("reqid:")) {
     const idPrefix = data.slice("reqid:".length);
     const detail = await formatRequestById(idPrefix);
-    await editCallbackMessage(detail.text, detail.replyMarkup);
-    return;
-  }
-
-  if (data.startsWith("logs:")) {
-    const count = Math.min(30, Math.max(1, parseInt(data.split(":")[1], 10) || 15));
-    const logs = await getRecentLogs(count);
-    const body = logs.length
-      ? `<b>Recent Logs (${logs.length})</b>\n<pre>${escapeHtml(sanitizeTelegramOutput(logs.join("\n"), token))}</pre>`
-      : "No recent logs.";
-    await editCallbackMessage(body, { inline_keyboard: [[{ text: "Refresh", callback_data: `logs:${count}` }, { text: "Menu", callback_data: "menu:main" }]] });
+    await editMessageSafe(token, chatId, messageId, detail.text, { replyMarkup: detail.replyMarkup });
     return;
   }
 
@@ -956,129 +560,81 @@ async function handleCallbackQuery(token, query, settings, generation) {
     const provider = parts[1] || "all";
     const page = parseInt(parts[2], 10) || 1;
     const force = parts[3] === "force";
-    const warm = !force && await hasFreshQuotaSlice(provider, page);
-    if (!warm) {
-      void editCallbackMessage("<i>Fetching quota...</i>");
-    }
     const report = await formatQuotaReport({ providerFilter: provider, page, force });
-    await editCallbackMessage(report.text, report.replyMarkup);
+    await editMessageSafe(token, chatId, messageId, report.text, { replyMarkup: report.replyMarkup });
     return;
   }
 
   if (data === "sys:status") {
     const mode = st.chatModes.get(chatId) || "menu";
-    const statusHtml = await formatSystemStatus(chatId, settings);
-    await editCallbackMessage(statusHtml, buildMainMenuMarkup(mode));
-    return;
-  }
-
-  if (data === "claude:stop") {
-    const current = await getSettings();
-    if (st.generation !== generation || current.telegramClaudeEnabled === false || !getAllowedChatIds(current).has(chatId)) return;
-    bumpEpoch(st.claudeEpochs, chatId);
-    const interrupted = st.claudeChats.get(chatId)?.interrupt() || false;
-    await sendMessageSafe(token, chatId, interrupted ? "Sent interrupt to Claude." : "Claude is not currently running a turn.", { authorize });
-    return;
-  }
-
-  if (data === "claude:kill") {
-    const current = await getSettings();
-    if (st.generation !== generation || !getAllowedChatIds(current).has(chatId)) return;
-    const hadClaude = st.claudeChats.has(chatId);
-    stopChatClaude(chatId);
-    if (st.chatModes.get(chatId) === "claude") st.chatModes.set(chatId, "menu");
-    await sendMessageSafe(token, chatId, hadClaude ? "Stopped Claude CLI session." : "Claude CLI is not running.", { authorize });
+    await editMessageSafe(token, chatId, messageId, await formatSystemStatus(), { replyMarkup: buildMainMenuMarkup(mode) });
     return;
   }
 
   if (data === "mode:claude") {
-    const current = await getSettings();
-    if (st.generation !== generation || !getAllowedChatIds(current).has(chatId)) return;
-    if (current.telegramClaudeEnabled === false) {
-      await sendMessageSafe(token, chatId, "Claude bridge is disabled in settings.", { authorize });
-      return;
-    }
     st.chatModes.set(chatId, "claude");
-    const bridge = getChatClaude(chatId, current);
-    if (!bridge.isRunning()) bridge.start({ resume: !!bridge.sessionId });
+    if (settings.telegramClaudeEnabled !== false && !st.claude.isRunning()) {
+      st.claude.start({ resume: !!st.claude.sessionId });
+    }
     await sendMessageSafe(
       token,
       chatId,
-      "<b>Claude Mode ON</b> — send any message to talk to your always-open Claude session.",
-      { replyMarkup: buildMainMenuMarkup("claude"), authorize }
+      "<b>Claude Mode ON</b> — send any message to talk to the always-open Claude session.",
+      { replyMarkup: buildMainMenuMarkup("claude") }
     );
     return;
   }
 
   if (data === "mode:terminal") {
-    const current = await getSettings();
-    if (st.generation !== generation || !getAllowedChatIds(current).has(chatId)) return;
-    if (current.telegramTerminalEnabled === false) {
-      await sendMessageSafe(token, chatId, "Terminal is disabled in settings.", { authorize });
-      return;
-    }
+    if (st.termOwnerChatId && st.termOwnerChatId !== chatId) return;
     st.chatModes.set(chatId, "terminal");
-    const entry = getChatTerminal(token, chatId, current, generation);
-    if (!entry.terminal.isRunning()) entry.terminal.start();
+    if (settings.telegramTerminalEnabled !== false && !st.terminal.isRunning()) {
+      ensureTerminalListener(token);
+      st.terminal.start();
+    }
     await sendMessageSafe(
       token,
       chatId,
-      `<b>Terminal Mode ON</b> (<code>${escapeHtml(entry.terminal.workDir)}</code>) — type commands or interactive input.`,
-      { replyMarkup: buildMainMenuMarkup("terminal"), authorize }
+      `<b>Terminal Mode ON</b> (${escapeHtml(st.terminal.workDir)}) — type commands or interactive input.`,
+      { replyMarkup: buildMainMenuMarkup("terminal") }
     );
     return;
   }
 
-  if (data === "term:ctrlc") {
-    const current = await getSettings();
-    if (st.generation !== generation || current.telegramTerminalEnabled === false || !getAllowedChatIds(current).has(chatId)) return;
-    bumpEpoch(st.termEpochs, chatId);
-    st.terminalChats.get(chatId)?.terminal?.sendCtrlC();
-    return;
-  }
+  if (data.startsWith("term:") && st.termOwnerChatId && st.termOwnerChatId !== chatId) return;
 
-  if (data === "term:stop") {
-    const current = await getSettings();
-    if (st.generation !== generation || !getAllowedChatIds(current).has(chatId)) return;
-    const hadTerm = st.terminalChats.has(chatId);
-    stopChatTerminal(chatId);
-    if (st.chatModes.get(chatId) === "terminal") st.chatModes.set(chatId, "menu");
-    await sendMessageSafe(token, chatId, hadTerm ? "Stopped terminal session." : "Terminal is not running.", { authorize });
+  if (data === "term:ctrlc") {
+    if (!st.termOwnerChatId) return;
+    st.termActiveChatId = chatId;
+    st.terminal.sendCtrlC();
     return;
   }
 
   if (data === "term:reset") {
-    const current = await getSettings();
-    if (st.generation !== generation || current.telegramTerminalEnabled === false || !getAllowedChatIds(current).has(chatId)) return;
-    stopChatTerminal(chatId);
-    const entry = getChatTerminal(token, chatId, current, generation);
-    entry.terminal.start();
-    await sendMessageSafe(token, chatId, "Terminal restarted.", { authorize });
+    if (settings.telegramTerminalEnabled === false) return;
+    st.termLiveMsgId = null;
+    st.termLiveSnapshot = "";
+    st.terminal.restart();
+    await sendMessageSafe(token, chatId, "Terminal restarted.");
   }
 }
 
-export async function processUpdate(token, update, expectedGeneration = null, options = {}) {
-  const st = getState();
-  if (st.maintenance) return;
-  const generation = expectedGeneration ?? st.generation;
+async function processUpdate(token, update) {
   const settings = await getSettings();
-  if (st.generation !== generation || st.maintenance) return;
   if (update.callback_query) {
-    await handleCallbackQuery(token, update.callback_query, settings, generation);
+    await handleCallbackQuery(token, update.callback_query, settings);
     return;
   }
 
   const msg = update.message;
-  if (!msg || typeof msg.text !== "string" || !isPrivateSender(msg.chat, msg.from)) return;
-  if (typeof msg.date === "number" && st.startedAtMs && (msg.date * 1000) < (st.startedAtMs - 60000)) return;
+  if (!msg || typeof msg.text !== "string") return;
 
   const chatId = String(msg.chat?.id || "");
-  if (!chatId) return;
+  if (!isPrivateSender(msg.chat, msg.from)) return;
 
   const text = msg.text.trim();
-  if (/^\/pair(?:@\S+)?(?:\s|$)/i.test(text)) {
-    const spaceIdx = text.search(/\s/);
-    const codeArg = spaceIdx === -1 ? "" : text.slice(spaceIdx + 1).trim();
+  if (text.toLowerCase().startsWith("/pair")) {
+    const codeArg = text.slice(5).trim();
     await handlePairCommand(token, chatId, codeArg);
     return;
   }
@@ -1088,53 +644,12 @@ export async function processUpdate(token, update, expectedGeneration = null, op
     await sendMessageSafe(
       token,
       chatId,
-      `Unauthorized chat (<code>${escapeHtml(chatId)}</code>). Add it in the dashboard or send <code>/pair &lt;code&gt;</code>.`
+      "Unauthorized chat. Generate a pairing code in the 9Router dashboard and send <code>/pair &lt;CODE&gt;</code>."
     );
     return;
   }
 
-  await handleAuthorizedText(token, chatId, text, settings, generation, options);
-}
-
-function classifyUpdateRoute(update) {
-  const st = getState();
-  const cbData = update.callback_query?.data;
-  if (cbData) {
-    const chatId = String(update.callback_query?.message?.chat?.id || "global");
-    if (cbData === "mode:claude") return { chatId, lane: "claude", capturedMode: "claude" };
-    if (cbData === "mode:terminal" || cbData === "term:reset") return { chatId, lane: "terminal", capturedMode: "terminal" };
-    return { chatId, lane: "fast", capturedMode: st.chatModes.get(chatId) || "menu" };
-  }
-  const chatId = String(update.message?.chat?.id || "global");
-  const capturedMode = st.chatModes.get(chatId) || "menu";
-  const text = typeof update.message?.text === "string" ? update.message.text.trim() : "";
-  if (!text.startsWith("/")) {
-    if (capturedMode === "claude") return { chatId, lane: "claude", capturedMode };
-    if (capturedMode === "terminal") return { chatId, lane: "terminal", capturedMode };
-    return { chatId, lane: "fast", capturedMode };
-  }
-  const spaceIdx = text.search(/\s/);
-  const cmd = (spaceIdx === -1 ? text : text.slice(0, spaceIdx)).toLowerCase().split("@")[0];
-  if (cmd === "/pair") return { chatId, lane: "pair", capturedMode };
-  if (cmd === "/claude" || cmd === "/c" || cmd === "/claude_reset") return { chatId, lane: "claude", capturedMode };
-  if (cmd === "/term" || cmd === "/sh" || cmd === "/term_reset") return { chatId, lane: "terminal", capturedMode };
-  return { chatId, lane: "fast", capturedMode };
-}
-
-function enqueueChatLane(chatId, lane, task) {
-  const st = getState();
-  const key = `${String(chatId || "global")}:${lane}`;
-  if (lane === "fast") {
-    const pairPending = st.chatLanes.get(`${String(chatId || "global")}:pair`);
-    if (pairPending) return pairPending.then(task, task);
-    return Promise.resolve().then(task);
-  }
-  const prev = st.chatLanes.get(key) || Promise.resolve();
-  const next = prev.then(task, task).finally(() => {
-    if (st.chatLanes.get(key) === next) st.chatLanes.delete(key);
-  });
-  st.chatLanes.set(key, next);
-  return next;
+  await handleAuthorizedText(token, chatId, text, settings);
 }
 
 async function pollLoop(token, generation) {
@@ -1162,16 +677,13 @@ async function pollLoop(token, generation) {
         if (typeof update.update_id === "number") {
           st.offset = Math.max(st.offset, update.update_id + 1);
         }
-        const { chatId, lane, capturedMode } = classifyUpdateRoute(update);
-        enqueueChatLane(chatId, lane, () => processUpdate(token, update, generation, { capturedMode })).catch((err) => {
-          if (st.generation === generation) {
-            st.lastError = sanitizeTelegramOutput(err?.message || "Update processing failed", token);
-          }
+        processUpdate(token, update).catch((err) => {
+          st.lastError = redactSecretText(err?.message || "Update processing failed");
         });
       }
     } catch (err) {
       if (!st.running || err?.name === "AbortError") break;
-      st.lastError = sanitizeTelegramOutput(err?.message || "Polling failed", token);
+      st.lastError = redactSecretText(err?.message || "Polling failed");
       const waitMs = err?.retryAfter ? err.retryAfter * 1000 : backoffMs;
       await new Promise((r) => setTimeout(r, waitMs));
       backoffMs = Math.min(30000, backoffMs * 2);
@@ -1183,152 +695,98 @@ async function pollLoop(token, generation) {
 
 export async function startTelegramBot() {
   const st = getState();
-  if (st.running) return getTelegramStatus();
-  if (st.startPromise) return st.startPromise;
-
-  const generation = st.generation || 0;
-  st.generation = generation;
+  if (st.running || st.starting) return getTelegramStatus();
   st.starting = true;
   st.lastError = null;
-  const startAc = new AbortController();
-  st.startAbortController = startAc;
+  const generation = st.generation;
 
-  const run = (async () => {
-    let token = "";
-    try {
-      const settings = await getSettings();
-      if (st.generation !== generation) throw new Error("Telegram startup cancelled");
-
-      token = resolveBotToken(settings);
-      if (!token) {
-        throw new Error("Telegram bot token is not configured");
-      }
-      if (!isValidTelegramBotToken(token)) {
-        throw new Error("Invalid Telegram bot token format");
-      }
-
-      const me = await callTelegramApi(token, "getMe", {}, { signal: startAc.signal });
-      if (st.generation !== generation) throw new Error("Telegram startup cancelled");
-      st.botInfo = { id: me.id, username: me.username, firstName: me.first_name };
-
-      await Promise.all([
-        callTelegramApi(
-          token,
-          "setMyCommands",
-          { commands: BOT_COMMANDS },
-          { signal: startAc.signal }
-        ).catch(() => {}),
-        callTelegramApi(
-          token,
-          "setChatMenuButton",
-          { menu_button: { type: "commands" } },
-          { signal: startAc.signal }
-        ).catch(() => {}),
-        callTelegramApi(
-          token,
-          "deleteWebhook",
-          { drop_pending_updates: false },
-          { signal: startAc.signal }
-        ).catch(() => {}),
-      ]);
-
-      if (st.generation !== generation) throw new Error("Telegram startup cancelled");
-      st.running = true;
-      st.startedAtMs = Date.now();
-      st.startedAt = new Date(st.startedAtMs).toISOString();
-
-      if (st.reaperTimer) clearInterval(st.reaperTimer);
-      st.reaperTimer = setInterval(() => {
-        try { reapIdleSessions(); } catch {}
-      }, IDLE_REAP_INTERVAL_MS);
-      st.reaperTimer.unref?.();
-
-      pollLoop(token, generation).catch((err) => {
-        if (st.generation !== generation) return;
-        st.lastError = sanitizeTelegramOutput(err?.message || "Bot loop crashed", token);
-        st.running = false;
-      });
-
-      return getTelegramStatus();
-    } catch (err) {
-      const rawMsg = err?.name === "AbortError" ? "Telegram startup cancelled" : (err?.message || "Failed to start Telegram bot");
-      const safeMsg = sanitizeTelegramOutput(rawMsg, token);
-      if (st.generation === generation) {
-        st.lastError = safeMsg;
-        st.running = false;
-      }
-      throw new Error(safeMsg);
-    } finally {
-      if (st.startAbortController === startAc) st.startAbortController = null;
-      if (st.generation === generation) st.starting = false;
-      if (st.startPromise === run) st.startPromise = null;
+  try {
+    const settings = await getSettings();
+    const token = resolveBotToken(settings);
+    if (!token) {
+      throw new Error("Telegram bot token is not configured");
     }
-  })();
 
-  st.startPromise = run;
-  return run;
-}
+    const workDir = settings.telegramWorkDir && fs.existsSync(settings.telegramWorkDir)
+      ? settings.telegramWorkDir
+      : process.cwd();
 
-export function reapIdleSessions({ maxIdleMs = IDLE_SESSION_TTL_MS, now = Date.now() } = {}) {
-  const st = getState();
-  const reaped = { claude: [], terminal: [] };
+    st.claude.configure({
+      workDir,
+      model: settings.telegramClaudeModel || "",
+      permissionMode: settings.telegramClaudePermissionMode || "acceptEdits",
+    });
+    st.terminal.configure({ workDir });
 
-  for (const [chatId, bridge] of Array.from(st.claudeChats.entries())) {
-    const status = bridge?.getStatus?.() || {};
-    if (status.busy || (status.queued || 0) > 0) continue;
-    const ts = Date.parse(status.lastActivityAt || status.startedAt || "");
-    if (!Number.isFinite(ts) || (now - ts) < maxIdleMs) continue;
-    stopChatClaude(chatId);
-    if (st.chatModes.get(chatId) === "claude") st.chatModes.set(chatId, "menu");
-    reaped.claude.push(chatId);
+    const me = await callTelegramApi(token, "getMe");
+    st.botInfo = { id: me.id, username: me.username, firstName: me.first_name };
+
+    await callTelegramApi(token, "setMyCommands", {
+      commands: [
+        { command: "menu", description: "Show control menu" },
+        { command: "usage", description: "View usage overview" },
+        { command: "details", description: "View detailed usage breakdown" },
+        { command: "quota", description: "Check provider quotas" },
+        { command: "req", description: "View request history & details" },
+        { command: "claude", description: "Switch to always-on Claude chat" },
+        { command: "term", description: "Switch to interactive terminal" },
+        { command: "status", description: "System, Claude & Terminal status" },
+      ],
+    }).catch(() => {});
+
+    if (st.generation !== generation) throw new Error("Telegram startup cancelled");
+    st.running = true;
+    st.startedAt = new Date().toISOString();
+
+    if (settings.telegramClaudeEnabled !== false) {
+      try { st.claude.start({ resume: false }); } catch {}
+    }
+    if (settings.telegramTerminalEnabled !== false) {
+      try {
+        ensureTerminalListener(token);
+        st.terminal.start();
+      } catch {}
+    }
+
+    pollLoop(token, generation).catch((err) => {
+      if (st.generation !== generation) return;
+      st.lastError = redactSecretText(err?.message || "Bot loop crashed");
+      st.running = false;
+    });
+
+    return getTelegramStatus();
+  } catch (err) {
+    st.lastError = redactSecretText(err?.message || "Failed to start Telegram bot");
+    st.running = false;
+    throw err;
+  } finally {
+    st.starting = false;
   }
-
-  for (const [chatId, entry] of Array.from(st.terminalChats.entries())) {
-    if (entry?.inFlight || entry?.pendingText) continue;
-    const status = entry?.terminal?.getStatus?.() || {};
-    const ts = Date.parse(status.lastActivityAt || status.startedAt || "");
-    if (!Number.isFinite(ts) || (now - ts) < maxIdleMs) continue;
-    stopChatTerminal(chatId);
-    if (st.chatModes.get(chatId) === "terminal") st.chatModes.set(chatId, "menu");
-    reaped.terminal.push(chatId);
-  }
-
-  pruneExpiredQuotaCache(now);
-  return reaped;
 }
 
 export function stopTelegramBot() {
   const st = getState();
   st.running = false;
-  st.starting = false;
-  st.startPromise = null;
-  st.pairing = null;
-  st.offset = 0;
-  st.botInfo = null;
-  st.startedAt = null;
-  st.startedAtMs = 0;
   st.generation = (st.generation || 0) + 1;
-  if (st.reaperTimer) {
-    clearInterval(st.reaperTimer);
-    st.reaperTimer = null;
-  }
-  if (st.startAbortController) {
-    try { st.startAbortController.abort(); } catch {}
-    st.startAbortController = null;
-  }
   if (st.abortController) {
     try { st.abortController.abort(); } catch {}
     st.abortController = null;
   }
-  for (const chatId of Array.from(st.claudeChats.keys())) stopChatClaude(chatId);
-  for (const chatId of Array.from(st.terminalChats.keys())) stopChatTerminal(chatId);
-  st.chatModes.clear();
-  st.chatQueues.clear();
-  st.chatLanes.clear();
-  st.claudeEpochs.clear();
-  st.termEpochs.clear();
-  st.callbackSeqs.clear();
-  st.callbackEditQueues.clear();
+  if (st.termFlushTimer) {
+    clearTimeout(st.termFlushTimer);
+    st.termFlushTimer = null;
+  }
+  if (st.termUnsub) {
+    st.termUnsub();
+    st.termUnsub = null;
+  }
+  st.claude.stop();
+  st.terminal.stop();
+  st.termOwnerChatId = null;
+  st.termActiveChatId = null;
+  st.termLiveMsgId = null;
+  st.termPendingText = "";
+  st.terminal.outputBuffer = "";
   return getTelegramStatus();
 }
 
@@ -1339,48 +797,14 @@ export async function restartTelegramBot() {
 
 export function getTelegramStatus() {
   const st = getState();
-  const claudeStatuses = Array.from(st.claudeChats.values()).map((b) => b.getStatus());
-  const runningClaude = claudeStatuses.filter((c) => c.running);
-  const firstClaude = runningClaude[0] || claudeStatuses[0] || {
-    running: false,
-    pid: null,
-    busy: false,
-    turnCount: 0,
-    workDir: process.cwd(),
-    permissionMode: "acceptEdits",
-  };
-  const claudeSummary = {
-    ...firstClaude,
-    running: runningClaude.length > 0,
-    busy: claudeStatuses.some((c) => c.busy),
-    turnCount: claudeStatuses.reduce((sum, c) => sum + (c.turnCount || 0), 0),
-    activeChats: runningClaude.length,
-    totalChats: claudeStatuses.length,
-  };
-
-  const termStatuses = Array.from(st.terminalChats.values()).map((e) => e.terminal.getStatus());
-  const runningTerms = termStatuses.filter((t) => t.running);
-  const firstTerm = runningTerms[0] || termStatuses[0] || {
-    running: false,
-    pid: null,
-    mode: "pty",
-    workDir: process.cwd(),
-  };
-  const terminalSummary = {
-    ...firstTerm,
-    running: runningTerms.length > 0,
-    activeChats: runningTerms.length,
-    totalChats: termStatuses.length,
-  };
-
   return {
     running: st.running,
     starting: st.starting,
     startedAt: st.startedAt,
     botInfo: st.botInfo,
-    lastError: st.lastError || null,
+    lastError: st.lastError,
     activePairing: getActivePairingCode(),
-    claude: claudeSummary,
-    terminal: terminalSummary,
+    claude: st.claude.getStatus(),
+    terminal: st.terminal.getStatus(),
   };
 }

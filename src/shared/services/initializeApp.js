@@ -101,43 +101,17 @@ export async function initializeApp() {
     await ensureBootCliToken();
 
     if (!g.signalHandlersRegistered) {
-      const stopTelegramChildren = () => {
-        try {
-          const tg = globalThis.__9routerTelegramBot;
-          if (!tg) return;
-          tg.running = false;
-          tg.starting = false;
-          tg.startPromise = null;
-          tg.generation = (tg.generation || 0) + 1;
-          if (tg.reaperTimer) {
-            try { clearInterval(tg.reaperTimer); } catch {}
-            tg.reaperTimer = null;
-          }
-          try { tg.startAbortController?.abort?.(); } catch {}
-          try { tg.abortController?.abort?.(); } catch {}
-          for (const bridge of tg.claudeChats?.values?.() || []) {
-            try { bridge?.stop?.({ immediateKill: true }); } catch {}
-          }
-          for (const entry of tg.terminalChats?.values?.() || []) {
-            try { clearTimeout(entry?.flushTimer); } catch {}
-            try { entry?.unsub?.(); } catch {}
-            try { entry?.terminal?.stop?.({ immediateKill: true }); } catch {}
-          }
-        } catch {}
-      };
       const cleanup = () => {
         try { removeAllDNSEntriesSync(); } catch { /* best effort */ }
         try { killAllBridges(); } catch { /* best effort */ }
-        stopTelegramChildren();
+        try { globalThis.__9routerTelegramBot?.claude?.stop?.(); } catch {}
+        try { globalThis.__9routerTelegramBot?.terminal?.stop?.(); } catch {}
         killCloudflared();
         process.exit();
       };
       process.on("SIGINT", cleanup);
       process.on("SIGTERM", cleanup);
-      process.on("exit", () => {
-        try { removeAllDNSEntriesSync(); } catch { /* ignore */ }
-        stopTelegramChildren();
-      });
+      process.on("exit", () => { try { removeAllDNSEntriesSync(); } catch { /* ignore */ } });
       g.signalHandlersRegistered = true;
     }
 

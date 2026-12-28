@@ -136,13 +136,13 @@ function truncateCompactText(value, limit = 3000, head = 1800, tail = 800) {
   return `${value.slice(0, head)}\n...[truncated]...\n${value.slice(-tail)}`;
 }
 
-function isMediaUrlOversized(url) {
-  return typeof url === "string" && url.startsWith("data:") && url.length > 4096;
+function isDataUri(url) {
+  return typeof url === "string" && url.startsWith("data:");
 }
 
 function stripBlockIfMedia(block, textType = "text") {
   if (!block || typeof block !== "object") return null;
-  if (block.type === "image_url" && isMediaUrlOversized(block.image_url?.url)) {
+  if (block.type === "image_url" && isDataUri(block.image_url?.url)) {
     return { type: textType, text: "[omitted historical image]" };
   }
   if ((block.type === "image" || block.type === "document") && block.source?.type === "base64") {
@@ -154,17 +154,41 @@ function stripBlockIfMedia(block, textType = "text") {
   if (block.type === "file" && block.file?.file_data) {
     return { type: textType, text: "[omitted historical file]" };
   }
-  if (block.type === "input_image" && (isMediaUrlOversized(block.image_url) || block.source?.type === "base64")) {
+  if (block.type === "input_image" && (isDataUri(block.image_url) || block.source?.type === "base64")) {
     return { type: textType, text: "[omitted historical image]" };
   }
   if (block.type === "input_file" && block.file_data) {
     return { type: textType, text: "[omitted historical file]" };
   }
   if (block.inlineData && typeof block.inlineData.data === "string") {
-    const mime = block.inlineData.mime_type || block.inlineData.mimeType || "media";
-    return { text: `[omitted historical ${mime}]` };
+    return { text: "[omitted historical media]" };
   }
   return null;
+}
+
+function isToolCallItem(item) {
+  return (Array.isArray(item?.tool_calls) && item.tool_calls.length > 0)
+    || (Array.isArray(item?.content) && item.content.some((b) => b?.type === "tool_use"))
+    || (Array.isArray(item?.parts) && item.parts.some((p) => p?.functionCall))
+    || item?.type === "function_call";
+}
+
+function isToolResultItem(item) {
+  return item?.role === "tool"
+    || (Array.isArray(item?.content) && item.content.some((b) => b?.type === "tool_result"))
+    || (Array.isArray(item?.parts) && item.parts.some((p) => p?.functionResponse))
+    || item?.type === "function_call_output";
+}
+
+function dropHistoryMiddle(items, keepTail) {
+  if (!Array.isArray(items)) return false;
+  let start = 1;
+  let end = items.length - keepTail;
+  while (start < end && (isToolCallItem(items[start - 1]) || isToolResultItem(items[start]))) start++;
+  while (end < items.length - 1 && (isToolCallItem(items[end - 1]) || isToolResultItem(items[end]))) end++;
+  if (end <= start) return false;
+  items.splice(start, end - start);
+  return true;
 }
 
 function compactArrayContainer(items, { aggressive = false, textLimit = 3000, isGemini = false, isResponses = false } = {}) {
@@ -285,22 +309,8 @@ function compactArrayContainer(items, { aggressive = false, textLimit = 3000, is
       if (removable > 0) {
         const half = Math.max(1, Math.floor(removable / 2));
         let cutEnd = startIdx + half;
-        while (cutEnd < items.length - minKeepTail) {
-          const prev = items[cutEnd - 1];
-          const curr = items[cutEnd];
-          const prevIsToolCall = (Array.isArray(prev?.tool_calls) && prev.tool_calls.length > 0)
-            || (Array.isArray(prev?.content) && prev.content.some((b) => b?.type === "tool_use"))
-            || (Array.isArray(prev?.parts) && prev.parts.some((p) => p?.functionCall))
-            || prev?.type === "function_call";
-          const currIsToolResp = curr?.role === "tool"
-            || (Array.isArray(curr?.content) && curr.content.some((b) => b?.type === "tool_result"))
-            || (Array.isArray(curr?.parts) && curr.parts.some((p) => p?.functionResponse))
-            || curr?.type === "function_call_output";
-          if (prevIsToolCall || currIsToolResp) {
-            cutEnd++;
-          } else {
-            break;
-          }
+        while (cutEnd < items.length - minKeepTail && (isToolCallItem(items[cutEnd - 1]) || isToolResultItem(items[cutEnd]))) {
+          cutEnd++;
         }
         if (cutEnd > startIdx && cutEnd <= items.length - minKeepTail) {
           items.splice(startIdx, cutEnd - startIdx);
@@ -321,6 +331,10 @@ export function compactBodyFor413Retry(body, { aggressive = false } = {}) {
   if (compactArrayContainer(body.contents, { aggressive, textLimit, isGemini: true })) mutated = true;
   if (compactArrayContainer(body.request?.contents, { aggressive, textLimit, isGemini: true })) mutated = true;
   if (compactArrayContainer(body.input, { aggressive, textLimit, isResponses: true })) mutated = true;
+  if (!mutated && dropHistoryMiddle(body.messages, 3)) mutated = true;
+  if (!mutated && dropHistoryMiddle(body.contents, 3)) mutated = true;
+  if (!mutated && dropHistoryMiddle(body.request?.contents, 3)) mutated = true;
+  if (!mutated && dropHistoryMiddle(body.input, 3)) mutated = true;
   return mutated;
 }
 
@@ -647,7 +661,8 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     trackStageCompression("surgical-prune", pruneTokensSaved);
   }
 
-  const toolPruneBypassed = shouldBypassStageForProvider(provider, "tool-pruner");
+  const claudeModel = /claude/i.test(upstreamModel || model);
+  const toolPruneBypassed = claudeModel || shouldBypassStageForProvider(provider, "tool-pruner");
   const toolPruneStats = pruneToolsForTurn(translatedBody, {
     enabled: Boolean(tokenSaverEnabled && (toolPruningEnabled ?? settings?.toolPruningEnabled) && !toolPruneBypassed),
     maxTools: toolPruningMaxTools ?? settings?.toolPruningMaxTools ?? 12,
@@ -743,7 +758,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     try { onPxpipeEvent?.({ provider, model, ...pxpipeSummary }); } catch {}
   }
 
-  if (tokenSaverEnabled && settings?.dejaVuHintsEnabled !== false && settings?.dejaVuHintEnabled !== false) {
+  if (tokenSaverEnabled && !claudeModel && settings?.dejaVuHintsEnabled !== false && settings?.dejaVuHintEnabled !== false) {
     try {
       const dejaVuRes = injectDejaVuHints(translatedBody);
       if (dejaVuRes?.injectedCount > 0) xf.push(`DEJAVU:${dejaVuRes.injectedCount}`);
@@ -763,7 +778,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   }
 
   let cleanCompacted = false;
-  if (tokenSaverEnabled && settings?.cleanBoundaryCompaction === true) {
+  if (tokenSaverEnabled && !claudeModel && settings?.cleanBoundaryCompaction === true) {
     const capsForClean = getCapabilitiesForModel(provider, model);
     const cleanResult = compactAtCleanBoundary(translatedBody, capsForClean?.contextWindow || 200000);
     if (cleanResult.compacted) {

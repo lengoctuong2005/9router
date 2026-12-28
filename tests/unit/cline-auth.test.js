@@ -4,6 +4,7 @@ import {
   getClineAccessToken,
   getClineAuthorizationHeader,
 } from "../../open-sse/shared/clineAuth.js";
+import { isOwnOAuthCallback } from "@/shared/utils/oauthCallback.js";
 
 test("getClineAccessToken keeps an existing workos: prefix", () => {
   const token = "workos:eyJhbGciOiJSUzI1NiJ9.eyJwYXAiJ9";
@@ -37,4 +38,13 @@ test("getClineAuthorizationHeader builds a Bearer header without double prefixin
     getClineAuthorizationHeader("workos:eyJpeg.eyJbG"),
     "Bearer workos:eyJpeg.eyJbG"
   );
+});
+test("a callback without state is accepted only for Cline and ClinePass", () => {
+  assert.equal(isOwnOAuthCallback("cline", "s1", null), true);
+  assert.equal(isOwnOAuthCallback("clinepass", "s1", undefined), true);
+  assert.equal(isOwnOAuthCallback("cline", "s1", "other"), false);
+  assert.equal(isOwnOAuthCallback("claude", "s1", null), false);
+  assert.equal(isOwnOAuthCallback("claude", undefined, null), false);
+  assert.equal(isOwnOAuthCallback("claude", "s1", "other"), false);
+  assert.equal(isOwnOAuthCallback("claude", "s1", "s1"), true);
 });

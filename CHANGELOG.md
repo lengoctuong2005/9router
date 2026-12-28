@@ -10,6 +10,12 @@ Upstream v0.6.5 merged into the customised router, keeping the features of `feat
 - **Gemini**: tool signatures are looked up per call as well as per history, so Ponytail, Caveman, steering and tool pruning no longer lose them. Orchestrator models accept imported tool history.
 - **API keys**: usage history of keys with a limit is kept past 14 days, so monthly and total limits count in full.
 - **Security**: the Google AI Ultra and Cursor device keys and the OpenDesign Control Key are encrypted at rest. Claude quota probes follow the connection's proxy pool and strict mode.
+- **Claude models** skip tool pruning and the Known Fix Hint. Claude rejects a request whose earlier messages or tool list changed while its thinking blocks are signed (HTTP 400, invalid signature). Other models keep both.
+
+## Fixed
+- **Menu icons**: the icon font is rebuilt before every build, so icons that the scan misses no longer show as plain text.
+- **Cline and ClinePass**: sign-in from the popup finishes again.
+- **API keys**: database export and import keep limits and expiry.
 
 ## Left out
 - **Claude TLS replay** (upstream v0.5.131): requests to Anthropic keep the native Node.js TLS handshake.
