@@ -557,6 +557,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
     translatedBody.model = stripThinkingSuffix(upstreamModel);
   }
   if (Array.isArray(body.input) || sourceFormat === FORMATS.OPENAI_RESPONSES) stripContinuityFields(translatedBody);
+  if (reasoning.signedCalls && !isImageGenModel) prepareSignedTurns(translatedBody, reasoning);
 
   if (!preTranslateToolsDeduped && Array.isArray(translatedBody.tools)) {
     const { tools: deduped, stripped } = dedupeTools(translatedBody.tools, { clientTool, model, messages: translatedBody.messages });
@@ -831,7 +832,7 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
   } else if (claudeBinding) {
     prepareClaudeTurns(translatedBody, claudeBinding);
   } else if (!isImageGenModel) {
-    prepareSignedTurns(translatedBody, reasoning);
+    if (!reasoning.signedCalls) prepareSignedTurns(translatedBody, reasoning);
     completeImportedToolHistory(translatedBody, reasoning);
   }
   if (targetFormat === FORMATS.CLAUDE) addDefaultThinking(translatedBody, provider, reasoning.policy);

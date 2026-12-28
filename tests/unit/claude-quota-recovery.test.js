@@ -124,6 +124,21 @@ describe("isClaudeUsageAvailable", () => {
 });
 
 describe("Claude usage lock recovery", () => {
+  it("probes through the connection's own proxy pool and honours strict mode", async () => {
+    mocks.getProviderConnections.mockResolvedValue([lockedConnection()]);
+    mocks.getClaudeUsage.mockResolvedValue(healthyUsage());
+    mocks.resolveConnectionProxyConfig.mockResolvedValue({ proxyPoolId: "pool-1", strictProxy: true });
+
+    const { recoverClaudeRateLimitLocks } = await import("@/sse/services/claudeQuotaRecovery.js");
+
+    await recoverClaudeRateLimitLocks("claude", MODEL);
+    expect(mocks.getClaudeUsage).toHaveBeenCalledWith(
+      "token",
+      expect.objectContaining({ proxyPoolId: "pool-1", strictProxy: true }),
+      { force: true }
+    );
+  });
+
   it("clears a stale lock when live OAuth usage reports capacity available", async () => {
     const locked = lockedConnection();
     mocks.getProviderConnections.mockResolvedValue([locked]);

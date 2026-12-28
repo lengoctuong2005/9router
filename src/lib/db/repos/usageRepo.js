@@ -440,7 +440,11 @@ export async function pruneUsageHistory(retentionDays = 14) {
     const days = Number.isFinite(retentionDays) && retentionDays > 0 ? retentionDays : 14;
     const cutoffIso = new Date(Date.now() - days * 86400000).toISOString();
     const db = await getAdapter();
-    const res = db.run(`DELETE FROM usageHistory WHERE timestamp < ?`, [cutoffIso]);
+    const res = db.run(
+      `DELETE FROM usageHistory WHERE timestamp < ?
+       AND NOT EXISTS (SELECT 1 FROM apiKeys WHERE apiKeys.key = usageHistory.apiKey AND apiKeys.limitType IS NOT NULL)`,
+      [cutoffIso]
+    );
     const deleted = res?.changes ?? 0;
     if (deleted > 0) {
       try { db.run(`PRAGMA optimize`); } catch {}

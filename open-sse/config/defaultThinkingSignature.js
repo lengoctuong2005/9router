@@ -17,7 +17,8 @@ export function geminiToolFallback(model) {
   return SIGNED_TOOL_MODEL.test(model) ? GEMINI_IMPORTED_HISTORY : null;
 }
 
+const ANTIGRAVITY_AGENT_MODEL = /^gemini-pro-(?:agent|orchestrator)(?:$|-)/i;
 export function antigravityToolFallback(model) {
-  return model === "gemini-pro-agent" ? GEMINI_IMPORTED_HISTORY : geminiToolFallback(model);
+  return ANTIGRAVITY_AGENT_MODEL.test(model) ? GEMINI_IMPORTED_HISTORY : geminiToolFallback(model);
 }
 

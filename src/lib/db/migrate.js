@@ -7,7 +7,7 @@ import { getMetaSync, setMetaSync } from "./helpers/metaStore.js";
 import { makeBackupDir, backupFile, backupDbLite, pruneOldBackups } from "./backup.js";
 import { getAppVersion } from "./version.js";
 import { parseJson, stringifyJson } from "./helpers/jsonCol.js";
-import { encryptConnectionSecrets, isEncryptedSecret } from "../security/credentialVault.js";
+import { encryptConnectionSecrets, hasPlaintextConnectionSecrets } from "../security/credentialVault.js";
 
 // Marker file: prevents re-importing legacy JSON when user wipes data.sqlite.
 const MIGRATED_MARKER = path.join(DB_DIR, ".migrated-from-json");
@@ -214,32 +214,12 @@ function importLegacyDetails(adapter, data) {
 }
 
 // ─── Main entry ──────────────────────────────────────────────────────────
-const TOP_LEVEL_SECRET_FIELDS = ["accessToken", "refreshToken", "apiKey", "idToken"];
-const PROVIDER_DATA_SECRET_FIELDS = [
-  "cookie", "cookies", "sessionCookie", "token", "secret",
-  "accessToken", "refreshToken", "apiKey", "sessionToken", "password",
-];
-
-function hasPlaintextSecret(conn) {
-  if (!conn || typeof conn !== "object") return false;
-  for (const f of TOP_LEVEL_SECRET_FIELDS) {
-    if (typeof conn[f] === "string" && conn[f].length > 0 && !isEncryptedSecret(conn[f])) return true;
-  }
-  const psd = conn.providerSpecificData;
-  if (psd && typeof psd === "object" && !Array.isArray(psd)) {
-    for (const f of PROVIDER_DATA_SECRET_FIELDS) {
-      if (typeof psd[f] === "string" && psd[f].length > 0 && !isEncryptedSecret(psd[f])) return true;
-    }
-  }
-  return false;
-}
-
 function encryptPlaintextConnectionSecrets(adapter) {
   const rows = adapter.all("SELECT id, data FROM providerConnections");
   const updates = [];
   for (const row of rows) {
     const parsed = parseJson(row.data);
-    if (!parsed || !hasPlaintextSecret(parsed)) continue;
+    if (!parsed || !hasPlaintextConnectionSecrets(parsed)) continue;
     const encrypted = encryptConnectionSecrets(parsed);
     updates.push([stringifyJson(encrypted), row.id]);
   }

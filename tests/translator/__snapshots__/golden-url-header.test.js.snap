@@ -1739,18 +1739,18 @@ exports[`GOLDEN buildHeaders (default executor providers) > routeway → headers
     "Accept": "text/event-stream",
     "Authorization": "Bearer <TOK>",
     "Content-Type": "application/json",
-    "User-Agent": "Mozilla/5.0 9Router/0.5.119",
+    "User-Agent": "Mozilla/5.0 9Router/0.6.5",
   },
   "nonStream": {
     "Authorization": "Bearer <TOK>",
     "Content-Type": "application/json",
-    "User-Agent": "Mozilla/5.0 9Router/0.5.119",
+    "User-Agent": "Mozilla/5.0 9Router/0.6.5",
   },
   "oauth": {
     "Accept": "text/event-stream",
     "Authorization": "Bearer <TOK>",
     "Content-Type": "application/json",
-    "User-Agent": "Mozilla/5.0 9Router/0.5.119",
+    "User-Agent": "Mozilla/5.0 9Router/0.6.5",
   },
 }
 `;

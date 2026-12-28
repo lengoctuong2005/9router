@@ -123,6 +123,26 @@ describe("usageRepo retention and today cost helper", () => {
     expect(lifetime.value).toBe("42");
   });
 
+  it("keeps old usage of keys with a limit so the limit keeps counting it", async () => {
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    const { pruneUsageHistory } = await import("@/lib/db/repos/usageRepo.js");
+    const { createApiKey, getApiKeyPeriodUsage } = await import("@/lib/db/repos/apiKeysRepo.js");
+    const db = await getAdapter();
+    const limited = await createApiKey("limited", "machine-1", { limit: { type: "usd", value: 5, reset: "never" } });
+    const unlimited = await createApiKey("unlimited", "machine-1");
+    const oldIso = new Date(Date.now() - 20 * 86400000).toISOString();
+    for (const { key } of [limited, unlimited]) {
+      db.run(
+        `INSERT INTO usageHistory(timestamp, provider, model, apiKey, promptTokens, completionTokens, cost, status, tokens, meta) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [oldIso, "openai", "gpt-4o", key, 10, 5, 6, "ok", "{}", "{}"]
+      );
+    }
+
+    await pruneUsageHistory(14);
+    expect(await getApiKeyPeriodUsage(limited.key, "never")).toEqual({ cost: 6, tokens: 15 });
+    expect(await getApiKeyPeriodUsage(unlimited.key, "never")).toEqual({ cost: 0, tokens: 0 });
+  });
+
   it("getTodayCostSummaryCached aggregates today usageDaily and caches for 5s", async () => {
     const { getAdapter } = await import("@/lib/db/driver.js");
     const { saveRequestUsage, getTodayCostSummaryCached } = await import("@/lib/db/repos/usageRepo.js");

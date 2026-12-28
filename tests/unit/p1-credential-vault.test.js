@@ -245,6 +245,28 @@ describe("credentialVault AES-256-GCM primitives and key resolution", () => {
 });
 
 describe("connectionsRepo encryption integration and plaintext migration", () => {
+  it("encrypts the device key and the OpenDesign control key inside providerSpecificData", async () => {
+    const dbMod = await import("@/lib/db/index.js");
+    const { getAdapter } = await import("@/lib/db/driver.js");
+    const { hasPlaintextConnectionSecrets, isEncryptedSecret } = await import("@/lib/security/credentialVault.js");
+    const providerSpecificData = {
+      dpopJwk: { kty: "EC", crv: "P-256", x: "pub-x", y: "pub-y", d: sampleVal("device") },
+      opendesignControlKey: sampleVal("control"),
+    };
+
+    expect(hasPlaintextConnectionSecrets({ providerSpecificData })).toBe(true);
+    const { id } = await dbMod.createProviderConnection({
+      provider: "google-ai-plan", authType: "oauth", name: "Ultra", accessToken: sampleVal("acc"), providerSpecificData, isActive: true,
+    });
+
+    const raw = JSON.parse((await getAdapter()).get(`SELECT data FROM providerConnections WHERE id = ?`, [id]).data);
+    expect(raw.providerSpecificData.dpopJwk).toMatchObject({ kty: "EC", crv: "P-256", x: "pub-x", y: "pub-y" });
+    expect(isEncryptedSecret(raw.providerSpecificData.dpopJwk.d)).toBe(true);
+    expect(isEncryptedSecret(raw.providerSpecificData.opendesignControlKey)).toBe(true);
+    expect(hasPlaintextConnectionSecrets(raw)).toBe(false);
+    expect((await dbMod.getProviderConnectionById(id)).providerSpecificData).toMatchObject(providerSpecificData);
+  });
+
   it("stores encrypted secrets in SQLite, returns decrypted values on read, and preserves legacy plaintext rows", async () => {
     const dbMod = await import("@/lib/db/index.js");
     const { getAdapter } = await import("@/lib/db/driver.js");

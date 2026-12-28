@@ -24,11 +24,12 @@ const probeTimes = new Map();
 
 function buildProxyOptions(config) {
   return {
+    proxyPoolId: config.proxyPoolId || null,
     connectionProxyEnabled: config.connectionProxyEnabled === true,
     connectionProxyUrl: config.connectionProxyUrl || "",
     connectionNoProxy: config.connectionNoProxy || "",
     vercelRelayUrl: config.vercelRelayUrl || "",
-    strictProxy: false,
+    strictProxy: config.strictProxy === true,
   };
 }
 

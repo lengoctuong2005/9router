@@ -29,6 +29,7 @@ const PROVIDER_DATA_SECRET_FIELDS = [
   "apiKey",
   "sessionToken",
   "password",
+  "opendesignControlKey",
 ];
 
 let cachedEntry = null;
@@ -218,6 +219,9 @@ function transformConnectionSecrets(conn, fn) {
         psd[field] = fn(psd[field]);
       }
     }
+    if (typeof psd.dpopJwk?.d === "string" && psd.dpopJwk.d.length > 0) {
+      psd.dpopJwk = { ...psd.dpopJwk, d: fn(psd.dpopJwk.d) };
+    }
     copy.providerSpecificData = psd;
   }
 
@@ -226,6 +230,15 @@ function transformConnectionSecrets(conn, fn) {
 
 export function encryptConnectionSecrets(conn) {
   return transformConnectionSecrets(conn, encryptSecretValue);
+}
+
+export function hasPlaintextConnectionSecrets(conn) {
+  let found = false;
+  transformConnectionSecrets(conn, (value) => {
+    if (!isEncryptedSecret(value)) found = true;
+    return value;
+  });
+  return found;
 }
 
 export function decryptConnectionSecrets(conn, options = {}) {

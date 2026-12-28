@@ -1,3 +1,19 @@
+# v0.6.5 custom build (2026-12-28)
+
+Upstream v0.6.5 merged into the customised router, keeping the features of `feat/9router-vnext` and `feat/9router-unified`.
+
+## Restored
+- **Dashboard**: the Gen-Next and Security Guard pages and `/api/gen-next`, missing since the 2026-12-22 deploy.
+- **Model catalog**: the saved catalog loads at startup and refreshes daily again.
+
+## Changed
+- **Gemini**: tool signatures are looked up per call as well as per history, so Ponytail, Caveman, steering and tool pruning no longer lose them. Orchestrator models accept imported tool history.
+- **API keys**: usage history of keys with a limit is kept past 14 days, so monthly and total limits count in full.
+- **Security**: the Google AI Ultra and Cursor device keys and the OpenDesign Control Key are encrypted at rest. Claude quota probes follow the connection's proxy pool and strict mode.
+
+## Left out
+- **Claude TLS replay** (upstream v0.5.131): requests to Anthropic keep the native Node.js TLS handshake.
+
 # v0.6.5 (2026-12-22)
 
 ## Features

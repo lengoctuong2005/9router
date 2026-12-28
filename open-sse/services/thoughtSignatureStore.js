@@ -19,6 +19,7 @@ import { THINKING_LIMITS } from "../config/runtimeConfig.js";
 const PLACEHOLDERS = new Set([DEFAULT_THINKING_AG_SIGNATURE, DEFAULT_THINKING_GEMINI_CLI_SIGNATURE,
   DEFAULT_THINKING_VERTEX_SIGNATURE, DEFAULT_THINKING_CLAUDE_SIGNATURE, GEMINI_IMPORTED_HISTORY]);
 const TURN = "signed-turn";
+const SIGNED_CALL = "signed-call";
 export const CODEX_PREFIX = "gAAAA";
 const { SIGNATURE, THOUGHT, THOUGHT_CAMEL, ENCRYPTED } = THINKING_FIELD;
 const {
@@ -61,7 +62,8 @@ export function reasoningScope({ provider = FORMATS.CODEX, model, connectionId, 
   const translated = policy.adapter === "responses" && !native &&
     (sourceFormat === FORMATS.CLAUDE || sourceFormat === FORMATS.OPENAI);
   return { provider, model, connectionId: connection, codex, format, sourceFormat, owner, sessionKey,
-    policy, capture, trackIssuer, replay, allowHistory, translated, native, gemini: policy.adapter === "gemini" };
+    policy, capture, trackIssuer, replay, allowHistory, translated, native, gemini: policy.adapter === "gemini",
+    signedCalls: policy.adapter === "gemini" && !/claude/i.test(model) };
 }
 
 export function issuerMatches(value, scope, limit) {
@@ -428,12 +430,40 @@ export function prepareSignedTurns(body, scope) {
   scope.prefix = prefix;
 }
 
+function signedCallKey(scope, part) {
+  const id = part?.functionCall?.id;
+  return typeof id === "string" && id ? digest([scope.owner, id]) : null;
+}
+
+function rememberSignedCalls(scope, parts) {
+  const calls = parts.filter(part => signedCallKey(scope, part) && isSignature(thought(part)));
+  const changes = calls.length ? issuerChanges(calls.map(thought), scope) : null;
+  if (!changes) return;
+  writeThinking([...changes, ...calls.map(part => ({ kind: SIGNED_CALL, id: signedCallKey(scope, part), value: thought(part) }))]);
+}
+
+function restoreSignedCalls(contents, scope) {
+  for (const [index, turn] of contents.entries()) {
+    if (turn?.role !== GEMINI_ROLE.MODEL || !Array.isArray(turn.parts) || turn.parts.some(thought)) continue;
+    let restored = false;
+    const parts = turn.parts.map(part => {
+      const signature = readThinking(SIGNED_CALL, signedCallKey(scope, part));
+      if (!signature) return part;
+      restored = true;
+      return { ...part, [THOUGHT_CAMEL]: signature };
+    });
+    if (restored) contents[index] = { ...turn, parts };
+  }
+}
+
 // Final wire step only: never include the migration marker in the history key or stored turn.
 export function completeImportedToolHistory(body, scope) {
-  if (!scope.gemini || !scope.policy.enabled || !scope.policy.importedToolFallback) return;
-  const fallback = scope.policy.importedToolFallback(scope.model);
+  if (!scope.gemini || !scope.policy.enabled) return;
   const contents = (body.request ?? body).contents;
-  if (!fallback || !Array.isArray(contents)) return;
+  if (!Array.isArray(contents)) return;
+  if (scope.replay && scope.signedCalls) restoreSignedCalls(contents, scope);
+  const fallback = scope.policy.importedToolFallback?.(scope.model);
+  if (!fallback) return;
 
   for (const [index, turn] of contents.entries()) {
     if (turn?.role !== GEMINI_ROLE.MODEL || !Array.isArray(turn.parts)) continue;
@@ -452,6 +482,7 @@ export function completeImportedToolHistory(body, scope) {
 }
 
 function rememberTurn(scope, msg) {
+  if (scope.signedCalls) rememberSignedCalls(scope, msg.parts);
   if (!scope.prefix) return;
   const visible = marker(msg, scope.gemini);
   if (!visible) return;
@@ -512,7 +543,7 @@ function mergeChatDelta(message, delta) {
 }
 
 export function captureSignedTurns(response, scope) {
-  if (!scope.capture || !scope.prefix || (!scope.gemini && scope.policy.adapter !== "chat")) return response;
+  if (!scope.capture || (!scope.prefix && !scope.signedCalls) || (!scope.gemini && scope.policy.adapter !== "chat")) return response;
   const message = scope.gemini ? { role: GEMINI_ROLE.MODEL, parts: [] } : { role: ROLE.ASSISTANT };
   return observeThinking(response, (event, json) => {
     if (event.error || event.done) return false;

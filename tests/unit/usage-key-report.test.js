@@ -3,6 +3,8 @@ import { afterAll, expect, it, vi } from "vitest";
 import { GET as keys } from "@/app/api/usage/keys/route";
 import { GET as stats } from "@/app/api/usage/stats/route";
 
+const login = vi.hoisted(() => ({ ok: true }));
+vi.mock("@/dashboardGuard", () => ({ isDashboardRequestAuthenticated: async () => login.ok }));
 vi.mock("@/lib/usageDb", () => import("@/lib/db/repos/usageRepo.js"));
 vi.mock("@/lib/db/driver.js", () => ({
   getAdapter: () => ({ all: (sql, params = []) => db.prepare(sql).all(...params) }),
@@ -20,11 +22,11 @@ db.exec(`
   INSERT INTO apiKeys VALUES ('a','Team','secret-key-one','1'), ('b','Team','secret-key-two','2'), ('c','Idle','unused','3');
   CREATE TABLE usageHistory(id INTEGER PRIMARY KEY, apiKey TEXT, timestamp TEXT, model TEXT,
     provider TEXT, connectionId TEXT, endpoint TEXT, promptTokens INTEGER, completionTokens INTEGER,
-    cost REAL, tokens TEXT, status TEXT);
+    cost REAL, tokens TEXT, status TEXT, meta TEXT);
 `);
 const now = new Date().toISOString();
 const insert = db.prepare(`INSERT INTO usageHistory VALUES
-  (NULL, ?, ?, ?, 'provider', 'conn', '/chat', 10, 2, 0.25, '{"prompt_tokens":10,"completion_tokens":2}', 'ok')`);
+  (NULL, ?, ?, ?, 'provider', 'conn', '/chat', 10, 2, 0.25, '{"prompt_tokens":10,"completion_tokens":2}', 'ok', NULL)`);
 insert.run("secret-key-one", now, "first");
 insert.run("secret-key-one", now, "second");
 insert.run("secret-key-one", "2000-01-01T00:00:00.000Z", "old");
@@ -64,5 +66,14 @@ it("preserves unfiltered dashboard totals", async () => {
 it.each(["keyId=", "keyId=a&keyId=b", "period=invalid", "keyId=missing"])("rejects %s", async query => {
   for (const handler of [keys, stats]) {
     expect((await handler(request(query))).status).toBe(query === "keyId=missing" ? 404 : 400);
+  }
+});
+
+it("keeps per-key stats behind the dashboard login", async () => {
+  login.ok = false;
+  try {
+    expect((await stats(request("keyId=a&period=24h"))).status).toBe(401);
+  } finally {
+    login.ok = true;
   }
 });

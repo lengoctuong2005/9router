@@ -4,7 +4,7 @@ import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import {
   decryptConnectionSecrets,
   encryptConnectionSecrets,
-  isEncryptedSecret,
+  hasPlaintextConnectionSecrets,
 } from "../../security/credentialVault.js";
 
 const CATALOG_SCOPE = "providerModels";
@@ -427,28 +427,6 @@ export async function cleanupProviderConnections() {
   return cleaned;
 }
 
-const MIGRATION_TOP_FIELDS = ["accessToken", "refreshToken", "apiKey", "idToken"];
-const MIGRATION_PSD_FIELDS = [
-  "cookie", "cookies", "sessionCookie", "token", "secret",
-  "accessToken", "refreshToken", "apiKey", "sessionToken", "password",
-];
-
-function hasPlaintextSecret(extra) {
-  if (!extra || typeof extra !== "object") return false;
-  for (const field of MIGRATION_TOP_FIELDS) {
-    const val = extra[field];
-    if (typeof val === "string" && val.length > 0 && !isEncryptedSecret(val)) return true;
-  }
-  const psd = extra.providerSpecificData;
-  if (psd && typeof psd === "object" && !Array.isArray(psd)) {
-    for (const field of MIGRATION_PSD_FIELDS) {
-      const val = psd[field];
-      if (typeof val === "string" && val.length > 0 && !isEncryptedSecret(val)) return true;
-    }
-  }
-  return false;
-}
-
 export async function migratePlaintextConnectionsToEncrypted() {
   const db = await getAdapter();
   let total = 0;
@@ -460,7 +438,7 @@ export async function migratePlaintextConnectionsToEncrypted() {
     total = rows.length;
     for (const row of rows) {
       const extra = parseJson(row.data, {});
-      if (!hasPlaintextSecret(extra)) {
+      if (!hasPlaintextConnectionSecrets(extra)) {
         skipped++;
         continue;
       }

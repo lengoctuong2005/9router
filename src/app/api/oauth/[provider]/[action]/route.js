@@ -108,6 +108,8 @@ const RECONNECT_PRESERVED_PROVIDER_DATA_KEYS = [
   "connectionNoProxy",
   "note",
   "region",
+  "opendesignWorkspaceId",
+  "opendesignControlKey",
 ];
 const RECONNECT_OVERWRITE_FIELDS = [
   "refreshToken",

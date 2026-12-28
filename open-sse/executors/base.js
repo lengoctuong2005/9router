@@ -532,7 +532,7 @@ export class BaseExecutor {
           }
         }
         connectTimer = setTimeout(() => {
-          const err = new Error("fetch headers timeout");
+          const err = new Error(`Upstream did not send response headers within ${timeoutMs} ms (fetch headers timeout)`);
           err.code = "FETCH_HEADERS_TIMEOUT";
           connectCtrl.abort(err);
         }, timeoutMs);

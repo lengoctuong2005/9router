@@ -270,6 +270,8 @@ describe("OAuth reconnect keeps the existing connection", () => {
         connectionNoProxy: "localhost",
         note: "keep-note",
         region: "us-east-1",
+        opendesignWorkspaceId: "workspace-keep",
+        opendesignControlKey: "control-keep",
         zaiRefreshToken: "stale-zai-refresh",
         orgId: "old-org",
         agentKeyId: "stale-agent-key",
@@ -312,6 +314,8 @@ describe("OAuth reconnect keeps the existing connection", () => {
       connectionNoProxy: "localhost",
       note: "keep-note",
       region: "us-east-1",
+      opendesignWorkspaceId: "workspace-keep",
+      opendesignControlKey: "control-keep",
       orgId: "new-org",
     });
     expect(after.providerSpecificData.zaiRefreshToken).toBeUndefined();

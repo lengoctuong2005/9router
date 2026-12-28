@@ -609,14 +609,23 @@ export async function buildModelsList(kindFilter, options = {}) {
   } else {
     const eligibleProviders = [];
     for (const [providerId, conn] of activeConnectionByProvider.entries()) {
-      if (providerMatchesKinds(providerId, kindFilter)) {
-        eligibleProviders.push([providerId, conn]);
+      if (!providerMatchesKinds(providerId, kindFilter)) continue;
+      const staticAlias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
+      const outputAlias = (
+        conn?.providerSpecificData?.prefix
+        || getProviderAlias(providerId)
+        || staticAlias
+      ).trim();
+      // Skip providers disabled via the "*" wildcard sentinel before running
+      // any live catalog fetch (including noAuth providers such as opencode).
+      if (isProviderDisabled(outputAlias) || isProviderDisabled(staticAlias) || isProviderDisabled(providerId)) {
+        continue;
       }
+      eligibleProviders.push([providerId, conn, staticAlias, outputAlias]);
     }
 
     const fetchResults = await Promise.allSettled(
-      eligibleProviders.map(async ([providerId, conn]) => {
-        const staticAlias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
+      eligibleProviders.map(async ([providerId, conn, staticAlias]) => {
         const providerModels = PROVIDER_MODELS[staticAlias] || [];
         const enabledModels = conn?.providerSpecificData?.enabledModels;
         const hasExplicitEnabledModels =
@@ -654,21 +663,10 @@ export async function buildModelsList(kindFilter, options = {}) {
     );
 
     for (let idx = 0; idx < eligibleProviders.length; idx++) {
-      const [providerId, conn] = eligibleProviders[idx];
+      const [providerId, conn, staticAlias, outputAlias] = eligibleProviders[idx];
       const settled = fetchResults[idx];
       const fetched = settled?.status === "fulfilled" ? settled.value : { compatIds: null, live: null };
 
-      const staticAlias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
-      const outputAlias = (
-        conn?.providerSpecificData?.prefix
-        || getProviderAlias(providerId)
-        || staticAlias
-      ).trim();
-      // Skip providers disabled via the "*" wildcard sentinel before running
-      // any live catalog fetch (including noAuth providers such as opencode).
-      if (isProviderDisabled(outputAlias) || isProviderDisabled(staticAlias) || isProviderDisabled(providerId)) {
-        continue;
-      }
       const providerModels = PROVIDER_MODELS[staticAlias] || [];
       let enabledModels = conn?.providerSpecificData?.enabledModels;
       if (providerId === "azure") {

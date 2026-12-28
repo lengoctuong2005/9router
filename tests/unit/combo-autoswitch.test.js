@@ -1,7 +1,7 @@
 import { beforeEach, describe, it, expect, vi } from "vitest";
 import {
   detectRequiredCapabilities, reorderByCapabilities, handleComboChat, resetComboRotation,
-  getStickyComboModel, setStickyComboModel,
+  getStickyComboModel, setStickyComboModel, resetComboCircuitsForTests,
 } from "../../open-sse/services/combo.js";
 
 describe("detectRequiredCapabilities", () => {
@@ -201,6 +201,7 @@ describe("nested chat dispatch", () => {
 
   beforeEach(() => {
     resetComboRotation("pool");
+    resetComboCircuitsForTests();
     routing.seen = [];
     routing.unavailable.clear();
     routing.empty.clear();
