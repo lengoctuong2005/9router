@@ -70,6 +70,7 @@ describe("Telegram API Route", () => {
     expect(okGet.status).toBe(200);
     const getData = await okGet.json();
     expect(getData.config.configured).toBe(false);
+    expect(getData.config.terminalEnabled).toBe(false);
     expect(getData.runtime.running).toBe(false);
   });
 
@@ -168,6 +169,11 @@ describe("Telegram API Route", () => {
     globalThis.__9routerTelegramBot.claudeChats.set("12345", fakeBridge);
     globalThis.__9routerTelegramBot.terminalChats.set("12345", { terminal: fakeTerm, unsub: vi.fn(), flushTimer: null, pendingText: "" });
 
+    const disabledTerm = await POST(makePost({ action: "restartTerminal" }));
+    expect(disabledTerm.status).toBe(409);
+    expect(fakeTerm.stop).not.toHaveBeenCalled();
+
+    mockSettings = { ...mockSettings, telegramTerminalEnabled: true };
     const onlineClaude = await POST(makePost({ action: "restartClaude" }));
     const onlineTerm = await POST(makePost({ action: "restartTerminal" }));
     expect(onlineClaude.status).toBe(200);

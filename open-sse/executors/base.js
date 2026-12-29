@@ -268,7 +268,8 @@ export function compactAntigravityBodyToLimit(transformedBody, maxBytes, { inclu
       const part = parts[j];
       if (!part || typeof part !== "object") continue;
       if (part.inlineData) {
-        parts[j] = { text: "[omitted historical media]" };
+        const mime = part.inlineData.mime_type || part.inlineData.mimeType || "media";
+        parts[j] = { text: `[omitted historical ${mime}]` };
         mutated = true;
       } else if (typeof part.text === "string" && part.text.length > 4000) {
         part.text = truncatePartString(part.text);

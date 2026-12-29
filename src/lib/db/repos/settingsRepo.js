@@ -96,7 +96,7 @@ const DEFAULT_SETTINGS = {
   telegramClaudeEnabled: true,
   telegramClaudeModel: "",
   telegramClaudePermissionMode: "acceptEdits",
-  telegramTerminalEnabled: true,
+  telegramTerminalEnabled: false,
 };
 
 const SETTINGS_CACHE_TTL_MS = 5000;

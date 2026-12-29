@@ -176,7 +176,7 @@ describe("9Router upgrade optimizations", () => {
     expect(ids.has("agy")).toBe(true);
     expect(getExecutor("agy")).toBeInstanceOf(AntigravityExecutor);
     expect(getExecutor("agy").provider).toBe("agy");
-    expect(getProvider("agy").flowType).toBe("authorization_code");
+    expect(getProvider("agy").flowType).toBe("authorization_code_pkce");
     expect(CLOUD_CODE_API.agy.loadCodeAssist).toBe(CLOUD_CODE_API.antigravity.loadCodeAssist);
     expect(formatProviderCredentials("agy", { accessToken: "a", refreshToken: "r", projectId: "p" })).toEqual({
       accessToken: "a",

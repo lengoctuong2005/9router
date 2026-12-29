@@ -34,6 +34,11 @@ vi.mock("@/lib/network/outboundProxy", () => ({
   applyOutboundProxyEnv: vi.fn(),
 }));
 
+vi.mock("@/lib/telegram/botManager", () => ({
+  restartTelegramBot: vi.fn(async () => {}),
+  stopTelegramBot: vi.fn(),
+}));
+
 vi.mock("@/lib/auth/dashboardSession", () => ({
   verifyDashboardPassword: mockState.verifyDashboardPassword,
   verifyDashboardAuthToken: mockState.verifyDashboardAuthToken,

@@ -1,7 +1,7 @@
 // Port of auto_detect_filter (rtk/src/cmds/system/pipe_cmd.rs:132-188) + JS extras
 // Detection order: git-log → git-diff → git-status → pytest → go-test → build-output → grep → find
 //                  → tree → ls → search-list → read-numbered → dedup-log → smart-truncate → null
-import { DETECT_WINDOW, READ_NUMBERED_MIN_HIT_RATIO, SMART_TRUNCATE_MIN_LINES } from "./constants.js";
+import { DETECT_WINDOW, READ_NUMBERED_MIN_HIT_RATIO, SMART_TRUNCATE_MIN_LINES, DISABLED_FILTERS } from "./constants.js";
 import { gitDiff } from "./filters/gitDiff.js";
 import { gitStatus } from "./filters/gitStatus.js";
 import { gitLog } from "./filters/gitLog.js";
@@ -28,10 +28,14 @@ const RE_LS_ROW = /^[-dlbcps][rwx-]{9}/m;
 const RE_LS_TOTAL = /^total \d+$/m;
 const RE_PYTEST = /=== test session starts/;
 
+// Detected shapes whose filter is disabled stay uncompressed: falling through to
+// a later detector could mangle them differently (e.g. diff context as porcelain).
 export function autoDetectFilter(text) {
-  return detectFilter(text);
+  const fn = detectFilter(text);
+  return fn && DISABLED_FILTERS.has(fn.filterName) ? null : fn;
 }
 
+// Raw shape detection, ignoring DISABLED_FILTERS (kept for priority tests).
 export function detectFilter(text) {
   // Rust: floor_char_boundary to avoid UTF-8 split — JS .slice() by char is safe
   const head = text.length > DETECT_WINDOW ? text.slice(0, DETECT_WINDOW) : text;
@@ -88,9 +92,8 @@ function isGrepLine(line) {
   if (first === -1) return false;
   const second = line.indexOf(":", first + 1);
   if (second === -1) return false;
-  const file = line.slice(0, first);
   const lineno = line.slice(first + 1, second);
-  return /^\d+$/.test(lineno) && /[./\\]/.test(file) && !/\s/.test(file);
+  return /^\d+$/.test(lineno);
 }
 
 function isPathLike(line) {

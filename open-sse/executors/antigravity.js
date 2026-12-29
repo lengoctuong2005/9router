@@ -12,8 +12,14 @@ import { cloneGemini4Containers, sanitizeGemini4Request } from "../translator/co
 import { GEMINI_LONG_DECODE_MAX_OUTPUT, supportsGeminiLongDecode, wantsGeminiLongDecode, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
 import { withCredentialRefreshLock } from "../services/oauthCredentialManager.js";
 import { errorResponse } from "../utils/error.js";
-import { DEFAULT_THINKING_AG_SIGNATURE } from "../config/defaultThinkingSignature.js";
-import { getGeminiThoughtSignatureSync } from "../services/thoughtSignatureStore.js";
+import {
+  buildAntigravityRefusalReplayResponse,
+  fingerprintAntigravityRequest,
+  getActiveAntigravityRefusal,
+  getAntigravity429RequestBudget,
+  isAntigravityRefusalReplay,
+  rememberAntigravity429Refusal,
+} from "../services/antigravity429Guard.js";
 
 // Sanitize function name: Gemini requires [a-zA-Z_][a-zA-Z0-9_.:\-]{0,63}
 function sanitizeFunctionName(name) {
@@ -347,11 +353,28 @@ export class AntigravityExecutor extends BaseExecutor {
   async execute(args) {
     let result = await super.execute(args);
     if (result?.response?.status === HTTP_STATUS.RATE_LIMITED && !isImageModel(args.model)) {
-      const moved = moveSystemInstructionToContents(args.body);
-      if (moved && isAntigravityPromptRejection(result.response.status, await readBodyOnce(result.response))) {
-        args.log?.warn?.("ANTIGRAVITY", "System prompt rejected (fingerprinted third-party text not in ANTIGRAVITY_PROMPT_REWRITES); retrying with it in the first user turn");
-        args = { ...args, body: moved };
-        result = await super.execute(args);
+      const bodyText = await readBodyOnce(result.response);
+      const rejected = isAntigravityPromptRejection(result.response.status, bodyText);
+      const replayed = !rejected && isAntigravityRefusalReplay(result.response.status, bodyText);
+      if (rejected || replayed) {
+        if (rejected) {
+          this.rememberRefusal(result.transformedBody, args.credentials, result.response);
+        }
+        const moved = moveSystemInstructionToContents(args.body);
+        if (moved) {
+          args.log?.warn?.("ANTIGRAVITY", "System prompt rejected (fingerprinted third-party text not in ANTIGRAVITY_PROMPT_REWRITES); retrying with it in the first user turn");
+          const spent = getAntigravity429RequestBudget(args.body);
+          args = { ...args, body: moved };
+          const carried = getAntigravity429RequestBudget(moved);
+          carried.count = spent.count;
+          result = await super.execute(args);
+          if (
+            result?.response?.status === HTTP_STATUS.RATE_LIMITED
+            && isAntigravityPromptRejection(result.response.status, await readBodyOnce(result.response))
+          ) {
+            this.rememberRefusal(result.transformedBody, args.credentials, result.response);
+          }
+        }
       }
     }
     if (!result?.response?.ok) return result;
@@ -381,7 +404,7 @@ export class AntigravityExecutor extends BaseExecutor {
     return withGeminiLongDecode(result, { stream: args.stream, nextHop, signal: args.signal, log: args.log });
   }
 
-  beforeUpstreamFetch(transformedBody) {
+  beforeUpstreamFetch(transformedBody, { credentials }) {
     if (!transformedBody?.project) {
       return errorResponse(
         422,
@@ -391,12 +414,37 @@ export class AntigravityExecutor extends BaseExecutor {
         + "to bring its own GCP project)."
       );
     }
-    return null;
+    const active = getActiveAntigravityRefusal(this.refusalKey(transformedBody, credentials));
+    return active ? buildAntigravityRefusalReplayResponse(active) : null;
+  }
+
+  beforeUpstreamRetry(response, { body }) {
+    if (response.status !== HTTP_STATUS.RATE_LIMITED) return true;
+    const budget = getAntigravity429RequestBudget(body);
+    budget.count += 1;
+    return budget.count < budget.max;
+  }
+
+  rememberRefusal(transformedBody, credentials, response) {
+    rememberAntigravity429Refusal(
+      this.refusalKey(transformedBody, credentials),
+      this.parseRetryHeaders(response?.headers),
+    );
+  }
+
+  refusalKey(transformedBody, credentials) {
+    const accountId = credentials?.connectionId || credentials?.email || "unknown";
+    return fingerprintAntigravityRequest(accountId, transformedBody);
   }
 
   parseError(response, bodyText) {
     if (isAntigravityPromptRejection(response.status, bodyText)) {
       return { status: HTTP_STATUS.BAD_REQUEST, message: ANTIGRAVITY_PROMPT_REJECTED_MESSAGE };
+    }
+    if (isAntigravityRefusalReplay(response.status, bodyText)) {
+      let message = bodyText;
+      try { message = JSON.parse(bodyText)?.error?.message || bodyText; } catch {}
+      return { status: HTTP_STATUS.BAD_REQUEST, message };
     }
     if (bodyText) {
       try {
@@ -542,21 +590,8 @@ export class AntigravityExecutor extends BaseExecutor {
       if (c.parts?.some(p => p.functionResponse)) {
         role = "user";
       }
-      const parts = c.parts?.filter(p => {
-        if (p.thought && !p.functionCall) return false;
-        if (p.thoughtSignature && !p.functionCall && !p.text) return false;
-        return true;
-      });
-      let firstFunctionCallSeen = false;
-      const modifiedParts = parts?.map(p => {
-        if (!p.functionCall) return p;
-        const callId = p.functionCall.id;
-        const cachedSig = callId ? getGeminiThoughtSignatureSync(callId, sessionId, body.model || model) : null;
-        const callSig = p.thoughtSignature || cachedSig || (!firstFunctionCallSeen ? DEFAULT_THINKING_AG_SIGNATURE : undefined);
-        firstFunctionCallSeen = true;
-        return callSig ? { ...p, thoughtSignature: callSig } : p;
-      });
-      const nextParts = modifiedParts || [];
+      // Keep signed parts in their original position; unsigned thought text is not replayable.
+      const nextParts = c.parts?.filter(p => !p.thought || p.functionCall || p.thoughtSignature || p.thought_signature) || [];
       const hasFunctionResponse = nextParts.some(p => p?.functionResponse);
       const hasFunctionCall = nextParts.some(p => p?.functionCall);
       let finalParts = nextParts;
@@ -682,7 +717,7 @@ export class AntigravityExecutor extends BaseExecutor {
       generationConfig.maxOutputTokens = outputCap;
     }
 
-    const identity = buildIdeRequestIdentity({ body, request: { ...requestWithoutTools, contents, sessionId }, credentials, model, requestType: "agent" });
+    const identity = buildIdeRequestIdentity({ body, request: { ...requestWithoutTools, contents, sessionId }, credentials, model: body.model || model, requestType: "agent" });
     const callerLabels = (requestWithoutTools.labels && typeof requestWithoutTools.labels === "object" && !Array.isArray(requestWithoutTools.labels))
       ? requestWithoutTools.labels
       : {};

@@ -935,6 +935,7 @@ export function importLegacyHistory({ claudeDir, hermesDbPath } = {}) {
   if (targetHermesDb && fs.existsSync(targetHermesDb)) {
     let hdb = null;
     try {
+      const { DatabaseSync } = require("node:sqlite");
       hdb = new DatabaseSync(targetHermesDb, { readOnly: true });
       const tables = hdb
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")

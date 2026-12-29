@@ -6,7 +6,6 @@ import { toOpenAIUsage } from "../concerns/usage.js";
 import { reasoningDelta } from "../concerns/reasoning.js";
 import { encodeDataUri } from "../concerns/image.js";
 import { toOpenAIFinish } from "../concerns/finishReason.js";
-import { storeGeminiThoughtSignature } from "../../services/thoughtSignatureStore.js";
 
 // Build chunk meta for current gemini state
 function chunkMeta(state) {
@@ -14,16 +13,13 @@ function chunkMeta(state) {
 }
 
 // Build a tool_call chunk from a gemini functionCall part (shared by sig/non-sig branches)
-function emitFunctionCall(functionCall, state, signature = null) {
+function emitFunctionCall(functionCall, state) {
   const rawName = functionCall.name;
   // Restore original tool name from mapping (AG cloaking)
   const fcName = state.toolNameMap?.get(rawName) || rawName;
   const fcArgs = functionCall.args || {};
   const toolCallIndex = state.functionIndex++;
   const callId = functionCall.id || `${fcName}-${Date.now()}-${toolCallIndex}`;
-  if (signature) {
-    storeGeminiThoughtSignature(callId, signature, state.sessionId, state.model);
-  }
   const toolCall = {
     id: callId,
     index: toolCallIndex,
@@ -62,10 +58,6 @@ export function geminiToOpenAIResponse(chunk, state) {
   if (content?.parts) {
     for (const part of content.parts) {
       const isThought = part.thought === true;
-      const partSignature = part.thoughtSignature || part.thought_signature;
-      if (typeof partSignature === "string" && partSignature) {
-        state.pendingThoughtSignature = partSignature;
-      }
 
       // Text content. Gemini marks model-internal thinking with `thought: true`.
       // Some responses include a thoughtSignature, but Google AI Studio/Gemini API
@@ -81,9 +73,7 @@ export function geminiToOpenAIResponse(chunk, state) {
 
       // Function call
       if (part.functionCall) {
-        const signature = state.pendingThoughtSignature || null;
-        results.push(emitFunctionCall(part.functionCall, state, signature));
-        state.pendingThoughtSignature = null;
+        results.push(emitFunctionCall(part.functionCall, state));
       }
 
       // Inline data (images)

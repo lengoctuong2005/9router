@@ -136,13 +136,13 @@ function truncateCompactText(value, limit = 3000, head = 1800, tail = 800) {
   return `${value.slice(0, head)}\n...[truncated]...\n${value.slice(-tail)}`;
 }
 
-function isDataUri(url) {
-  return typeof url === "string" && url.startsWith("data:");
+function isMediaUrlOversized(url) {
+  return typeof url === "string" && url.startsWith("data:") && url.length > 4096;
 }
 
 function stripBlockIfMedia(block, textType = "text") {
   if (!block || typeof block !== "object") return null;
-  if (block.type === "image_url" && isDataUri(block.image_url?.url)) {
+  if (block.type === "image_url" && isMediaUrlOversized(block.image_url?.url)) {
     return { type: textType, text: "[omitted historical image]" };
   }
   if ((block.type === "image" || block.type === "document") && block.source?.type === "base64") {
@@ -154,14 +154,15 @@ function stripBlockIfMedia(block, textType = "text") {
   if (block.type === "file" && block.file?.file_data) {
     return { type: textType, text: "[omitted historical file]" };
   }
-  if (block.type === "input_image" && (isDataUri(block.image_url) || block.source?.type === "base64")) {
+  if (block.type === "input_image" && (isMediaUrlOversized(block.image_url) || block.source?.type === "base64")) {
     return { type: textType, text: "[omitted historical image]" };
   }
   if (block.type === "input_file" && block.file_data) {
     return { type: textType, text: "[omitted historical file]" };
   }
   if (block.inlineData && typeof block.inlineData.data === "string") {
-    return { text: "[omitted historical media]" };
+    const mime = block.inlineData.mime_type || block.inlineData.mimeType || "media";
+    return { text: `[omitted historical ${mime}]` };
   }
   return null;
 }
@@ -180,12 +181,12 @@ function isToolResultItem(item) {
     || item?.type === "function_call_output";
 }
 
-function dropHistoryMiddle(items, keepTail) {
+export function dropHistoryMiddle(items, keepTail) {
   if (!Array.isArray(items)) return false;
   let start = 1;
   let end = items.length - keepTail;
   while (start < end && (isToolCallItem(items[start - 1]) || isToolResultItem(items[start]))) start++;
-  while (end < items.length - 1 && (isToolCallItem(items[end - 1]) || isToolResultItem(items[end]))) end++;
+  while (end > start && (isToolCallItem(items[end - 1]) || isToolResultItem(items[end]))) end--;
   if (end <= start) return false;
   items.splice(start, end - start);
   return true;
@@ -331,10 +332,10 @@ export function compactBodyFor413Retry(body, { aggressive = false } = {}) {
   if (compactArrayContainer(body.contents, { aggressive, textLimit, isGemini: true })) mutated = true;
   if (compactArrayContainer(body.request?.contents, { aggressive, textLimit, isGemini: true })) mutated = true;
   if (compactArrayContainer(body.input, { aggressive, textLimit, isResponses: true })) mutated = true;
-  if (!mutated && dropHistoryMiddle(body.messages, 3)) mutated = true;
-  if (!mutated && dropHistoryMiddle(body.contents, 3)) mutated = true;
-  if (!mutated && dropHistoryMiddle(body.request?.contents, 3)) mutated = true;
-  if (!mutated && dropHistoryMiddle(body.input, 3)) mutated = true;
+  if (aggressive && !mutated && dropHistoryMiddle(body.messages, 3)) mutated = true;
+  if (aggressive && !mutated && dropHistoryMiddle(body.contents, 3)) mutated = true;
+  if (aggressive && !mutated && dropHistoryMiddle(body.request?.contents, 3)) mutated = true;
+  if (aggressive && !mutated && dropHistoryMiddle(body.input, 3)) mutated = true;
   return mutated;
 }
 

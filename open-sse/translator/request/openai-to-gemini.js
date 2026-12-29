@@ -20,8 +20,6 @@ import { deriveSessionId, toNumericSessionId } from "../../utils/sessionManager.
 import { ROLE, GEMINI_ROLE, OPENAI_BLOCK, CLAUDE_BLOCK } from "../schema/index.js";
 import { isGemini4Model } from "../../providers/capabilities.js";
 import { sanitizeGemini4Request } from "../concerns/gemini4Guard.js";
-import { DEFAULT_THINKING_AG_SIGNATURE, DEFAULT_THINKING_GEMINI_CLI_SIGNATURE } from "../../config/defaultThinkingSignature.js";
-import { getGeminiThoughtSignatureSync } from "../../services/thoughtSignatureStore.js";
 
 // Sanitize function names for Gemini API.
 // Gemini requires: starts with [a-zA-Z_], followed by [a-zA-Z0-9_.:\-], max 64 chars.
@@ -75,7 +73,7 @@ function createToolCallIdUniquifier() {
 }
 
 // Core: Convert OpenAI request to Gemini format (base for all variants)
-function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG_SIGNATURE, sessionId = null) {
+function openaiToGeminiBase(model, body, stream) {
   const result = {
     model: model,
     contents: [],
@@ -179,14 +177,10 @@ function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG
 
         if (msg.tool_calls && Array.isArray(msg.tool_calls)) {
           const toolCallIds = [];
-          let firstFunctionCallSeen = false;
           for (const tc of msg.tool_calls) {
             if (tc.type !== OPENAI_BLOCK.FUNCTION) continue;
 
             const args = tryParseJSON(tc.function?.arguments || "{}");
-            const cachedSig = tc.id ? getGeminiThoughtSignatureSync(tc.id, sessionId, model) : null;
-            const callSig = cachedSig || (!firstFunctionCallSeen ? signature : undefined);
-            firstFunctionCallSeen = true;
             const emitId = toolCallIdUniquifier.next(tc.id);
 
             const part = {
@@ -196,9 +190,6 @@ function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG
                 args: args
               }
             };
-            if (callSig) {
-              part.thoughtSignature = callSig;
-            }
             parts.push(part);
             // The NAME travels with the pair for the same reason the id does:
             // tcID2Name is a conversation-wide id->name map, so a later call
@@ -309,12 +300,12 @@ function openaiToGeminiBase(model, body, stream, signature = DEFAULT_THINKING_AG
 
 // OpenAI -> Gemini (standard API)
 export function openaiToGeminiRequest(model, body, stream, credentials = null) {
-  return openaiToGeminiBase(model, body, stream, DEFAULT_THINKING_AG_SIGNATURE, credentials?._clientSessionId);
+  return openaiToGeminiBase(model, body, stream);
 }
 
 // OpenAI -> Gemini CLI (Cloud Code Assist)
 export function openaiToGeminiCLIRequest(model, body, stream, credentials = null) {
-  const gemini = openaiToGeminiBase(model, body, stream, DEFAULT_THINKING_GEMINI_CLI_SIGNATURE, credentials?._clientSessionId);
+  const gemini = openaiToGeminiBase(model, body, stream);
   // Thinking is normalized centrally by applyThinking (thinkingUnified.js) after translation.
 
   // Clean schema for tools
@@ -376,7 +367,7 @@ function wrapInCloudCodeEnvelope(model, geminiCLI, credentials = null, isAntigra
 }
 
 // Wrap Claude format in Cloud Code envelope for Antigravity
-function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = null, signature = DEFAULT_THINKING_AG_SIGNATURE) {
+function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = null) {
   // No fabricated project for Antigravity — the executor fails fast on an empty one.
   const projectId = credentials?.projectId || "";
 
@@ -420,13 +411,10 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
       const parts = [];
 
       if (Array.isArray(msg.content)) {
-        let firstToolUseSeen = false;
         for (const block of msg.content) {
           if (block.type === CLAUDE_BLOCK.TEXT) {
             parts.push({ text: block.text });
           } else if (block.type === CLAUDE_BLOCK.TOOL_USE) {
-            const callSig = !firstToolUseSeen ? signature : undefined;
-            firstToolUseSeen = true;
             const emittedId = uniquifier.next(block.id);
             if (block.id) {
               (remappedIdsQueue[block.id] ||= []).push(emittedId);
@@ -439,9 +427,6 @@ function wrapInCloudCodeEnvelopeForClaude(model, claudeRequest, credentials = nu
                 args: block.input || {}
               }
             };
-            if (callSig) {
-              part.thoughtSignature = callSig;
-            }
             parts.push(part);
           } else if (block.type === CLAUDE_BLOCK.TOOL_RESULT) {
             let content = block.content;

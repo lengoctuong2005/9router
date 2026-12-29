@@ -414,49 +414,7 @@ function fitBridgeToBudget(summary, maxChars) {
   return BRIDGE_PREFIX;
 }
 
-function isAssistantTurn(msg) {
-  return msg?.role === "assistant" || msg?.role === "model" || msg?.type === "function_call";
-}
-
-function isToolResponseTurn(msg) {
-  if (!msg) return false;
-  if (msg.role === "tool" || msg.type === "function_call_output") return true;
-  if (msg.role === "user" && Array.isArray(msg.content) && msg.content.some((b) => b?.type === "tool_result" || b?.type === "function_call_output")) return true;
-  if (Array.isArray(msg.parts) && msg.parts.some((p) => p?.functionResponse)) return true;
-  return false;
-}
-
-function hasAssistantToolCalls(msg) {
-  if (!msg) return false;
-  if (msg.type === "function_call") return true;
-  if (msg.role !== "assistant" && msg.role !== "model") return false;
-  if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) return true;
-  if (Array.isArray(msg.content) && msg.content.some((b) => b?.type === "tool_use" || b?.type === "function_call")) return true;
-  if (Array.isArray(msg.parts) && msg.parts.some((p) => p?.functionCall)) return true;
-  return false;
-}
-
-function popAtomicHeadTurn(head, contentOf) {
-  if (head.length === 0) return 0;
-  let removedChars = 0;
-  const last = head[head.length - 1];
-  if (isToolResponseTurn(last)) {
-    while (head.length > 0 && isToolResponseTurn(head[head.length - 1])) {
-      const m = head.pop();
-      removedChars += blockLength(contentOf(m));
-    }
-    if (head.length > 0 && hasAssistantToolCalls(head[head.length - 1])) {
-      const m = head.pop();
-      removedChars += blockLength(contentOf(m));
-    }
-  } else {
-    const m = head.pop();
-    removedChars += blockLength(contentOf(m));
-  }
-  return removedChars;
-}
-
-function stripHistoryWithToolPairing(body, contextWindow, opts = {}) {
+export function stripHistoryForContext(body, contextWindow, opts = {}) {
   const key = Array.isArray(body.messages) ? "messages"
     : Array.isArray(body.input) ? "input"
     : Array.isArray(body.contents) ? "contents"
@@ -578,97 +536,6 @@ function stripHistoryWithToolPairing(body, contextWindow, opts = {}) {
   }
 
   const head = headUnits.flat();
-  const droppedTurns = older.slice(head.length);
-  const archiveRef = archiveDroppedTurns(droppedTurns, opts);
-  const summary = extractStructuredSummary(droppedTurns, archiveRef);
-  const available = Math.max(0, Math.floor(budgetChars - total));
-  const bridgeText = fitBridgeToBudget(summary, available);
-
-  if (!bridgeText) {
-    return { ...body, [key]: [...systemMsgs, ...head, ...tail] };
-  }
-
-  const bridgeMsg = key === "contents"
-    ? { role: "user", parts: [{ text: bridgeText }] }
-    : { role: "user", content: bridgeText };
-
-  return { ...body, [key]: [...systemMsgs, ...head, bridgeMsg, ...tail] };
-}
-
-export function stripHistoryForContext(body, contextWindow, opts = {}) {
-  const key = Array.isArray(body.messages) ? "messages"
-    : Array.isArray(body.input) ? "input"
-    : Array.isArray(body.contents) ? "contents"
-    : null;
-  if (!key) return body;
-  const arr = body[key];
-  if (!arr || arr.length === 0) return body;
-  const hasToolItems = arr.some((m) => isToolCallItem(m) || isToolResultItem(m));
-  if (hasToolItems && !hasParallelToolTurnAtBoundary(arr.filter((m) => !isSystemItem(m)))) return stripHistoryWithToolPairing(body, contextWindow, opts);
-  return stripHistoryPlainText(body, contextWindow, opts);
-}
-
-function hasParallelToolTurnAtBoundary(rest) {
-  const lastAssistant = rest.findLastIndex((m) => isAssistantTurn(m));
-  for (let s = 0; s < rest.length; s++) {
-    if (!isToolCallItem(rest[s]) || getToolCallIds(rest[s]).length < 2) continue;
-    let e = s + 1;
-    while (e < rest.length && isToolResultItem(rest[e])) e++;
-    if ((s < HEAD_KEEP && HEAD_KEEP < e) || s === lastAssistant) return true;
-  }
-  return false;
-}
-
-function stripHistoryPlainText(body, contextWindow, opts = {}) {
-  const key = Array.isArray(body.messages) ? "messages"
-    : Array.isArray(body.input) ? "input"
-    : Array.isArray(body.contents) ? "contents"
-    : null;
-  if (!key) return body;
-  const arr = body[key];
-  if (!arr || arr.length === 0) return body;
-
-  const isSystem = (r) => r === "system" || r === "developer";
-  const systemMsgs = arr.filter((m) => isSystem(m?.role));
-  const rest = arr.filter((m) => !isSystem(m?.role));
-  if (rest.length === 0) return body;
-
-  let i = rest.length - 1;
-  while (i >= 0 && !isAssistantTurn(rest[i])) i--;
-  let tail = rest.slice(i + 1);
-  let older = rest.slice(0, i + 1);
-  if (i >= 0 && tail.length > 0 && isToolResponseTurn(tail[0]) && hasAssistantToolCalls(rest[i])) {
-    tail = rest.slice(i);
-    older = rest.slice(0, i);
-  }
-  if (older.length === 0) return body;
-
-  const contentOf = (m) => m.content ?? m.parts ?? m.output ?? m.arguments;
-  const budgetChars = (contextWindow || 200000) * 0.8 * CHARS_PER_TOKEN;
-
-  let headEnd = Math.min(HEAD_KEEP, older.length);
-  if (headEnd > 0 && headEnd < older.length && isToolResponseTurn(older[headEnd])) {
-    if (hasAssistantToolCalls(older[headEnd - 1]) || isToolResponseTurn(older[headEnd - 1])) {
-      while (headEnd < older.length && isToolResponseTurn(older[headEnd])) {
-        headEnd++;
-      }
-    }
-  }
-  const headKept = older.slice(0, headEnd);
-  let total = systemMsgs.concat(headKept, tail).reduce((s, m) => s + blockLength(contentOf(m)), 0);
-
-  let head = headKept;
-  while (total > budgetChars && head.length > 0) {
-    total -= popAtomicHeadTurn(head, contentOf);
-  }
-
-  if (head.length === older.length) return body;
-
-  const reserveForBridge = Math.min(240, Math.floor(budgetChars * 0.25));
-  while (head.length > 0 && total + reserveForBridge > budgetChars && budgetChars >= reserveForBridge * 2) {
-    total -= popAtomicHeadTurn(head, contentOf);
-  }
-
   const droppedTurns = older.slice(head.length);
   const archiveRef = archiveDroppedTurns(droppedTurns, opts);
   const summary = extractStructuredSummary(droppedTurns, archiveRef);

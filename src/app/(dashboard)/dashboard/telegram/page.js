@@ -16,8 +16,9 @@ export default function TelegramPage() {
   const [saving, setSaving] = useState(false);
   const [actionLoading, setActionLoading] = useState("");
   const [statusMsg, setStatusMsg] = useState({ type: "", text: "" });
-  const [pollError, setPollError] = useState("");
-  const pollStoppedRef = useRef(false);
+  const hasHydratedRef = useRef(false);
+  const chatIdsDirtyRef = useRef(false);
+  const pollErrorActiveRef = useRef(false);
 
   const [form, setForm] = useState({
     enabled: false,
@@ -27,7 +28,7 @@ export default function TelegramPage() {
     claudeEnabled: true,
     claudeModel: "",
     claudePermissionMode: "acceptEdits",
-    terminalEnabled: true,
+    terminalEnabled: false,
   });
 
   const [configMeta, setConfigMeta] = useState({
@@ -35,17 +36,30 @@ export default function TelegramPage() {
     maskedToken: "",
     tokenSource: "none",
     allowedChatIds: [],
+    claudeEnabled: true,
+    terminalEnabled: false,
   });
   const [runtime, setRuntime] = useState(null);
 
+  const syncMeta = useCallback((config, nextRuntime) => {
+    if (config) {
+      setConfigMeta({
+        configured: Boolean(config.configured),
+        maskedToken: config.maskedToken || "",
+        tokenSource: config.tokenSource || "none",
+        allowedChatIds: config.allowedChatIds || [],
+        claudeEnabled: config.claudeEnabled !== false,
+        terminalEnabled: config.terminalEnabled === true,
+      });
+    }
+    setRuntime(nextRuntime || null);
+  }, []);
+
   const applyPayload = useCallback((data) => {
     if (!data?.config) return;
-    setConfigMeta({
-      configured: Boolean(data.config.configured),
-      maskedToken: data.config.maskedToken || "",
-      tokenSource: data.config.tokenSource || "none",
-      allowedChatIds: data.config.allowedChatIds || [],
-    });
+    syncMeta(data.config, data.runtime);
+    hasHydratedRef.current = true;
+    chatIdsDirtyRef.current = false;
     setForm((prev) => ({
       ...prev,
       enabled: Boolean(data.config.enabled),
@@ -54,66 +68,68 @@ export default function TelegramPage() {
       claudeEnabled: data.config.claudeEnabled !== false,
       claudeModel: data.config.claudeModel || "",
       claudePermissionMode: data.config.claudePermissionMode || "acceptEdits",
-      terminalEnabled: data.config.terminalEnabled !== false,
+      terminalEnabled: data.config.terminalEnabled === true,
     }));
-    setRuntime(data.runtime || null);
-  }, []);
+  }, [syncMeta]);
 
-  const fetchStatus = useCallback(async (initial = false) => {
-    if (pollStoppedRef.current) return;
-    if (!initial && typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  const fetchStatus = useCallback(async (forceHydrate = false) => {
     try {
       const res = await fetch("/api/telegram", { cache: "no-store" });
-      if (res.status === 401 || res.status === 403) {
-        pollStoppedRef.current = true;
-        throw new Error(`HTTP ${res.status}`);
-      }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      setPollError("");
-      if (initial) applyPayload(data);
-      else setRuntime(data.runtime || null);
-    } catch (err) {
-      const msg = err?.message || "Failed to load Telegram status";
-      if (initial) {
-        setStatusMsg({ type: "error", text: msg });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (forceHydrate || !hasHydratedRef.current) {
+        applyPayload(data);
       } else {
-        setPollError(msg);
+        syncMeta(data.config, data.runtime);
+        if (!chatIdsDirtyRef.current && data.config) {
+          setForm((prev) => ({
+            ...prev,
+            allowedChatIdsText: (data.config.allowedChatIds || []).join(", "),
+          }));
+        }
+      }
+      if (pollErrorActiveRef.current) {
+        pollErrorActiveRef.current = false;
+        setStatusMsg({ type: "", text: "" });
+      }
+    } catch (err) {
+      if (forceHydrate || !hasHydratedRef.current) {
+        pollErrorActiveRef.current = true;
+        setStatusMsg({ type: "error", text: err?.message || "Failed to load Telegram status" });
       }
     } finally {
       setLoading(false);
     }
-  }, [applyPayload]);
+  }, [applyPayload, syncMeta]);
 
   useEffect(() => {
     const initTimer = setTimeout(() => {
       fetchStatus(true);
     }, 0);
     const timer = setInterval(() => {
-      if (pollStoppedRef.current) {
-        clearInterval(timer);
-        return;
-      }
-      if (typeof document === "undefined" || document.visibilityState !== "hidden") {
-        fetchStatus(false);
-      }
+      if (typeof document !== "undefined" && document.hidden) return;
+      fetchStatus(false);
     }, 10000);
-    const onVisibilityChange = () => {
-      if (!pollStoppedRef.current && document.visibilityState === "visible") {
-        fetchStatus(false);
-      }
+    const onVisibleOrFocus = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      fetchStatus(false);
     };
-    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onVisibleOrFocus);
+    document.addEventListener("visibilitychange", onVisibleOrFocus);
     return () => {
       clearTimeout(initTimer);
       clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onVisibleOrFocus);
+      document.removeEventListener("visibilitychange", onVisibleOrFocus);
     };
   }, [fetchStatus]);
+
+  const busy = saving || Boolean(actionLoading);
 
   const runAction = async (action, extra = {}) => {
     setActionLoading(action);
     setStatusMsg({ type: "", text: "" });
+    pollErrorActiveRef.current = false;
     try {
       const res = await fetch("/api/telegram", {
         method: "POST",
@@ -122,8 +138,25 @@ export default function TelegramPage() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
-      if (data.config) applyPayload(data);
-      if (action === "start" && extra.botToken) {
+      if (data.config) {
+        if (action === "save" || action === "removeChatId" || !hasHydratedRef.current) {
+          applyPayload(data);
+        } else {
+          syncMeta(data.config, data.runtime);
+          if (action === "start" || action === "stop" || action === "restart") {
+            setForm((prev) => ({ ...prev, enabled: Boolean(data.config.enabled) }));
+          }
+          if (!chatIdsDirtyRef.current) {
+            setForm((prev) => ({
+              ...prev,
+              allowedChatIdsText: (data.config.allowedChatIds || []).join(", "),
+            }));
+          }
+        }
+      } else if (data.runtime !== undefined) {
+        setRuntime(data.runtime);
+      }
+      if ((action === "start" && extra.botToken) || (action === "save" && extra.clearToken)) {
         setForm((prev) => ({ ...prev, botToken: "" }));
       }
       if (action === "testToken" && data.bot) {
@@ -144,6 +177,7 @@ export default function TelegramPage() {
     e.preventDefault();
     setSaving(true);
     setStatusMsg({ type: "", text: "" });
+    pollErrorActiveRef.current = false;
     try {
       const res = await fetch("/api/telegram", {
         method: "POST",
@@ -174,7 +208,15 @@ export default function TelegramPage() {
 
   if (loading) {
     return (
-      <div className="p-6 text-sm text-text-muted">Loading Telegram control panel...</div>
+      <div className="flex flex-col gap-6 max-w-4xl animate-pulse" aria-busy="true">
+        <div className="h-12 rounded-lg bg-surface-2" />
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="h-24 rounded-lg bg-surface-2" />
+          <div className="h-24 rounded-lg bg-surface-2" />
+          <div className="h-24 rounded-lg bg-surface-2" />
+        </div>
+        <div className="h-80 rounded-lg bg-surface-2" />
+      </div>
     );
   }
 
@@ -184,7 +226,7 @@ export default function TelegramPage() {
         <div>
           <h1 className="text-xl font-semibold text-text-main">Telegram Control Bot</h1>
           <p className="text-sm text-text-muted">
-            Monitor usage, request details, and quotas, plus run an always-on Claude session and interactive terminal via Telegram.
+            Monitor usage, request details, and quotas, plus run per-chat Claude sessions and interactive terminals via Telegram.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -192,14 +234,14 @@ export default function TelegramPage() {
             <Button
               variant="outline"
               onClick={() => runAction("stop")}
-              disabled={Boolean(actionLoading)}
+              disabled={busy}
             >
               Stop Bot
             </Button>
           ) : (
             <Button
               onClick={() => runAction("start", form.botToken.trim() ? { botToken: form.botToken.trim() } : {})}
-              disabled={Boolean(actionLoading) || (!configMeta?.configured && !form.botToken.trim())}
+              disabled={busy || (!configMeta.configured && !form.botToken.trim())}
             >
               Start Bot
             </Button>
@@ -207,7 +249,7 @@ export default function TelegramPage() {
           <Button
             variant="ghost"
             onClick={() => runAction("restart")}
-            disabled={Boolean(actionLoading) || !configMeta.configured}
+            disabled={busy || !configMeta.configured}
           >
             Restart
           </Button>
@@ -226,12 +268,6 @@ export default function TelegramPage() {
         </div>
       )}
 
-      {pollError && (
-        <div className="px-4 py-2 rounded-lg text-xs border bg-amber-500/10 border-amber-500/30 text-amber-500">
-          Background status refresh failed: {pollError}
-        </div>
-      )}
-
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <Card padding="md">
           <div className="text-xs uppercase tracking-wider text-text-muted mb-1">Bot Listener</div>
@@ -246,38 +282,61 @@ export default function TelegramPage() {
         <Card padding="md">
           <div className="flex items-center justify-between gap-2 mb-1">
             <span className="text-xs uppercase tracking-wider text-text-muted">Always-On Claude</span>
-            <button
-              type="button"
-              onClick={() => runAction("restartClaude")}
-              disabled={Boolean(actionLoading) || !runtime?.running || !form.claudeEnabled}
-              className="text-xs text-primary hover:underline cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:no-underline"
-            >
-              Restart
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => runAction("stopClaude")}
+                disabled={busy || !runtime?.claude?.running}
+                className="text-xs text-red-500 hover:underline cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                Stop
+              </button>
+              <button
+                type="button"
+                onClick={() => runAction("restartClaude")}
+                disabled={busy || !runtime?.running || !configMeta.claudeEnabled}
+                className="text-xs text-primary hover:underline cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                Restart
+              </button>
+            </div>
           </div>
           <div className="text-sm font-semibold text-text-main">
-            {runtime?.claude?.running ? `Running (PID ${runtime.claude.pid})` : "Standby"}
+            {runtime?.claude?.running ? `Running (${runtime.claude.activeChats || 1} active, PID ${runtime.claude.pid})` : "Standby"}
           </div>
           <div className="text-xs text-text-muted mt-1">
             Turns: {runtime?.claude?.turnCount || 0} {runtime?.claude?.busy ? "• Thinking" : ""}
           </div>
+          {runtime?.claude?.lastError && (
+            <div className="text-xs text-red-500 mt-1 break-words">{runtime.claude.lastError}</div>
+          )}
         </Card>
 
         <Card padding="md">
           <div className="flex items-center justify-between gap-2 mb-1">
             <span className="text-xs uppercase tracking-wider text-text-muted">Persistent Terminal</span>
-            <button
-              type="button"
-              onClick={() => runAction("restartTerminal")}
-              disabled={Boolean(actionLoading) || !runtime?.running || !form.terminalEnabled}
-              className="text-xs text-primary hover:underline cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:no-underline"
-            >
-              Restart
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => runAction("stopTerminal")}
+                disabled={busy || !runtime?.terminal?.running}
+                className="text-xs text-red-500 hover:underline cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                Stop
+              </button>
+              <button
+                type="button"
+                onClick={() => runAction("restartTerminal")}
+                disabled={busy || !runtime?.running || !configMeta.terminalEnabled}
+                className="text-xs text-primary hover:underline cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                Restart
+              </button>
+            </div>
           </div>
           <div className="text-sm font-semibold text-text-main">
             {runtime?.terminal?.running
-              ? `Running (${runtime.terminal.mode.toUpperCase()} PID ${runtime.terminal.pid})`
+              ? `Running (${runtime.terminal.activeChats || 1} active, ${runtime.terminal.mode.toUpperCase()} PID ${runtime.terminal.pid})`
               : "Standby"}
           </div>
           <div className="text-xs text-text-muted mt-1 truncate" title={runtime?.terminal?.workDir || ""}>
@@ -292,10 +351,10 @@ export default function TelegramPage() {
             checked={form.enabled}
             onChange={(val) => setForm((prev) => ({ ...prev, enabled: val }))}
             label="Enable Telegram Bot on Startup"
-            description="Automatically connect bot, Claude session, and terminal shell when 9Router starts."
+            description="Automatically start the Telegram bot listener when 9Router launches."
           />
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
             <div className="md:col-span-2">
               <Input
                 id="telegram-bot-token"
@@ -311,38 +370,49 @@ export default function TelegramPage() {
               type="button"
               variant="outline"
               onClick={() => runAction("testToken", { botToken: form.botToken })}
-              disabled={Boolean(actionLoading)}
+              disabled={busy}
             >
               Test Token
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => runAction("save", { clearToken: true })}
+              disabled={busy || configMeta.tokenSource !== "db"}
+            >
+              Clear Token
             </Button>
           </div>
 
           <div className="flex flex-col gap-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label htmlFor="allowed-chats" className="text-sm font-medium text-text-main">
-                Allowed Chat IDs
+                Allowed Private Chat IDs
               </label>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 onClick={() => runAction("generatePairCode")}
-                disabled={Boolean(actionLoading)}
+                disabled={busy}
               >
                 Generate 1-Time Pair Code
               </Button>
             </div>
             <Input
               id="allowed-chats"
-              placeholder="e.g. 123456789, -100987654321"
+              placeholder="e.g. 123456789, 987654321"
               value={form.allowedChatIdsText}
-              onChange={(e) => setForm((prev) => ({ ...prev, allowedChatIdsText: e.target.value }))}
-              hint="Fail-closed: only listed Telegram chats can run commands. Or send /pair <CODE> in Telegram."
+              onChange={(e) => {
+                chatIdsDirtyRef.current = true;
+                setForm((prev) => ({ ...prev, allowedChatIdsText: e.target.value }));
+              }}
+              hint="Fail-closed: only listed private 1-on-1 Telegram chats can run commands, or pair with /pair <CODE>."
             />
             {runtime?.activePairing && (
               <div className="p-3 rounded-lg bg-primary/10 border border-primary/20 text-sm text-text-main flex items-center justify-between">
                 <span>
-                  Send in Telegram: <code className="font-mono font-semibold">/pair {runtime.activePairing.code}</code>
+                  Send in private Telegram chat: <code className="font-mono font-semibold">/pair {runtime.activePairing.code}</code>
                 </span>
                 <span className="text-xs text-text-muted">Expires in 10m</span>
               </div>
@@ -357,8 +427,9 @@ export default function TelegramPage() {
                     {id}
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={() => runAction("removeChatId", { chatId: id })}
-                      className="text-text-muted hover:text-red-500 cursor-pointer"
+                      className="text-text-muted hover:text-red-500 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                       aria-label={`Remove ${id}`}
                     >
                       ×
@@ -383,7 +454,7 @@ export default function TelegramPage() {
                 checked={form.claudeEnabled}
                 onChange={(val) => setForm((prev) => ({ ...prev, claudeEnabled: val }))}
                 label="Always-On Claude Bridge"
-                description="Keep a persistent Claude CLI session open for /claude and /c."
+                description="Keep a per-chat persistent Claude CLI session open for /claude and /c."
               />
               <Input
                 id="claude-model"
@@ -416,19 +487,19 @@ export default function TelegramPage() {
                 checked={form.terminalEnabled}
                 onChange={(val) => setForm((prev) => ({ ...prev, terminalEnabled: val }))}
                 label="Interactive Terminal PTY"
-                description="Keep a persistent shell session open for /term and /sh."
+                description="Keep a per-chat persistent shell session open for /term and /sh."
               />
               <div className="p-3 rounded-lg bg-surface-2 text-xs text-text-muted leading-relaxed">
-                <div className="font-semibold text-text-main mb-1">Telegram Commands</div>
-                <div><code>/usage</code>, <code>/details</code>, <code>/quota</code>, <code>/req</code>, <code>/logs</code></div>
-                <div><code>/claude</code> (always-on chat), <code>/c &lt;prompt&gt;</code>, <code>/claude_stop</code></div>
-                <div><code>/term</code> (interactive shell), <code>/sh &lt;cmd&gt;</code>, <code>/ctrlc</code></div>
+                <div className="font-semibold text-text-main mb-1">Telegram Commands (Menu at left of chat bar)</div>
+                <div><code>/usage</code>, <code>/details</code>, <code>/quota</code>, <code>/req</code>, <code>/logs</code>, <code>/status</code></div>
+                <div><code>/claude</code>, <code>/c &lt;prompt&gt;</code>, <code>/claude_stop</code>, <code>/claude_kill</code>, <code>/claude_reset</code></div>
+                <div><code>/term</code>, <code>/sh &lt;cmd&gt;</code>, <code>/ctrlc</code>, <code>/term_stop</code>, <code>/term_reset</code></div>
               </div>
             </div>
           </div>
 
           <div className="flex justify-end gap-2 pt-2">
-            <Button type="submit" disabled={saving}>
+            <Button type="submit" disabled={busy}>
               {saving ? "Saving..." : "Save Configuration"}
             </Button>
           </div>

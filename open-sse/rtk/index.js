@@ -68,13 +68,13 @@ function buildToolNameMap(items) {
 }
 
 // Compress tool_result content in-place. Returns stats or null if disabled/failed.
-export function compressMessages(body, enabled, { errorExtract = false } = {}) {
+export function compressMessages(body, enabled) {
   if (!enabled) return null;
   if (!body) return null;
 
   // Kiro format: conversationState.history + conversationState.currentMessage
   if (body.conversationState) {
-    return compressKiroFormat(body, enabled, { errorExtract });
+    return compressKiroFormat(body, enabled);
   }
 
   // Support both OpenAI/Claude "messages" and OpenAI Responses "input"
@@ -131,9 +131,9 @@ export function compressMessages(body, enabled, { errorExtract = false } = {}) {
         const block = msg.content[j];
         if (!block || block.type !== "tool_result") continue;
         if (block.is_error === true) {
-          if (errorExtract && typeof block.content === "string") {
+          if (typeof block.content === "string") {
             block.content = compressErrorText(block.content, stats, "claude-error-string");
-          } else if (errorExtract && Array.isArray(block.content)) {
+          } else if (Array.isArray(block.content)) {
             for (let k = 0; k < block.content.length; k++) {
               const part = block.content[k];
               if (part && part.type === "text" && typeof part.text === "string") {
@@ -167,7 +167,7 @@ export function compressMessages(body, enabled, { errorExtract = false } = {}) {
 }
 
 // Compress Kiro format: conversationState.history[].userInputMessage.userInputMessageContext.toolResults[].content[].text
-function compressKiroFormat(body, enabled, { errorExtract = false } = {}) {
+function compressKiroFormat(body, enabled) {
   const stats = { bytesBefore: 0, bytesAfter: 0, hits: [], cacheHits: 0 };
   try {
     const state = body.conversationState;
@@ -181,7 +181,7 @@ function compressKiroFormat(body, enabled, { errorExtract = false } = {}) {
 
       for (const tr of toolResults) {
         if (tr.status === "error") {
-          if (errorExtract && Array.isArray(tr.content)) {
+          if (Array.isArray(tr.content)) {
             for (const part of tr.content) {
               if (part && typeof part.text === "string") {
                 part.text = compressErrorText(part.text, stats, "kiro-error-tool-result");

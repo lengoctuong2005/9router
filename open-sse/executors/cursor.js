@@ -24,7 +24,7 @@ import { SSE_DONE, SSE_HEADERS } from "../utils/sseConstants.js";
 import { chatChunkSse, sseChunk } from "../utils/sse.js";
 import { FORMATS } from "../translator/formats.js";
 import { ROLE, OPENAI_BLOCK } from "../translator/schema/index.js";
-import { proxyAwareFetch } from "../utils/proxyFetch.js";
+import { proxyAwareFetch, resolveConnectionProxyUrl } from "../utils/proxyFetch.js";
 import http from "http";
 import tls from "tls";
 import zlib from "zlib";
@@ -260,26 +260,31 @@ export function encodeKvClientMessage(kvId, resultField, resultPayload, metadata
   return wrapConnectRPCFrame(agentMessage(3, concatBuffers(...parts)));
 }
 
-// The AgentService h2 path bypasses proxyAwareFetch (Node http2 duplex, no
-// dispatcher), so the strict-proxy guarantee that proxyFetch enforces for
-// regular fetch never applies here. Until h2 proxying lands (see #3276),
-// honor just the policy side: when a proxy is intended AND strict AND cannot
-// be resolved for this request, fail closed instead of silently opening a
-// direct socket that exposes the host's real IP — the exact leak strict mode
-// exists to prevent (#4333). Non-strict callers keep today's direct behavior.
-const proxyIntentFailed = (proxyOptions) => {
+// AgentService is HTTP/2-only, so it cannot use proxyAwareFetch. A resolved
+// strict HTTP proxy is tunneled with CONNECT, then TLS ALPN h2 on that socket.
+// When a proxy is intended AND strict AND no URL resolves (empty pool, noProxy
+// bypass), fail closed instead of opening a direct socket that exposes the
+// host IP (#4333). Non-strict callers keep today's direct connection.
+// A vercel relay still rides plain fetch and stays off this path.
+const proxyIntended = (proxyOptions) => Boolean(
+  proxyOptions?.proxyPoolId
+  || proxyOptions?.enabled === true
+  || proxyOptions?.connectionProxyEnabled === true
+  || (proxyOptions?.url || proxyOptions?.connectionProxyUrl || "").trim().length > 0,
+);
+
+function strictAgentProxyUrl(proxyOptions, targetUrl) {
+  if (proxyOptions?.strictProxy !== true) return null;
+  if (proxyOptions?.vercelRelayUrl) return null;
+  if (!proxyIntended(proxyOptions)) return null;
+  return resolveConnectionProxyUrl(targetUrl, { ...proxyOptions, enabled: true });
+}
+
+const proxyIntentFailed = (proxyOptions, targetUrl) => {
   if (proxyOptions?.strictProxy !== true) return false;
-  const proxyIntended = Boolean(
-    proxyOptions?.proxyPoolId
-    || proxyOptions?.enabled === true
-    || proxyOptions?.connectionProxyEnabled === true
-    || (proxyOptions?.url || proxyOptions?.connectionProxyUrl || "").trim().length > 0,
-  );
-  if (!proxyIntended) return false;
-  // A vercel/cloudflare-style relay rides on plain fetch, not this h2 path.
+  if (!proxyIntended(proxyOptions)) return false;
   if (proxyOptions?.vercelRelayUrl) return false;
-  // Proxy intended and strict: the h2 transport below cannot carry it.
-  return true;
+  return !strictAgentProxyUrl(proxyOptions, targetUrl);
 };
 
 function proxyBasicAuthorization(proxyUrl) {
@@ -747,10 +752,10 @@ export class CursorExecutor extends BaseExecutor {
     if (!agentEndpoint) throw new Error("Cursor AgentService endpoint is not configured");
 
     const url = `${agentEndpoint}${AGENT_RUN_PATH}`;
-    // Policy guard: the h2 duplex stream below cannot ride a proxy, so a
-    // strict proxy configuration must fail closed here rather than leak the
-    // real IP on a direct socket (see proxyIntentFailed above).
-    if (proxyIntentFailed(proxyOptions)) {
+    // A resolved strict proxy is tunneled. A strict proxy that does not
+    // resolve still fails closed so the host IP is not exposed.
+    const tunneledProxyUrl = strictAgentProxyUrl(proxyOptions, url);
+    if (proxyIntentFailed(proxyOptions, url)) {
       throw new Error(
         "Cursor AgentService requires a strict proxy that this HTTP/2 transport cannot honor; refusing to open a direct connection"
       );
@@ -780,7 +785,7 @@ export class CursorExecutor extends BaseExecutor {
     }
 
     const openAgentSession = async (frameMessages) => {
-      const session = await this.openAgentHttp2Stream(url, headers, requestController.signal);
+      const session = await this.openAgentHttp2Stream(url, headers, requestController.signal, tunneledProxyUrl);
       session.write(buildAgentRunFrame(frameMessages, runModel, tools, body.reasoning_effort || body.reasoning?.effort));
       return session;
     };

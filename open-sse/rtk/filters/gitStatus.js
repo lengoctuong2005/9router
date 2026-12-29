@@ -8,8 +8,6 @@
 //   ? Untracked: N files
 //   conflicts: N files
 //   clean — nothing to commit
-import { STATUS_MAX_FILES, STATUS_MAX_UNTRACKED } from "../constants.js";
-
 export function gitStatus(input) {
   const lines = input.split("\n");
   if (lines.length === 0 || (lines.length === 1 && !lines[0].trim())) {
@@ -103,26 +101,17 @@ export function gitStatus(input) {
 
   if (staged > 0) {
     out += `+ Staged: ${staged} files\n`;
-    for (const f of stagedFiles.slice(0, STATUS_MAX_FILES)) out += `   ${f}\n`;
-    if (stagedFiles.length > STATUS_MAX_FILES) {
-      out += `   ... +${stagedFiles.length - STATUS_MAX_FILES} more\n`;
-    }
+    for (const f of stagedFiles) out += `   ${f}\n`;
   }
 
   if (modified > 0) {
     out += `~ Modified: ${modified} files\n`;
-    for (const f of modifiedFiles.slice(0, STATUS_MAX_FILES)) out += `   ${f}\n`;
-    if (modifiedFiles.length > STATUS_MAX_FILES) {
-      out += `   ... +${modifiedFiles.length - STATUS_MAX_FILES} more\n`;
-    }
+    for (const f of modifiedFiles) out += `   ${f}\n`;
   }
 
   if (untracked > 0) {
     out += `? Untracked: ${untracked} files\n`;
-    for (const f of untrackedFiles.slice(0, STATUS_MAX_UNTRACKED)) out += `   ${f}\n`;
-    if (untrackedFiles.length > STATUS_MAX_UNTRACKED) {
-      out += `   ... +${untrackedFiles.length - STATUS_MAX_UNTRACKED} more\n`;
-    }
+    for (const f of untrackedFiles) out += `   ${f}\n`;
   }
 
   if (conflicts > 0) {
