@@ -102,7 +102,7 @@ describe("Wave B wiring", () => {
     expect(typeof injectDejaVuHints).toBe("function");
     const body = {
       messages: [
-        { role: "tool", content: "Error: connect ECONNREFUSED 127.0.0.1:20128" },
+        { role: "tool", is_error: true, content: "Error: connect ECONNREFUSED 127.0.0.1:20128" },
       ],
     };
     const stats = injectDejaVuHints(body);
@@ -265,7 +265,7 @@ describe("Wave B wiring", () => {
             ],
           },
           { role: "assistant", content: "running" },
-          { role: "tool", tool_call_id: "c1", content: "Error: connect ECONNREFUSED 127.0.0.1:9999" },
+          { role: "tool", tool_call_id: "c1", is_error: true, content: "Error: connect ECONNREFUSED 127.0.0.1:9999" },
         ],
       },
       modelInfo: { provider: "openai", model: "gpt-4o" },
@@ -302,7 +302,7 @@ describe("Wave B wiring", () => {
               { type: "image_url", image_url: { url: oversizedImg, detail: "high" } },
             ],
           },
-          { role: "tool", tool_call_id: "c1", content: "Error: connect ECONNREFUSED 127.0.0.1:9999" },
+          { role: "tool", tool_call_id: "c1", is_error: true, content: "Error: connect ECONNREFUSED 127.0.0.1:9999" },
         ],
       },
       modelInfo: { provider: "openai", model: "gpt-4o" },

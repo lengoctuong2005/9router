@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, it, expect } from "vitest";
 import { classifyRealToolOutcome } from "../helpers/realTestOutcome.js";
 
@@ -52,7 +53,8 @@ describe("P0-3 real test outcome classification", () => {
   });
 
   it("asserts opencode-go-tool-session.real.test.js contains zero expect(true).toBe(true) skip stubs", () => {
-    const filePath = path.resolve(process.cwd(), "tests/translator/real/opencode-go-tool-session.real.test.js");
+    const unitDir = path.dirname(fileURLToPath(import.meta.url));
+    const filePath = path.resolve(unitDir, "../translator/real/opencode-go-tool-session.real.test.js");
     const source = fs.readFileSync(filePath, "utf8");
     expect(source).not.toMatch(/expect\s*\(\s*true\s*\)\s*\.toBe\s*\(\s*true\s*\)/);
     expect(source).toMatch(/ctx\.skip\(/);

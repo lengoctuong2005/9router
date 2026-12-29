@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, afterAll, beforeEach, afterEach, vi } from "vitest";
 
 // Transport stub BELOW resolveZedModels: proxyAwareFetch captures the native
 // fetch at import time, so stubbing globalThis.fetch cannot intercept it.
@@ -65,28 +65,42 @@ stub.catalog = {
   default_model: "claude-opus-4-live",
 };
 
-beforeEach(() => {
-  stub.mode = "ok";
-  stub.calls.length = 0;
-});
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
 // Imports must be dynamic so DATA_DIR is set before the DB layer loads.
 const originalDataDir = process.env.DATA_DIR;
+const tempDataDirs = [];
 let GET;
 let createProviderConnection;
 
-beforeAll(async () => {
-  process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "9router-zed-live-"));
+const GLOBAL_STATE_KEYS = [
+  "_dbAdapter",
+  "__routerCatalogPool",
+  "__routerModelSync",
+  "_9routerSettingsCache",
+  "_9routerNodesCache",
+];
+
+async function loadFreshModules() {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-zed-live-"));
+  tempDataDirs.push(dataDir);
+  process.env.DATA_DIR = dataDir;
+  for (const key of GLOBAL_STATE_KEYS) delete globalThis[key];
   vi.resetModules();
   ({ GET } = await import("@/app/api/providers/[id]/models/route.js"));
   ({ createProviderConnection } = await import("@/models/index.js"));
+}
+
+beforeEach(async () => {
+  stub.mode = "ok";
+  stub.calls.length = 0;
+  await loadFreshModules();
 });
 
 afterAll(() => {
-  fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
+  for (const dir of tempDataDirs) fs.rmSync(dir, { recursive: true, force: true });
   if (originalDataDir === undefined) delete process.env.DATA_DIR;
   else process.env.DATA_DIR = originalDataDir;
 });

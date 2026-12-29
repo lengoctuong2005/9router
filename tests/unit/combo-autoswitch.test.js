@@ -1,4 +1,4 @@
-import { beforeEach, describe, it, expect, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, it, expect, vi } from "vitest";
 import {
   detectRequiredCapabilities, reorderByCapabilities, handleComboChat, resetComboRotation,
   getStickyComboModel, setStickyComboModel, resetComboCircuitsForTests,
@@ -38,11 +38,12 @@ describe("detectRequiredCapabilities", () => {
     expect(r.has("vision")).toBe(true);
   });
 
-  it("web_search tool -> search", () => {
+  it("web_search tool does not require search while auto-switch search detection is disabled", () => {
     const r = detectRequiredCapabilities({ messages: [{ role: "user", content: "q" }], tools: [
       { type: "web_search" },
     ] });
-    expect(r.has("search")).toBe(true);
+    expect(r.has("search")).toBe(false);
+    expect(r.size).toBe(0);
   });
 
   it("responses input_image -> vision", () => {
@@ -190,6 +191,10 @@ describe("nested chat dispatch", () => {
   const fallback = "backup/gemini-4-hydrogen";
   const text = "plain/deepseek-chat";
 
+  beforeAll(async () => {
+    await import("../../src/sse/handlers/chat.js");
+  }, 60000);
+
   async function send(combos, content = [audio], headers = {}) {
     routing.combos = Object.entries(combos).map(([name, models]) => ({ name, models }));
     const { handleChat } = await import("../../src/sse/handlers/chat.js");
@@ -200,13 +205,23 @@ describe("nested chat dispatch", () => {
   }
 
   beforeEach(() => {
-    resetComboRotation("pool");
+    resetComboRotation();
     resetComboCircuitsForTests();
+    routing.combos = [];
     routing.seen = [];
     routing.unavailable.clear();
     routing.empty.clear();
     routing.list.mockClear();
     routing.settings = { capacityAdapter: { audioInput: { enabled: true, models: [] } } };
+  });
+
+  afterEach(async () => {
+    resetComboRotation();
+    resetComboCircuitsForTests();
+    routing.combos = [];
+    routing.unavailable.clear();
+    routing.empty.clear();
+    await Promise.resolve();
   });
 
   it("uses the actual nested provider before a direct or default adapter model", async () => {

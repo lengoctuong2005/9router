@@ -20,11 +20,11 @@ describe("Codex settings refresh", () => {
     expect(cardSource).toContain("setCustomBaseUrl(baseUrl);");
   });
 
-  it("keeps an unmatched active URL in the custom endpoint slot", async () => {
+  it("forwards an unmatched active URL to onChange and displays it", async () => {
     const selectorSource = await readSource("../../src/app/(dashboard)/dashboard/cli-tools/components/BaseUrlSelect.js");
 
-    expect(selectorSource).toContain("if (current) {");
-    expect(selectorSource).toContain("setCustomInput(current);");
-    expect(selectorSource).toContain("onChange(current);");
+    expect(selectorSource).toContain("const match = options.find((option) => normalizeUrl(option.url, withV1) === desired);");
+    expect(selectorSource).toContain("onChange(match ? match.url : desired);");
+    expect(selectorSource).toContain('const displayValue = selected?.label || value || "Select endpoint";');
   });
 });

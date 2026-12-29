@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const db = vi.hoisted(() => ({ connection: null }));
+const db = vi.hoisted(() => ({ connection: null, catalogs: new Map() }));
 vi.mock("@/lib/localDb", () => ({
   getProviderConnections: async () => [db.connection],
   getCombos: async () => [],
@@ -11,6 +11,17 @@ vi.mock("@/lib/localDb", () => ({
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
 vi.mock("@/models", () => ({
   getProviderConnectionById: async (id) => (id === db.connection?.id ? db.connection : null),
+}));
+vi.mock("@/lib/db/repos/connectionsRepo.js", () => ({
+  getProviderConnections: async (filter = {}) => (
+    db.connection && (!filter.provider || filter.provider === db.connection.provider) ? [db.connection] : []
+  ),
+  listCatalogProviders: async () => [],
+  readProviderCatalogs: async (providers) => new Map([...db.catalogs].filter(([key]) => providers.has(key))),
+  saveProviderCatalog: async (_conn, entry) => {
+    db.catalogs.set(entry.provider, entry);
+    return true;
+  },
 }));
 
 const { GET } = await import("../../src/app/api/providers/[id]/models/route.js");
@@ -31,8 +42,16 @@ const liveModels = [{
   reasoning: { canDisableThinking: false, supportedEfforts: ["low", "high"] },
 }];
 
+function resetCatalogSyncState() {
+  for (const state of Object.values(globalThis.__routerCatalogPool ?? {})) {
+    if (state instanceof Map) state.clear();
+  }
+  db.catalogs.clear();
+}
+
 beforeEach(() => {
   clearCodeBuddyModelCache();
+  resetCatalogSyncState();
   db.connection = {
     id: "cb-conn-1",
     provider: "codebuddy-cn",

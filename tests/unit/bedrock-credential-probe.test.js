@@ -161,6 +161,8 @@ describe("BedrockExecutor.execute request-log headers", () => {
     try {
       const sentSignal = await started;
       await vi.advanceTimersByTimeAsync(25);
+      expect(sentSignal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(120_000 - 25);
       expect(sentSignal.aborted).toBe(true);
       await expect(pending).rejects.toThrow(/timeout/i);
     } finally {

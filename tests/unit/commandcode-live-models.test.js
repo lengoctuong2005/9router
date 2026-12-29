@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, afterAll, beforeEach, afterEach, vi } from "vitest";
 
 const CATALOG_URL = "https://api.commandcode.ai/provider/v1/models?view=client";
 
@@ -44,9 +44,33 @@ stub.catalog = {
   ],
 };
 
-beforeEach(() => {
+// Imports must be dynamic so DATA_DIR is set before the DB layer loads.
+const originalDataDir = process.env.DATA_DIR;
+const tempDataDirs = [];
+const GLOBAL_STATE_KEYS = [
+  "_dbAdapter",
+  "__routerCatalogPool",
+  "__routerModelSync",
+  "_9routerSettingsCache",
+  "_9routerNodesCache",
+];
+let GET;
+let createProviderConnection;
+
+async function loadFreshModules() {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "9router-commandcode-live-"));
+  tempDataDirs.push(dataDir);
+  process.env.DATA_DIR = dataDir;
+  for (const key of GLOBAL_STATE_KEYS) delete globalThis[key];
+  vi.resetModules();
+  ({ GET } = await import("@/app/api/providers/[id]/models/route.js"));
+  ({ createProviderConnection } = await import("@/models/index.js"));
+}
+
+beforeEach(async () => {
   stub.mode = "ok";
   stub.calls.length = 0;
+  await loadFreshModules();
   // Install AFTER the route import: open-sse/utils/proxyFetch.js assigns
   // globalThis.fetch at import time, so a stub installed before would be replaced.
   vi.stubGlobal("fetch", async (url, options) => {
@@ -62,24 +86,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-// Imports must be dynamic so DATA_DIR is set before the DB layer loads.
-const originalDataDir = process.env.DATA_DIR;
-let GET;
-let createProviderConnection;
-
-beforeAll(async () => {
-  process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "9router-commandcode-live-"));
-  vi.resetModules();
-  ({ GET } = await import("@/app/api/providers/[id]/models/route.js"));
-  ({ createProviderConnection } = await import("@/models/index.js"));
-});
-
 afterAll(() => {
   // Windows keeps the sqlite handle open, so the temp dir may refuse removal.
-  try {
-    fs.rmSync(process.env.DATA_DIR, { recursive: true, force: true });
-  } catch {
-    // best effort — the OS temp dir is cleaned up anyway
+  for (const dir of tempDataDirs) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best effort — the OS temp dir is cleaned up anyway
+    }
   }
   if (originalDataDir === undefined) delete process.env.DATA_DIR;
   else process.env.DATA_DIR = originalDataDir;
@@ -167,6 +181,8 @@ describe("CommandCode catalog — failure handling", () => {
 
 describe("GET /v1/models — the gateway advertises the live catalog", () => {
   it("replaces the static registry list for the cmc alias", async () => {
+    const conn = await seedCommandCode("v1");
+    expect((await getModels(conn.id)).status).toBe(200);
     const { buildModelsList } = await import("@/app/api/v1/models/route.js");
     const ids = (await buildModelsList(["llm"])).map((m) => m.id);
     expect(ids).toContain("cmc/claude-sonnet-5-5");

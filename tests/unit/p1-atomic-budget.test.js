@@ -2,9 +2,11 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const originalDataDir = process.env.DATA_DIR;
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 let tempDir;
 
 function resetAllSingletons() {
@@ -235,7 +237,7 @@ describe("atomicBudget 4-layer ledger and SQLite sync", () => {
     await ensureBudgetHydrated();
 
     const barrierPath = path.join(tempDir, "go.barrier");
-    const srcBaseUrl = new URL("./src/", `file://${process.cwd()}/`).href;
+    const srcBaseUrl = new URL("./src/", `file://${repoRoot}/`).href;
     const loaderCode = `export async function resolve(specifier, ctx, next) { if (specifier.startsWith("@/")) { return next(new URL(specifier.slice(2), ${JSON.stringify(srcBaseUrl)}).href, ctx); } return next(specifier, ctx); }`;
     const loaderUrl = `data:text/javascript,${encodeURIComponent(loaderCode)}`;
     const childScript = `
@@ -259,7 +261,7 @@ describe("atomicBudget 4-layer ledger and SQLite sync", () => {
     const children = Array.from({ length: 6 }, () =>
       new Promise((resolve, reject) => {
         const proc = spawn(process.execPath, ["--input-type=module", "-e", childScript], {
-          cwd: process.cwd(),
+          cwd: repoRoot,
           env: { ...process.env, DATA_DIR: process.env.DATA_DIR },
           stdio: ["ignore", "pipe", "pipe"],
         });

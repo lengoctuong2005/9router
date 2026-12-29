@@ -4,7 +4,8 @@ import { spawn } from "node:child_process";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { fileURLToPath } from "node:url";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDashboardAuthToken } from "@/lib/auth/dashboardSession";
 import { classifyShellCommand } from "@/lib/agents/shellGuard.js";
 import { scanContextFileSecurity, scanMcpToolSecurity } from "@/lib/knowledge/hygieneScanner.js";
@@ -42,6 +43,20 @@ vi.mock("@/lib/auth/nativeAdminGuard", async () => {
 
 import { POST as NATIVE_AGENTS_POST } from "@/app/api/native-agents/route.js";
 import { GET, POST } from "@/app/api/security/taint/route.js";
+
+const originalDataDir = process.env.DATA_DIR;
+let dataRoot;
+
+beforeAll(() => {
+  dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "9r-p4-"));
+  process.env.DATA_DIR = path.join(dataRoot, "data");
+});
+
+afterAll(() => {
+  if (originalDataDir === undefined) delete process.env.DATA_DIR;
+  else process.env.DATA_DIR = originalDataDir;
+  fs.rmSync(dataRoot, { recursive: true, force: true });
+});
 
 function runHookAsync(bin, args, input, env) {
   return new Promise((resolve, reject) => {
@@ -582,8 +597,9 @@ describe("P4-1 session taint, canary honeypots, 2FA, and hierarchy guard", () =>
         tool_input: { command: cmd },
       });
 
-      const pyHook = path.resolve(process.cwd(), "scripts/agent-board-hook.py");
-      const rustHook = path.resolve(process.cwd(), "rust/agent-board-hook/target/release/9router-agent-hook");
+      const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+      const pyHook = path.join(repoRoot, "scripts/agent-board-hook.py");
+      const rustHook = path.join(repoRoot, "rust/agent-board-hook/target/release/9router-agent-hook");
 
       for (const [bin, args] of [
         ["python3", ["-I", pyHook, "pre_tool", "--harness", "claude"]],

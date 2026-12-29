@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { checkSqliteIntegrity } from "../../src/lib/db/index.js";
@@ -272,7 +273,7 @@ describe("P2-3 9router doctor", () => {
       fs.writeFileSync(vaultKey, "test-vault-key", { mode: 0o600 });
       fs.chmodSync(vaultKey, 0o600);
 
-      const cliPath = path.resolve("cli/cli.js");
+      const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../cli/cli.js");
       const res = spawnSync(
         process.execPath,
         [cliPath, "doctor", "--json", "--no-network", "--data-dir", fx.dataDir],

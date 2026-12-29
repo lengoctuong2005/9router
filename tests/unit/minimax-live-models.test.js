@@ -9,6 +9,13 @@ vi.mock("@/lib/localDb", () => ({
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
 vi.mock("@/models", () => ({ getProviderConnectionById: async () => db.connection }));
+vi.mock("@/lib/db/repos/connectionsRepo.js", async (importOriginal) => ({
+  ...(await importOriginal()),
+  getProviderConnections: async () => (db.connection ? [db.connection] : []),
+  listCatalogProviders: async () => [],
+  readProviderCatalogs: async () => new Map(),
+  saveProviderCatalog: async () => true,
+}));
 
 import { resolveMiniMaxModels } from "../../open-sse/services/minimaxModels.js";
 import { buildModelsList } from "@/app/api/v1/models/route.js";

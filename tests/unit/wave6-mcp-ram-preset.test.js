@@ -327,8 +327,9 @@ describe("Wave 6: 9router-mcp-hub cold latency and cwd preset isolation", () => 
     expect(codeNames).toContain("git-status");
     expect(codeNames).not.toContain("kicad-drc");
 
-    const hwCachePath = path.join(cacheDir, `mcp-hub-active-${fnv1a64Hex("active:time|hardware")}.json`);
-    const codeCachePath = path.join(cacheDir, `mcp-hub-active-${fnv1a64Hex("active:time|code")}.json`);
+    const modeKey = "full|ro=false|mode=default|active:time";
+    const hwCachePath = path.join(cacheDir, `mcp-hub-active-${fnv1a64Hex(`${modeKey}|hardware`)}.json`);
+    const codeCachePath = path.join(cacheDir, `mcp-hub-active-${fnv1a64Hex(`${modeKey}|code`)}.json`);
     expect(fs.existsSync(hwCachePath)).toBe(true);
     expect(fs.existsSync(codeCachePath)).toBe(true);
     expect(fs.statSync(hwCachePath).mode & 0o777).toBe(0o600);

@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { spawn } from "node:child_process";
+import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fileURLToPath } from "node:url";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDashboardAuthToken } from "@/lib/auth/dashboardSession";
 import { classifyShellCommand } from "@/lib/agents/shellGuard.js";
 import {
@@ -50,6 +52,25 @@ function makePostRequest(body, extraHeaders = {}) {
   });
 }
 
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const originalDataDir = process.env.DATA_DIR;
+let dataRoot;
+
+beforeAll(() => {
+  dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "9r-oob-"));
+  process.env.DATA_DIR = path.join(dataRoot, "data");
+});
+
+afterAll(() => {
+  if (originalDataDir === undefined) delete process.env.DATA_DIR;
+  else process.env.DATA_DIR = originalDataDir;
+  fs.rmSync(dataRoot, { recursive: true, force: true });
+});
+
+function agentBoardDbPath() {
+  return process.env.AGENT_BOARD_DB || path.join(process.env.DATA_DIR, "agent-board.db");
+}
+
 function runWorker(script, env) {
   const bootstrap = `
     import { registerHooks } from "node:module";
@@ -58,7 +79,7 @@ function runWorker(script, env) {
     registerHooks({
       resolve(specifier, context, nextResolve) {
         if (specifier.startsWith("open-sse/")) {
-          return { url: pathToFileURL(path.resolve(process.cwd(), specifier)).href, shortCircuit: true };
+          return { url: pathToFileURL(path.resolve(${JSON.stringify(repoRoot)}, specifier)).href, shortCircuit: true };
         }
         return nextResolve(specifier, context);
       },
@@ -66,7 +87,7 @@ function runWorker(script, env) {
   `;
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--input-type=module", "-e", `${bootstrap}\n${script}`], {
-      cwd: process.cwd(),
+      cwd: repoRoot,
       env,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -689,7 +710,7 @@ describe("OOB strong-mode approval, scope binding, and cross-process atomicity",
         db.close();
         console.log("deleted");
       `,
-      process.env
+      { ...process.env, AGENT_BOARD_DB: agentBoardDbPath() }
     );
     expect(deleteWorker.status).toBe(0);
     expect(readOutOfBandChallenge(chDb.challengeId)).toBeNull();
@@ -912,7 +933,7 @@ describe("OOB strong-mode approval, scope binding, and cross-process atomicity",
     });
 
     const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(process.env.AGENT_BOARD_DB);
+    const db = new DatabaseSync(agentBoardDbPath());
     const oldMs = Date.now() - 10 * 24 * 60 * 60 * 1000;
     db.prepare(
       "INSERT INTO security_taint_kv (scope, key, value, updated_at) VALUES ('taint', 'aged-clean-sess', ?, ?)"

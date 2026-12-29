@@ -155,9 +155,9 @@ describe("chatCore provider session forwarding", () => {
       fileURLToPath(new URL("../../open-sse/handlers/chatCore.js", import.meta.url)),
       "utf8",
     );
-    const calls = [...source.matchAll(/executor\.execute\(\{([\s\S]*?)\}\)/g)].map((match) => match[1]);
+    const calls = [...source.matchAll(/executor\.execute\(\{([\s\S]*?)\n\s*\}\);/g)].map((match) => match[1]);
 
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(4);
     for (const call of calls) {
       expect(call).toMatch(/providerSessionId:\s*sessionSeed/);
       expect(call).toMatch(/\bclientTool\b/);

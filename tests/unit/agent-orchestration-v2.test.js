@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   addClaims,
@@ -296,7 +297,7 @@ describe("agent orchestration v2", () => {
 
   it("maps changed source files to affected unit tests via reverse import graph", () => {
     const res = selectAffectedTests({
-      repoRoot: process.cwd(),
+      repoRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../.."),
       files: ["./src/app/(dashboard)/dashboard/agents/components/officeLayout.js"],
     });
     expect(res.selectedTests).toContain("tests/unit/agent-office-layout.test.js");

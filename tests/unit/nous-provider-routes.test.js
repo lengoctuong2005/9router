@@ -43,6 +43,21 @@ vi.mock("@/lib/network/proxyTest", () => ({
   testProxyUrl: mocks.testProxyUrl,
 }));
 
+const catalogStore = vi.hoisted(() => ({ catalogs: new Map() }));
+vi.mock("@/lib/db/repos/connectionsRepo.js", () => ({
+  getProviderConnections: async (filter = {}) => (
+    filter.provider === "nous"
+      ? [{ id: "nous-connection", provider: "nous", authType: "apikey", apiKey: "portal-key", isActive: true, providerSpecificData: {} }]
+      : []
+  ),
+  listCatalogProviders: async () => [],
+  readProviderCatalogs: async (providers) => new Map([...catalogStore.catalogs].filter(([key]) => providers.has(key))),
+  saveProviderCatalog: async (_conn, entry) => {
+    catalogStore.catalogs.set(entry.provider, entry);
+    return true;
+  },
+}));
+
 const originalFetch = global.fetch;
 const { POST: validateProvider } = await import("../../src/app/api/providers/validate/route.js");
 const { testSingleConnection } = await import("../../src/app/api/providers/[id]/test/testUtils.js");
@@ -62,6 +77,10 @@ const makeValidationRequest = () => new Request("http://localhost/api/providers/
 describe("Nous route wiring (API key + OAuth)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    catalogStore.catalogs.clear();
+    for (const state of Object.values(globalThis.__routerCatalogPool ?? {})) {
+      if (state instanceof Map) state.clear();
+    }
     global.fetch = vi.fn();
     mocks.resolveConnectionProxyConfig.mockResolvedValue({});
     mocks.testProxyUrl.mockResolvedValue({ ok: true });

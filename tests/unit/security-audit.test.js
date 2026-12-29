@@ -58,7 +58,7 @@ describe("AUDIT-002: API key masking", () => {
       "utf-8"
     );
     // The 24h path should use apiKeyMasked in the akKey template
-    expect(source).toContain("${apiKeyMasked}|${r.model}|${r.provider");
+    expect(source).toContain("${apiKeyBucketId(apiKeyVal)}|${r.model}|${r.provider");
     // Should NOT use raw r.apiKey in the key
     expect(source).not.toContain("${r.apiKey}|${r.model}|${r.provider");
   });

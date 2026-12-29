@@ -30,6 +30,7 @@ process.env.CLAUDE_CONFIG_DIR = path.join(tempControlHome, ".claude");
 process.env.NATIVE_CONTROL_STATE_PATH = tempControlStatePath;
 process.env.NATIVE_CONTROL_SKIP_PROBES = "1";
 process.env.NATIVE_PERMISSIONS_SKIP_PROBES = "1";
+const originalPeerToken = process.env.NINEROUTER_PEER_TOKEN;
 
 if (!process.env.VITEST) {
   const srcRootUrl = `${pathToFileURL(path.resolve(import.meta.dirname, "../../src")).href}/`;
@@ -297,11 +298,14 @@ function makeTrustedHttpsRequest(urlPath, { method = "GET", headers = {}, body }
 }
 
 beforeAll(async () => {
+  process.env.NINEROUTER_PEER_TOKEN = "native-guide-test-peer-token";
   strongHashValue = await bcrypt.hash(STRONG_FIXTURE_INPUT, 10);
   validSessionCookie = await createDashboardAuthToken({ authenticated: true });
 });
 
 afterAll(async () => {
+  if (originalPeerToken === undefined) delete process.env.NINEROUTER_PEER_TOKEN;
+  else process.env.NINEROUTER_PEER_TOKEN = originalPeerToken;
   await new Promise((resolve) => setTimeout(resolve, 100));
   try {
     stopBackgroundTokenRefresh();
@@ -627,6 +631,7 @@ describe("native guide, knowledge, hygiene & topology", () => {
         body: JSON.stringify(body),
       });
 
+    await updateSettings({ requireLogin: false });
     const statusRes = await guideRoute.POST(makeLoopbackPost({ action: "status" }));
     assert.equal(statusRes.status, 200);
     const statusBody = await statusRes.json();
@@ -639,6 +644,7 @@ describe("native guide, knowledge, hygiene & topology", () => {
       makeLoopbackPost({ action: "status" }, { "sec-fetch-site": "cross-site" })
     );
     assert.equal(crossSiteRes.status === 401 || crossSiteRes.status === 403, true);
+    await updateSettings({ requireLogin: true });
 
     const autoModeRes = await guideRoute.POST(
       makeTrustedHttpsRequest("/api/native-guide", {
